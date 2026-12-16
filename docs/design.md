@@ -2,7 +2,7 @@
 
 ## 1. 目标
 
-当前仓库接入支持五步“一键配置”向导：平台、仓库与凭证、动态规则、Skill、检查与完成。规则范围和原子保存语义见 [一键配置设计](design-quick-setup.md)。仓库可通过 `agent_skills` 仅覆盖指定 Agent 在本仓库的 Skill 列表，覆盖后仍受 `allowed_skills` 约束，不修改共享 Agent；未配置时保持原有行为。
+当前仓库接入支持五步“一键配置”向导：平台、仓库与凭证、动态规则、Skill、检查与完成。规则范围和原子保存语义见 [一键配置设计](design-quick-setup.md)。仓库可通过 `agent_skills` 独立设置某个 Agent 的 Skill 策略，优先于仓库与 Agent 全局策略。未单独配置时取两者交集。
 
 系统负责定时扫描 GitHub Pull Request 与 GitLab Merge Request，根据状态变化触发配置好的 Agent。每个 Agent 由独立的 `codex exec` 进程执行，并可通过受控 MCP 工具将任务委托给其他配置好的 Agent。
 
@@ -219,7 +219,7 @@ Agent 配置本身不绑定仓库或固定目录。管理 UI 在 Agent 页面说
 
 ## 19. SKILL 管理与按 Agent 装载
 
-配置顶层增加 `skills`，每个条目引用一个符合 Codex Skill 规范的目录；目录中必须存在带 `name` 与 `description` 元数据的 `SKILL.md`，并可同时包含 `scripts/`、`references/`、`assets/` 等资源。Agent 通过 `skills` 字符串数组独立选择本次运行允许装载的技能。sub-agent 使用自己的 Agent 配置，不继承父 Agent 的技能选择；规则的 `inherit_workspace` 仍只控制文件系统与 Git 状态。
+配置顶层增加 `skills`，每个条目引用一个符合 Codex Skill 规范的目录；目录中必须存在带 `name` 与 `description` 元数据的 `SKILL.md`，并可同时包含 `scripts/`、`references/`、`assets/` 等资源。Agent 的 `skills`、仓库的 `allowed_skills` 和仓库内的 Agent 独立项均支持全部、仅允许所选和禁止所有。新增默认禁止所有。详见[策略与迁移](design-skill-policies.md)。sub-agent 使用自己的 Agent 配置，不继承父 Agent 的技能选择；规则的 `inherit_workspace` 仍只控制文件系统与 Git 状态。
 
 管理 UI 增加独立的 SKILL 页面，支持在线新建受管 `SKILL.md`、填写服务端已有目录，也支持从浏览器选择整个技能文件夹并复制到配置文件旁的 `./skills/`。在线表单分别编辑 Teamwork 配置 ID、frontmatter `name`、用于 Codex 技能发现与 UI 展示的 `description`，以及命中 Skill 后读取的 Markdown 正文；创建文件后仍需保存页面配置，才能持久化配置引用。导入时校验目录层级、文件数量、总大小和 `SKILL.md` 元数据，并拒绝路径穿越、重复目标及非法文件。导入只负责保存技能目录，管理员仍需将其加入配置后再在 Agent 中选择。
 

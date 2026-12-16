@@ -42,6 +42,10 @@ export type RepositoryAgentWorkspace = {
   python_check_modules?: string[];
 };
 
+// all 随注册表增长，非空数组固定范围，null 或空数组禁止所有。
+export type SkillPolicy = "all" | string[] | null;
+export type AgentSkillPolicies = Record<string, SkillPolicy>;
+
 export type Repository = {
   id: string;
   display_name?: string | null;
@@ -51,8 +55,8 @@ export type Repository = {
   clone_url?: string;
   enabled?: boolean;
   remote_ci_wait_timeout_seconds?: number | null;
-  allowed_skills?: string[] | null;
-  agent_skills?: Record<string, string[]>;
+  allowed_skills?: SkillPolicy;
+  agent_skills?: AgentSkillPolicies;
   environment?: EnvironmentMap;
   agent_workspace?: RepositoryAgentWorkspace;
   preflight?: RepositoryPreflight;
@@ -170,7 +174,7 @@ export type Agent = {
   managed_comment_model_signature_language?: "zh" | "en" | "bilingual";
   managed_comment_slot?: string;
   allowed_sub_agents?: string[];
-  skills?: string[];
+  skills?: SkillPolicy;
   output_schema?: string;
   skip_git_repo_check?: boolean;
   extra_codex_args?: string[];
@@ -433,6 +437,7 @@ export type ScheduledRule = {
 
 export type ConfigDocument = {
   builtin_agents_version?: number;
+  skill_policy_version?: 2;
   database: { path: string };
   scanner: Record<string, unknown>;
   runtime: RuntimeConfig;
