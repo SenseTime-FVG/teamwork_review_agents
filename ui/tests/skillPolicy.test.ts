@@ -1,9 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { effectiveSkills, policyLabel, updateSkillReferences } from "../src/skillPolicy.ts";
+import { effectiveSkills, policyLabel, previewSkillId, updateSkillReferences } from "../src/skillPolicy.ts";
 import type { ConfigDocument, SkillPolicy } from "../src/types.ts";
 
 const ids = ["C", "D", "E"];
+
+test("配置 ID 草稿即时区分改回原值、空白、重复和有效改名", () => {
+  // 配置 ID 与 Skill 名称互相独立，改名不能改变路径或审核变量。
+  const source = {
+    skills: { old: { path: "./skills/review" }, taken: { path: "./skills/other" } },
+    agents: { a: { skills: ["old"] } },
+    repositories: [{
+      allowed_skills: ["old"], agent_skills: { a: ["old"] },
+      environment: { REVIEW_SKILLS: { value: "review" } },
+    }],
+  } as unknown as ConfigDocument;
+  const preview = (value: string) => previewSkillId(source, { id: "old", value });
+  assert.equal(preview(" old ").document, source);
+  assert.equal(preview("old").error, "");
+  assert.match(preview("  ").error, /不能为空/);
+  assert.match(preview(" taken ").error, /已存在/);
+  assert.equal(preview("taken").document, source);
+  const renamed = preview(" new ").document;
+  assert.deepEqual(Object.keys(renamed.skills), ["new", "taken"]);
+  assert.equal(renamed.skills.new.path, "./skills/review");
+  assert.deepEqual(renamed.agents.a.skills, ["new"]);
+  assert.deepEqual(renamed.repositories[0].allowed_skills, ["new"]);
+  assert.deepEqual(renamed.repositories[0].agent_skills, { a: ["new"] });
+  assert.equal(renamed.repositories[0].environment?.REVIEW_SKILLS.value, "review");
+  assert.equal(source.skills.old.path, "./skills/review");
+  assert.deepEqual(source.agents.a.skills, ["old"]);
+});
 
 test("仓库和 Agent 三种策略两两取交集，独立配置按 Agent 单独优先", () => {
   const repositories: SkillPolicy[] = [null, ["C", "D"], "all"];

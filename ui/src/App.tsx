@@ -23,7 +23,7 @@ import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspa
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
-import { updateSkillReferences } from "./skillPolicy";
+import { previewSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
@@ -6220,6 +6220,10 @@ function SkillDocumentDrawer(props: {
 function SkillsEditor(props: {
   document: ConfigDocument;
   onChange: (document: ConfigDocument) => void;
+  idDraft: SkillIdDraft | null;
+  idError: string;
+  onIdChange: (draft: SkillIdDraft) => void;
+  onIdBlur: () => void;
 }) {
   const [directories, setDirectories] = useState<ManagedSkillDirectory[]>([]);
   const [inspected, setInspected] = useState<Record<string, ManagedSkillDirectory>>({});
@@ -6384,18 +6388,6 @@ function SkillsEditor(props: {
     }
   }
 
-  function renameSkill(id: string, nextId: string): boolean {
-    if (!nextId || (nextId !== id && props.document.skills[nextId])) return false;
-    const skills = Object.fromEntries(
-      Object.entries(props.document.skills).map(([key, value]) => [
-        key === id ? nextId : key,
-        value,
-      ]),
-    );
-    props.onChange({ ...updateSkillReferences(props.document, id, nextId), skills });
-    return true;
-  }
-
   async function importDirectory(files: File[]) {
     if (files.length === 0) return;
     setUploading(true);
@@ -6456,11 +6448,19 @@ function SkillsEditor(props: {
         <div className="card-list compact">
           {skillEntries.map(([id, skill]) => {
             const metadata = inspected[id];
+            const draft = props.idDraft?.id === id ? props.idDraft : null;
             return (
               <article className="sub-card skill-card" key={id}>
                 <div className="sub-card-head">
                   <div className="skill-heading">
-                    <CommitField label="配置 ID" value={id} onCommit={(nextId) => renameSkill(id, nextId)} />
+                    <label className="field">
+                      <span>配置 ID</span>
+                      <input className="mono" value={draft?.value ?? id}
+                        aria-invalid={!!draft && !!props.idError}
+                        onChange={(event) => props.onIdChange({ id, value: event.target.value })}
+                        onBlur={props.onIdBlur} />
+                      {draft && props.idError && <small className="error-text" role="alert">{props.idError}</small>}
+                    </label>
                     {metadata && (
                       <div className={`skill-metadata ${metadata.valid ? "valid" : "invalid"}`}>
                         <strong>{metadata.valid ? metadata.name : "校验失败"}</strong>
@@ -10278,7 +10278,17 @@ export default function App() {
     if (revision) void refreshCodexCatalog();
   }, [revision, refreshCodexCatalog]);
   const [editing, setEditing] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [skillIdDraft, setSkillIdDraft] = useState<SkillIdDraft | null>(null);
+  // 保存按钮与请求共用待提交配置，输入框仍有焦点时也能直接保存。
+  const skillPreview = useMemo(
+    () => document && skillIdDraft ? previewSkillId(document, skillIdDraft) : null,
+    [document, skillIdDraft],
+  );
+  const pendingDocument = skillPreview?.document ?? document;
+  const dirty = useMemo(
+    () => editing && JSON.stringify(pendingDocument) !== JSON.stringify(savedDocument),
+    [editing, pendingDocument, savedDocument],
+  );
   const [agentDetailDirty, setAgentDetailDirty] = useState(false);
   const [pendingAgentExitTab, setPendingAgentExitTab] = useState<Tab | null>(null);
   const [ruleDetailDirty, setRuleDetailDirty] = useState(false);
@@ -10374,7 +10384,7 @@ export default function App() {
       setSavedDocument(structuredClone(normalized));
       setRevision(config.revision);
       setEventOptions(options.events);
-      setDirty(false);
+      setSkillIdDraft(null);
       setEditing(false);
       setAgentDetailDirty(false);
       setRuleDetailDirty(false);
@@ -10411,8 +10421,14 @@ export default function App() {
   function changeDocument(next: ConfigDocument) {
     if (!editing) return;
     setDocument(next);
-    setDirty(true);
+    setSkillIdDraft(null);
     setNotice("");
+  }
+
+  function commitSkillId() {
+    // 保持失焦时回退无效 ID 的行为，未发生改名时不改动其他表单草稿。
+    if (skillPreview && skillPreview.document !== document) changeDocument(skillPreview.document);
+    else setSkillIdDraft(null);
   }
 
   function selectTab(nextTab: Tab) {
@@ -10441,6 +10457,7 @@ export default function App() {
   }
 
   function acceptItemConfig(nextDocument: ConfigDocument, nextRevision: string) {
+    setSkillIdDraft(null);
     setDocument(nextDocument);
     setSavedDocument(structuredClone(nextDocument));
     setRevision(nextRevision);
@@ -10454,33 +10471,33 @@ export default function App() {
     if (!document) return;
     setSavedDocument(structuredClone(document));
     setEditing(true);
-    setDirty(false);
+    setSkillIdDraft(null);
     setNotice("已进入编辑模式，修改后请选择保存或取消");
   }
 
   function cancelEditing() {
     if (savedDocument) setDocument(structuredClone(savedDocument));
     setEditing(false);
-    setDirty(false);
+    setSkillIdDraft(null);
     setError("");
     setNotice("已取消编辑，未保存的修改已撤销");
     window.setTimeout(() => setNotice(""), 3000);
   }
 
   async function save() {
-    if (!document) return;
+    if (!pendingDocument || !dirty || saving || skillPreview?.error) return;
     setSaving(true);
     setError("");
     try {
       const result = await api<{ revision: string; document: ConfigDocument }>("/api/config", {
         method: "PUT",
-        body: JSON.stringify({ document }),
+        body: JSON.stringify({ document: pendingDocument }),
       });
       const normalized = normalizeDocument(result.document);
       setDocument(normalized);
       setSavedDocument(structuredClone(normalized));
       setRevision(result.revision);
-      setDirty(false);
+      setSkillIdDraft(null);
       setEditing(false);
       setNotice("配置已校验、保存并通知后台热加载");
       window.setTimeout(() => setNotice(""), 3500);
@@ -10972,7 +10989,9 @@ export default function App() {
               editing ? (
                 <div className="button-group edit-actions">
                   <button className="button secondary" disabled={saving} onClick={cancelEditing}>取消</button>
-                  <button className="button primary" disabled={!dirty || saving} onClick={save}>{saving ? "保存中…" : "保存配置"}</button>
+                  <button className="button primary" disabled={!dirty || saving || !!skillPreview?.error} onClick={save}>
+                    {saving ? "保存中…" : skillPreview?.error ? "请检查 ID" : !dirty && tab === "skills" ? "暂无修改" : "保存配置"}
+                  </button>
                 </div>
               ) : (
                 <button className="button primary" onClick={beginEditing}>编辑配置</button>
@@ -11044,9 +11063,14 @@ export default function App() {
                     <span>{editing ? "编辑模式" : "只读模式"}</span>
                     <small>{editing ? "修改会暂存在页面中，请使用右上角保存或取消。" : "点击右上角“编辑配置”后才能修改。"}</small>
                   </div>
-                  <fieldset className="config-editor-surface" disabled={!editing}>
+                  <fieldset className="config-editor-surface" disabled={!editing || saving}>
                     {tab === "environment" && <GlobalEnvironment document={document} codexOptions={codexOptions} onChange={changeDocument} />}
-                    {tab === "skills" && <SkillsEditor document={document} onChange={changeDocument} />}
+                    {tab === "skills" && <SkillsEditor
+                      document={document} onChange={changeDocument}
+                      idDraft={skillIdDraft} idError={skillPreview?.error ?? ""}
+                      onIdChange={(draft) => { setSkillIdDraft(draft); setNotice(""); }}
+                      onIdBlur={commitSkillId}
+                    />}
                   </fieldset>
                   {tab === "environment" && <WorkspaceCleanupPanel document={document} savedDocument={savedDocument} editing={editing} revision={revision} onChange={changeDocument} />}
                   {tab === "environment" && <ConfigHistory />}
