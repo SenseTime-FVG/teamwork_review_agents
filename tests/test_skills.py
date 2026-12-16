@@ -17,6 +17,7 @@ from teamwork_review_agents.config import (
     effective_skill_ids,
     load_config,
 )
+from teamwork_review_agents.config_manager import ConfigManager
 from teamwork_review_agents.events import detect_events
 from teamwork_review_agents.models import InvocationContext
 from teamwork_review_agents.skill_files import (
@@ -236,11 +237,15 @@ def test_config_validates_repository_skill_references(tmp_path) -> None:
         yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
-    assert load_config(config_path).repositories[0].allowed_skills == []
+    # 未标版本的旧文件维持原有范围，新版省略策略则默认禁用。
+    assert load_config(config_path).repositories[0].allowed_skills == "all"
+    document["skill_policy_version"] = 2
+    config_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    assert load_config(config_path).repositories[0].allowed_skills is None
 
 
 def test_effective_skill_ids_supports_repository_three_state_policy(tmp_path) -> None:
-    """仓库 Skill 策略应区分默认放行、非空交集和全部禁止。"""
+    """新仓库和新 Agent 默认都没有可用 Skill。"""
 
     agent = AgentConfig(prompt="检查项目", skills=["docs", "security"])
     repository = RepositoryConfig(
@@ -250,12 +255,68 @@ def test_effective_skill_ids_supports_repository_three_state_policy(tmp_path) ->
         workspace=tmp_path / "workspace",
     )
 
-    assert repository.allowed_skills == []
+    assert repository.allowed_skills is None
+    assert effective_skill_ids(agent, repository) == []
+    repository.allowed_skills = "all"
+    assert effective_skill_ids(AgentConfig(prompt="审核"), repository) == []
     assert effective_skill_ids(agent, repository) == ["docs", "security"]
     repository.allowed_skills = ["security", "unused"]
     assert effective_skill_ids(agent, repository) == ["security"]
     repository.allowed_skills = None
     assert effective_skill_ids(agent, repository) == []
+
+
+@pytest.mark.parametrize("repo", [None, ["c", "d"], "all"])
+@pytest.mark.parametrize("global_policy", [[], ["d", "e"], "all"])
+def test_skill_intersection_and_independent_policies(repo, global_policy) -> None:
+    """三态两两组合，独立项可单独放行、禁用或动态选择全部。"""
+
+    keys = ["c", "d", "e"]
+    agent = AgentConfig(prompt="检查", skills=global_policy)
+    repository = RepositoryConfig(
+        id="test", provider="github", project="a/b", workspace=".", allowed_skills=repo,
+    )
+    common = [
+        key for key in keys
+        if (repo == "all" or key in (repo or []))
+        and (global_policy == "all" or key in global_policy)
+    ]
+    assert effective_skill_ids(agent, repository, "root", keys) == common
+    for policy, expected in [(None, []), ([], []), (["c"], ["c"]), ("all", keys)]:
+        repository.agent_skills["child"] = policy
+        assert effective_skill_ids(agent, repository, "child", keys) == expected
+        assert effective_skill_ids(agent, repository, "root", keys) == common
+    assert effective_skill_ids(agent, repository, "child", keys + ["new"]) == keys + ["new"]
+    del repository.agent_skills["child"]
+    assert effective_skill_ids(agent, repository, "child", keys) == common
+
+
+def test_skill_migration_preserves_effective_scope_across_saves(configured_app_factory) -> None:
+    """旧覆盖仅保留原交集，保存后新独立配置不再重复迁移。"""
+
+    path = configured_app_factory().config_path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["skills"] = {}
+    for key in ("docs", "security"):
+        directory = path.parent / key
+        directory.mkdir()
+        (directory / "SKILL.md").write_text(SKILL_MD.replace("incremental-doc-update", key), encoding="utf-8")
+        raw["skills"][key] = {"path": str(directory)}
+    repo = raw["repositories"][0]
+    repo["agent_skills"] = {"code-reviewer": ["docs", "security"]}
+    for previous, expected in [([], ["docs", "security"]), (["docs"], ["docs"]), (None, [])]:
+        repo["allowed_skills"] = previous
+        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        assert load_config(path).repositories[0].agent_skills["code-reviewer"] == expected
+    manager = ConfigManager(path)
+    document = manager.document()
+    assert document["skill_policy_version"] == 2
+    document["repositories"][0]["agent_skills"]["code-reviewer"] = "all"
+    saved = manager.save(document)
+    reloaded = load_config(path)
+    assert saved.revision == reloaded.revision
+    assert reloaded.repositories[0].allowed_skills is None
+    assert reloaded.repositories[0].agent_skills == {"code-reviewer": "all"}
 
 
 def test_skill_projection_is_reused_and_cleaned(tmp_path) -> None:
@@ -331,9 +392,10 @@ def test_runner_enables_only_agent_and_repository_skill_intersection(
     assert f'path = "{tmp_path / "docs" / "SKILL.md"}", enabled = false' in joined
     assert f'path = "{tmp_path / "security" / "SKILL.md"}", enabled = true' in joined
 
-    # 仓库专属列表覆盖共享 Agent，但仍按当前调用的 Agent 名称匹配。
+    # 独立策略覆盖双方禁用，并可按本轮 CLI 投影动态展开全部。
     agent.skills = []
-    repository.agent_skills = {"code-reviewer": ["security"]}
+    repository.allowed_skills = None
+    repository.agent_skills = {"code-reviewer": "all"}
     overridden = CodexRunner(config).build_launch(
         agent, repository, context,
         {"security": tmp_path / "security" / "SKILL.md"},

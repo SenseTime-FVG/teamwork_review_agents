@@ -13,7 +13,7 @@ from urllib.parse import quote, urlparse
 import httpx
 from pydantic import BaseModel, Field, SecretStr
 
-from .config import AppConfig, RepositoryConfig
+from .config import AppConfig, RepositoryConfig, SkillPolicy, explicit_skill_ids
 from .environment import resolve_provider_token
 from .git_auth import git_credential_context, safe_git_error_detail
 from .workspace import WorkspaceError, _run_git
@@ -34,7 +34,8 @@ class SetupRequest(BaseModel):
     event_rules: list[str] = Field(default_factory=list)
     scheduled_rules: list[str] = Field(default_factory=list)
     use_skills: bool = False
-    agent_skills: dict[str, list[str]] = Field(default_factory=dict)
+    allowed_skills: SkillPolicy = None
+    agent_skills: dict[str, SkillPolicy] = Field(default_factory=dict)
     new_skills: dict[str, str] = Field(default_factory=dict)
 
 
@@ -198,25 +199,38 @@ def build_setup_document(
         if set(selected) - {rule["name"] for rule in rules}:
             raise ValueError("所选规则已不存在，请重新打开向导")
         document[key] = [apply_rule_selection(rule, repository_id, previous_ids, rule["name"] in selected) for rule in rules]
-    if request.use_skills:
+    # 新向导明确传仓库策略，即使仓库禁止所有，也可单独给某个 Agent 分配。
+    if "allowed_skills" in request.model_fields_set or request.use_skills:
         agents = setup_agent_names(document, request)
         if set(request.agent_skills) - agents:
             raise ValueError("Skill 只能分配给所选规则及其 sub-agent")
-        assignments = {name: list(dict.fromkeys(request.agent_skills.get(name, []))) for name in agents}
-        selected_skills = sorted({skill for items in assignments.values() for skill in items})
-        if not selected_skills:
-            raise ValueError("使用 Skill 时请至少为一个 Agent 选择 Skill")
+        if "allowed_skills" in request.model_fields_set:
+            # 未参与本次向导的 Agent 保留原配置，参与者仅保存显式添加的项。
+            assignments = {
+                name: value for name, value in repository.get("agent_skills", {}).items()
+                if name not in agents
+            }
+            assignments.update(request.agent_skills)
+            allowed = request.allowed_skills
+        else:
+            # 兼容旧向导的固定列表，保持它原来对所选 Agent 的分配结果。
+            assignments = {name: request.agent_skills.get(name, []) for name in agents}
+            allowed = sorted({key for policy in assignments.values() for key in explicit_skill_ids(policy)})
+            if not allowed:
+                raise ValueError("使用 Skill 时请至少为一个 Agent 选择 Skill")
+        policies = [allowed, *request.agent_skills.values()]
+        selected_skills = {key for policy in policies for key in explicit_skill_ids(policy)}
         skills = document.setdefault("skills", {})
         for name, path in request.new_skills.items():
             # 草稿中试填但最终未分配的目录不注册，也不影响最终配置校验。
-            if name not in selected_skills:
+            if name not in selected_skills and "all" not in policies:
                 continue
             if not name.strip() or not path.strip():
                 raise ValueError("新增 Skill 需要名称和服务端目录")
             if name in skills and skills[name]["path"] != path:
                 raise ValueError("Skill 名称已存在，不能覆盖其他仓库使用的 Skill")
             skills[name] = {"path": path}
-        repository.update(allowed_skills=selected_skills, agent_skills=assignments)
+        repository.update(allowed_skills=allowed, agent_skills=assignments)
     else:
         repository.update(allowed_skills=None, agent_skills={})
     return document, repository_id
@@ -236,6 +250,7 @@ def setup_summary(config: AppConfig, repository_id: str) -> dict[str, Any]:
              "applies": rule.enabled and (not rule.repositories or repository_id in rule.repositories)}
             for kind, rules in (("event", config.rules), ("scheduled", config.scheduled_rules)) for rule in rules
         ],
+        "allowed_skills": repository.allowed_skills,
         "agent_skills": repository.agent_skills,
     }
 

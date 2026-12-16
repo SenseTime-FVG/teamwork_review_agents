@@ -20,6 +20,9 @@ import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
+import { ChoiceCards } from "./ChoiceCards";
+import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
+import { updateSkillReferences } from "./skillPolicy";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
@@ -110,7 +113,6 @@ type PaginatedOverviewResponse<T> = OverviewPage & {
 
 type ExecutionTypeFilter = "all" | "agent" | "preflight";
 
-type RepositorySkillPolicy = "unrestricted" | "selected" | "disabled";
 
 type ExecutionStatusFilter = "waiting" | "running" | "success" | "failure" | "timed_out" | "cancelled";
 
@@ -358,6 +360,7 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
     skills: value.skills ?? {},
     agents: value.agents ?? {},
     builtin_agents_version: value.builtin_agents_version ?? 0,
+    skill_policy_version: 2,
     rules: value.rules ?? [],
     scheduled_rules: value.scheduled_rules ?? [],
   };
@@ -1197,80 +1200,6 @@ function MultiSelect(props: {
         </div>
       )}
       <small className="multi-choice-help">{props.help ?? "直接点击选项即可多选或取消，不需要按 Command / Ctrl。"}</small>
-    </div>
-  );
-}
-
-function ChoiceCards(props: {
-  title: string;
-  description: string;
-  values: string[];
-  options: Array<{ value: string; label: string; description: string }>;
-  emptyText?: string;
-  onChange: (values: string[]) => void;
-}) {
-  return (
-    <div className="choice-section">
-      <div className="choice-title"><strong>{props.title}</strong><p>{props.description}</p></div>
-      {props.options.length === 0 ? (
-        <div className="choice-empty">{props.emptyText ?? "暂无可选项"}</div>
-      ) : (
-        <div className="choice-list">
-          {props.options.map((option) => {
-            const checked = props.values.includes(option.value);
-            return (
-              <label className={`choice-card ${checked ? "selected" : ""}`} key={option.value}>
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => props.onChange(
-                    checked
-                      ? props.values.filter((value) => value !== option.value)
-                      : [...props.values, option.value],
-                  )}
-                />
-                <span><strong>{option.label}</strong><small>{option.description}</small></span>
-              </label>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function SingleChoiceCards(props: {
-  title: string;
-  description: string;
-  value: string;
-  options: Array<{ value: string; label: string; description: string; disabled?: boolean }>;
-  onChange: (value: string) => void;
-}) {
-  const name = useId();
-  return (
-    <div className="choice-section">
-      <div className="choice-title"><strong>{props.title}</strong><p>{props.description}</p></div>
-      <div className="choice-list">
-        {props.options.map((option) => {
-          const checked = props.value === option.value;
-          return (
-            <label
-              className={`choice-card ${checked ? "selected" : ""} ${option.disabled ? "disabled" : ""}`.trim()}
-              key={option.value}
-            >
-              <input
-                type="radio"
-                name={name}
-                value={option.value}
-                checked={checked}
-                disabled={option.disabled}
-                onChange={() => props.onChange(option.value)}
-              />
-              <span><strong>{option.label}</strong><small>{option.description}</small></span>
-            </label>
-          );
-        })}
-      </div>
     </div>
   );
 }
@@ -5038,16 +4967,6 @@ function RepositoryDetailEditor(props: {
   const providerNames = Object.keys(props.document.providers);
   const protectedNames = providerCredentialNames(props.document);
   if (!repository) return <div className="empty tall">仓库配置不存在</div>;
-  const skillOptions = Object.entries(props.document.skills).map(([skillId, skill]) => ({
-    value: skillId,
-    label: skillId,
-    description: skill.path,
-  }));
-  const skillPolicy: RepositorySkillPolicy = repository.allowed_skills === null
-    ? "disabled"
-    : repository.allowed_skills?.length
-      ? "selected"
-      : "unrestricted";
   const providerTokenName = String(
     props.document.providers[repository.provider]?.token_env ?? "",
   ).trim();
@@ -5109,24 +5028,6 @@ function RepositoryDetailEditor(props: {
 
   function updateAgentWorkspace(patch: Partial<RepositoryAgentWorkspace>) {
     update({ agent_workspace: { ...agentWorkspace, ...patch } });
-  }
-
-  function updateSkillPolicy(policy: RepositorySkillPolicy) {
-    if (policy === "unrestricted") {
-      update({ allowed_skills: [] });
-      return;
-    }
-    if (policy === "disabled") {
-      update({ allowed_skills: null });
-      return;
-    }
-    if (skillOptions.length === 0) return;
-    const current = repository.allowed_skills;
-    update({
-      allowed_skills: Array.isArray(current) && current.length > 0
-        ? current
-        : skillOptions.map((option) => option.value),
-    });
   }
 
   function updateAgentWorkspaceStep(
@@ -5211,57 +5112,20 @@ function RepositoryDetailEditor(props: {
           <div className="repository-preflight-head">
             <div>
               <strong>仓库 Skill 策略</strong>
-              <p>按 Agent 列表或本仓库的覆盖列表增加限制；根 Agent 和 sub-agent 都按当前仓库重新计算。</p>
+              <p>默认取仓库与 Agent 策略的交集。独立配置优先，仅影响本仓库中的指定 Agent。</p>
             </div>
           </div>
           <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
             <div className="repository-preflight-content">
-              <SingleChoiceCards
-                title="当前策略"
-                description="默认不额外限制；需要收窄能力时选择指定 Skill，也可以明确禁止全部 Skill。"
-                value={skillPolicy}
-                options={[
-                  {
-                    value: "unrestricted",
-                    label: "不额外限制",
-                    description: "使用 Agent 自身配置或本仓库覆盖的 Skill 白名单。",
-                  },
-                  {
-                    value: "selected",
-                    label: "仅允许所选",
-                    description: "最终只装载 Agent 白名单与下方所选 Skill 的交集。",
-                    disabled: skillOptions.length === 0,
-                  },
-                  {
-                    value: "disabled",
-                    label: "禁止所有 Skill",
-                    description: "此仓库运行的所有 Agent 都不装载 Skill。",
-                  },
-                ]}
-                onChange={(value) => updateSkillPolicy(value as RepositorySkillPolicy)}
+              <RepositorySkillEditor
+                key={String(props.disabled)}
+                agents={props.document.agents}
+                skills={props.document.skills}
+                policy={repository.allowed_skills ?? null}
+                overrides={repository.agent_skills ?? {}}
+                onPolicyChange={(allowed_skills) => update({ allowed_skills })}
+                onOverridesChange={(agent_skills) => update({ agent_skills })}
               />
-              {skillPolicy === "selected" && (
-                <ChoiceCards
-                  title="允许的 Skill"
-                  description="至少保留一项；如果希望清空，请改选“禁止所有 Skill”。"
-                  values={repository.allowed_skills ?? []}
-                  options={skillOptions}
-                  emptyText="暂无已配置 Skill。请先到左侧“SKILL”页面新建、导入或配置。"
-                  onChange={(allowed_skills) => {
-                    if (allowed_skills.length > 0) update({ allowed_skills });
-                  }}
-                />
-              )}
-              {Object.entries(repository.agent_skills ?? {}).map(([name, skills]) => (
-                <div key={name} className="page-stack">
-                  <ChoiceCards title={`本仓库 Skill 覆盖：${name}`} description="仅作用于此仓库；空列表表示此 Agent 不装载 Skill。最终仍受上方仓库策略限制。" values={skills} options={skillOptions} onChange={(values) => update({ agent_skills: { ...repository.agent_skills, [name]: values } })} />
-                  <button type="button" className="button secondary compact" onClick={() => {
-                    const assignments = { ...repository.agent_skills };
-                    delete assignments[name];
-                    update({ agent_skills: assignments });
-                  }}>移除此覆盖，恢复 Agent 自身配置</button>
-                </div>
-              ))}
             </div>
           </fieldset>
         </section>
@@ -5775,7 +5639,7 @@ function RepositoriesView(props: {
       project: "owner/repository",
       workspace: `./workspaces/${repositoryId}`,
       enabled: true,
-      allowed_skills: [],
+      allowed_skills: null,
       environment: {},
     });
     setDetailId(null);
@@ -6521,23 +6385,7 @@ function SkillsEditor(props: {
         value,
       ]),
     );
-    const agents = Object.fromEntries(
-      Object.entries(props.document.agents).map(([name, agent]) => [
-        name,
-        {
-          ...agent,
-          skills: agent.skills?.map((skillId) => skillId === id ? nextId : skillId),
-        },
-      ]),
-    );
-    const repositories = props.document.repositories.map((repository) => ({
-      ...repository,
-      allowed_skills: Array.isArray(repository.allowed_skills)
-        ? repository.allowed_skills.map((skillId) => skillId === id ? nextId : skillId)
-        : repository.allowed_skills,
-      agent_skills: Object.fromEntries(Object.entries(repository.agent_skills ?? {}).map(([name, values]) => [name, values.map((skillId) => skillId === id ? nextId : skillId)])),
-    }));
-    props.onChange({ ...props.document, skills, agents, repositories });
+    props.onChange({ ...updateSkillReferences(props.document, id, nextId), skills });
     return true;
   }
 
@@ -6623,25 +6471,7 @@ function SkillsEditor(props: {
                     <button className="icon-button danger" type="button" onClick={() => {
                       const skills = { ...props.document.skills };
                       delete skills[id];
-                      const agents = Object.fromEntries(
-                        Object.entries(props.document.agents).map(([name, agent]) => [
-                          name,
-                          { ...agent, skills: agent.skills?.filter((skillId) => skillId !== id) },
-                        ]),
-                      );
-                      const repositories = props.document.repositories.map((repository) => {
-                        const agent_skills = Object.fromEntries(Object.entries(repository.agent_skills ?? {}).map(([name, values]) => [name, values.filter((skillId) => skillId !== id)]));
-                        if (!Array.isArray(repository.allowed_skills)) return { ...repository, agent_skills };
-                        const allowed_skills = repository.allowed_skills.filter((skillId) => skillId !== id);
-                        return {
-                          ...repository,
-                          agent_skills,
-                          allowed_skills: repository.allowed_skills.length > 0 && allowed_skills.length === 0
-                            ? null
-                            : allowed_skills,
-                        };
-                      });
-                      props.onChange({ ...props.document, skills, agents, repositories });
+                      props.onChange({ ...updateSkillReferences(props.document, id), skills });
                     }}>×</button>
                   </div>
                 </div>
@@ -6817,11 +6647,6 @@ function AgentsEditor(props: {
 }) {
   const allNames = Object.keys(props.document.agents);
   const names = props.visibleNames ?? allNames;
-  const skillOptions = Object.entries(props.document.skills).map(([skillId, skill]) => ({
-    value: skillId,
-    label: skillId,
-    description: skill.path,
-  }));
   const protectedNames = providerCredentialNames(props.document);
   const inheritedModel = effectiveInheritedModel(props.document, props.codexOptions);
   function update(name: string, patch: Partial<Agent>) {
@@ -7267,12 +7092,12 @@ function AgentsEditor(props: {
                 />
               </div>
               <div className="agent-skill-section">
-                <ChoiceCards
-                  title="本 Agent 装载的 Skill"
-                  description="只影响当前 Agent；sub-agent 不继承这里的选择，即使复用父 Agent 工作区也使用它自己的 Skill 列表。"
-                  values={agent.skills ?? []}
-                  options={skillOptions}
-                  emptyText="暂无已配置 Skill。请先到左侧“SKILL”页面导入或配置。"
+                <SkillPolicyPicker
+                  key={String(props.editing)}
+                  title="Agent Skill 策略"
+                  description="默认与仓库策略取交集。仓库为本 Agent 单独配置时，以独立配置为准。子 Agent 使用自己的策略。"
+                  policy={agent.skills ?? null}
+                  skills={props.document.skills}
                   onChange={(skills) => update(name, { skills })}
                 />
               </div>
@@ -7554,7 +7379,7 @@ function AgentsView(props: {
                   <span className="agent-config-summary"><strong>{agent.prompt_file ? "文件 Prompt" : "内联 Prompt"}</strong><small>{agentModelDisplay(props.document, props.codexOptions, agent)}</small></span>
                   <span><strong>{agentSandboxLabel(agent.sandbox)}</strong><small>{agentHomeLabel(agent)}</small></span>
                   <span><strong className={agent.network_access || agent.sandbox === "danger-full-access" ? "success-text" : ""}>{agentNetworkLabel(agent)}</strong></span>
-                  <span><strong>{agent.skills?.length ?? 0}</strong><small>项</small></span>
+                  <span><strong>{agent.skills === "all" ? "全部" : agent.skills?.length ?? 0}</strong><small>{agent.skills === "all" ? "" : "项"}</small></span>
                   <span><strong>{agent.allowed_sub_agents?.length ?? 0}</strong><small>个</small></span>
                   <span className="agent-config-arrow" aria-hidden="true">›</span>
                 </button>

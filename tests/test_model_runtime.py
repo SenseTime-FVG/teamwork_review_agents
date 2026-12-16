@@ -928,8 +928,12 @@ def test_model_skill_catalog_respects_repository_policy(
     assert "必须先检查文档索引" not in instructions
     assert "security" not in instructions
     assert "必须执行安全检查" not in instructions
-    override = instructions_for(agent_skills={"code-reviewer": ["security"]})
+    override = instructions_for(allowed_skills=None, agent_skills={"code-reviewer": ["security"]})
     assert "安全规则" in override and "docs-review" not in override
+    every = instructions_for(allowed_skills=None, agent_skills={"code-reviewer": "all"})
+    assert "安全规则" in every and "docs-review" in every
+    assert "必须先检查文档索引" not in every and "必须执行安全检查" not in every
+    assert "可用 Skill" not in instructions_for(allowed_skills="all", agent_skills={"code-reviewer": None})
     assert "可用 Skill" not in instructions_for(allowed_skills=None)
     assert "可用 Skill" not in instructions_for(agent_skills={"code-reviewer": []})
 

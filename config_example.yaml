@@ -5,6 +5,9 @@
 # 示例只保存 Token 的环境变量名或占位说明，绝不包含真实 Token。
 # 所有相对路径都以 config.yaml 所在目录为基准。
 
+# 新版 Skill 策略。旧文件未标版本时，先按原规则保留已有权限，再在下次保存时升级。
+skill_policy_version: 2
+
 # 必填：SQLite 用于保存 MR/PR 快照、事件、运行记录、日志和资源锁。
 database:
   path: ./data/teamwork-review-agents.db
@@ -278,11 +281,10 @@ web:
 #     workspace: ./workspaces/example-github
 #     # false 时不扫描，也不会处理该仓库的待处理事件。
 #     enabled: true
-#     # 可选：仓库级 Skill 策略。省略或 [] 表示不额外限制，继续使用 Agent 白名单；
-#     # 非空列表表示仅允许所选 Skill，运行时与 Agent skills 取交集；null 表示禁止所有 Skill。
-#     allowed_skills: []
-#     # 可选：仅为本仓库覆盖指定 Agent 的 Skill 列表，不修改共享 Agent。
-#     # 覆盖后仍受 allowed_skills 限制；未列出的 Agent 使用自身 skills。
+#     # 仓库和 Agent 全局策略默认取交集。all 允许全部，非空列表仅允许所选 ID。
+#     # 省略、null 或 [] 均表示禁止所有。以下示例只为通用审核 Agent 开放一个 Skill。
+#     allowed_skills: null
+#     # 独立配置优先于两边的默认策略。可填 all、ID 列表或 null，删除该项恢复交集。
 #     # agent_skills:
 #     #   general-reviewer: [security-review]
 #     # 可选：当前仓库的同名变量覆盖 Agent 和全局配置。Provider Token 也适用，
@@ -391,7 +393,7 @@ agents:
     managed_comment_slot: 90d75f2e-9c29-4b77-8ce9-6b30d76b9b1a
     # 只授予 invoke_agent 调用权限；空数组表示不能委托其他 Agent。
     allowed_sub_agents: []
-    # 可选：当前 Agent 独立装载的 Skill ID，不继承给 sub-agent。
+    # Agent 全局策略可填 all、ID 列表或 null，默认禁止所有。子 Agent 独立计算。
     # 模型基座和外部 API 默认只接收名称、描述和工作区路径，Agent 按需读取正文。
     # skills: []
     # 可选：output_schema、skip_git_repo_check 和 extra_codex_args 仍可按需配置。

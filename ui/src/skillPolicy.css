@@ -1,0 +1,16 @@
+/* 与当前策略并列放置独立配置，避免 Agent 增多后卡片层级过深。 */
+.repository-skills, .skill-policy-picker, .skill-overrides, .skill-override { display: grid; gap: 14px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.skill-overrides, .skill-policy-preview { padding-top: 16px; border-top: 1px solid var(--line); }
+.skill-override-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.skill-override-head > :first-child { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.skill-override-head .choice-title p { margin-bottom: 0; }
+.skill-override-head > strong { color: var(--accent); font-size: 13px; }
+.skill-override-head button { min-height: 32px; padding: 6px 12px; font-size: 12px; }
+.skill-override { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: #0b131e; }
+.skill-overrides select { width: min(100%, 380px); padding: 10px 12px; color: var(--text); background: #090f18; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+.skill-policy-picker .choice-card span { min-width: 0; overflow-wrap: anywhere; }
+.skill-policy-preview summary { color: var(--accent); cursor: pointer; font-size: 12px; }
+.skill-policy-preview dl { margin: 10px 0 0; }
+.skill-policy-preview dl > div { display: grid; grid-template-columns: 2fr 3em 3fr; gap: 12px; padding: 9px 0; font-size: 12px; color: var(--text); border-top: 1px solid var(--line-soft); overflow-wrap: anywhere; }
+.skill-policy-preview dd { margin: 0; }
+.skill-policy-preview dd:first-of-type { color: var(--muted); }

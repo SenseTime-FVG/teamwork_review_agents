@@ -1,0 +1,50 @@
+import type { AgentSkillPolicies, ConfigDocument, SkillPolicy } from "./types";
+
+// 先检查键是否存在，独立项显式禁用时不能回退到交集。
+export function effectiveSkills(
+  registered: string[], repository: SkillPolicy, agent: SkillPolicy,
+  overrides: AgentSkillPolicies, name: string,
+): string[] {
+  const expand = (policy: SkillPolicy) => policy === "all" ? registered : policy ?? [];
+  if (Object.hasOwn(overrides, name)) return expand(overrides[name]);
+  if (agent === "all") return expand(repository);
+  if (repository === "all") return expand(agent);
+  const allowed = new Set(repository);
+  return expand(agent).filter((key) => allowed.has(key));
+}
+
+// 仅处理固定列表。删除最后一个 Skill 后保留显式禁止，不能恢复继承或放开全部。
+export function editSkillList(policy: SkillPolicy, id: string, replacement?: string): SkillPolicy {
+  if (!Array.isArray(policy)) return policy;
+  return replacement === undefined
+    ? policy.filter((key) => key !== id)
+    : policy.map((key) => key === id ? replacement : key);
+}
+
+export function editSkillOverrides(overrides: AgentSkillPolicies, id: string, replacement?: string): AgentSkillPolicies {
+  return Object.fromEntries(Object.entries(overrides).map(([name, policy]) =>
+    [name, editSkillList(policy, id, replacement)],
+  ));
+}
+
+// 全局 Skill 改名或删除时同步维护三处引用，保留未配置的字段。
+export function updateSkillReferences(document: ConfigDocument, id: string, replacement?: string): ConfigDocument {
+  const edit = (policy?: SkillPolicy) => policy === undefined ? undefined : editSkillList(policy, id, replacement);
+  return {
+    ...document,
+    agents: Object.fromEntries(Object.entries(document.agents).map(([name, agent]) =>
+      [name, { ...agent, skills: edit(agent.skills) }],
+    )),
+    repositories: document.repositories.map((repo) => ({
+      ...repo,
+      allowed_skills: edit(repo.allowed_skills),
+      agent_skills: repo.agent_skills && editSkillOverrides(repo.agent_skills, id, replacement),
+    })),
+  };
+}
+
+// 预览区保留动态全部和固定列表的区别。
+export function policyLabel(policy: SkillPolicy): string {
+  if (policy === "all") return "全部";
+  return policy?.length ? policy.join("、") : "禁止所有";
+}

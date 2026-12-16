@@ -186,14 +186,37 @@ def test_gitlab_system_token_and_scoped_skills(setup_manager, tmp_path, monkeypa
     assert "renamed" not in deleted.repository_map()[repository_id].agent_skills
 
 
-def test_repository_policy_still_bounds_overrides():
-    """仓库覆盖列表不是绕过仓库 Skill 禁用或白名单的后门。"""
+def test_independent_policy_replaces_both_defaults():
+    """只有显式配置的 Agent 可以独立于仓库和 Agent 默认策略。"""
 
     agent = AgentConfig(prompt="测试", skills=["global"])
     repository = RepositoryConfig(id="repo", provider="github", project="a/b", workspace=".", agent_skills={"worker": ["local", "global"]}, allowed_skills=["local"])
-    assert effective_skill_ids(agent, repository, "worker") == ["local"]
+    assert effective_skill_ids(agent, repository, "worker") == ["local", "global"]
     repository.allowed_skills = None
-    assert effective_skill_ids(agent, repository, "worker") == []
+    assert effective_skill_ids(agent, repository, "worker") == ["local", "global"]
+    assert effective_skill_ids(agent, repository, "other") == []
+
+
+def test_setup_keeps_dynamic_policy_and_unrelated_agent_overrides(setup_manager):
+    """向导保留显式禁用与动态全部，未参与当前规则的独立项不受影响。"""
+
+    manager = setup_manager
+    request = draft(
+        manager, event_rules=["all"], allowed_skills=None,
+        agent_skills={"child": "all", "review": None},
+    )
+    config, key = manager.prepare_setup(request, persist=True)
+    assert config.repository_map()[key].agent_skills == {"child": "all", "review": None}
+    config, _ = manager.prepare_setup(draft(
+        manager, existing_repository_id=key, token_source="existing", allowed_skills="all",
+    ), persist=True)
+    assert config.repository_map()[key].allowed_skills == "all"
+    assert config.repository_map()[key].agent_skills == {"child": "all", "review": None}
+    config, _ = manager.prepare_setup(draft(
+        manager, existing_repository_id=key, token_source="existing", event_rules=["all"],
+        allowed_skills="all", agent_skills={"child": None},
+    ))
+    assert config.repository_map()[key].agent_skills == {"child": None}
 
 
 def test_setup_api_masks_success_error_and_validation(setup_manager):

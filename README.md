@@ -77,7 +77,7 @@ teamwork-review-agents start
 
 打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)，推荐先在“运行概览”或“仓库”页点击 **一键配置**：选择平台 → 填写仓库和 Token → 选择规则 → 配置 Skill（可跳过）→ 检查并完成。向导动态列出当前所有事件规则和定时规则，不要求选择模型，也不修改共享 Agent 的模型配置。
 
-规则原本适用于全部仓库时，勾选保持全部；若不为新仓库启用，就自动改成只包含旧仓库的白名单。原本关闭的规则只为本次选中的仓库启用。不使用 Skill 会明确禁止本仓库装载 Skill；使用时可分配已有 Skill 或引用服务端目录，配置仅覆盖本仓库。完成前可只读检查平台 API 和 Git，完成后按所选规则正常调度，不额外立即执行 Agent。
+规则原本适用于全部仓库时，勾选保持全部；若不为新仓库启用，就自动改成只包含旧仓库的白名单。原本关闭的规则只为本次选中的仓库启用。新仓库默认禁止所有 Skill，可在向导中选择已有 Skill、引用服务端目录，或为所选规则涉及的 Agent 单独配置。完成前可只读检查平台 API 和 Git，完成后按所选规则正常调度，不额外立即执行 Agent。
 
 Token 默认存为仓库级环境变量，Secret 开启、进程开启、Prompt 关闭。直接填写的固定值会保存到本地 `config.yaml`；也可引用宿主机变量以避免明文落盘。SSH 仍需服务账号的 SSH 密钥，Token 不替代 SSH 认证。详细步骤见[首次配置指南](docs/first-time-setup.md#推荐一键配置)。
 
@@ -86,10 +86,10 @@ Token 默认存为仓库级环境变量，Secret 开启、进程开启、Prompt 
 > 第一次使用建议直接按[首次配置图文指南](docs/first-time-setup.md)操作；下面只保留最短配置路径。
 
 1. 添加 GitHub / GitLab 连接，填写 API 地址和 Token 变量名。
-2. 添加目标仓库，填写远端地址和本地基础仓库目录并启用；目录不存在时会自动克隆。仓库可配置“不额外限制”“仅允许所选”或“禁止所有 Skill”三态策略，默认不额外限制。GitHub、GitLab 仓库均可按需启用“本地 CI 门禁”，配置要顺序执行的程序、参数和超时。
+2. 添加目标仓库，填写远端地址和本地基础仓库目录并启用；目录不存在时会自动克隆。新仓库的 Skill 策略默认“禁止所有”，也可选“全部”或“仅允许所选”。GitHub、GitLab 仓库均可按需启用“本地 CI 门禁”，配置要顺序执行的程序、参数和超时。
 3. 在“全局配置与环境”中引用宿主机的 `GITHUB_TOKEN` 或 `GITLAB_TOKEN`，并确认全局默认模型。
 4. 在“Provider”页检查不可删除的内置 Codex CLI；新增 API Provider 时填写 Base URL 和 API Key，点击“检测模型”后选择默认模型，也可以跳过检测手工维护模型目录。
-5. 如需项目专属能力，在“SKILL”页直接新建 `SKILL.md`、导入完整 Skill 文件夹或配置服务端已有目录，再为对应 Agent 选择允许装载的 Skill；仓库策略会在运行时进一步收窄该列表。`description` 会供 Codex 发现和匹配，Markdown 正文会在 Skill 被使用时作为完整指令读取。
+5. 如需项目专属能力，在“SKILL”页直接新建 `SKILL.md`、导入完整 Skill 文件夹或配置服务端已有目录，再配置仓库与 Agent 允许使用的范围，或在仓库详情单独为某个 Agent 分配。`description` 会供 Codex 发现和匹配，Markdown 正文会在 Skill 被使用时作为完整指令读取。
 6. 检查 Agent 的模型继承、权限和 Prompt，保存后执行“立即扫描”。
 7. 确认仓库、事件和日志正常，再启用 MR / PR 事件规则或新建定时规则；需要在 Agent 前执行本地 CI 的事件规则，同时选择“执行仓库 CI（如已启用）”。
 
@@ -203,7 +203,7 @@ Teamwork 启动的后台 Codex 会关闭原生项目指令发现，因此源分�
 
 以上配置变量只需在对应 Agent 的环境变量中开启“传给 Prompt”；它们会在模型启动前直接渲染到内置 Prompt，不需要模型通过 Bash、`env` 或 `printenv` 再次读取。“传给进程”仅在确实需要让 Agent 启动的命令读取变量时开启。`REVIEW_AUTO_MERGE` 只有去除空白且不区分大小写等于 `true` 时，通用审核 Agent 才会在全部门禁通过后自动合并，缺失或其他值均只审核和评论。
 
-通用审核模板用 `REVIEW_SKILLS` 指定必用的审核 Skill。请先将 Skill 分配给 Agent，再填写其 `SKILL.md` 头部的 `name`。留空表示没有专属审核 Skill，直接使用通用审核标准。勾选 Skill 不会自动填写这个变量。
+通用审核模板用 `REVIEW_SKILLS` 指定必用的审核 Skill。请先确认当前仓库的 Agent 可以使用该 Skill，再填写其 `SKILL.md` 头部的 `name`。留空表示没有专属审核 Skill，直接使用通用审核标准。勾选 Skill 不会自动填写这个变量。
 
 已有部署升级时，请将组合更新入口使用的 `DEPENDENCY_AUTO_UPDATE_AGENT_NAME` 改名为 `DEPENDENCY_REVIEWER_AGENT_NAME`，将 `INCREMENTAL_DOC_UPDATE_AGENT_NAME` 改名为 `INCREMENTAL_DOC_UPDATER_AGENT_NAME`。请检查配置这些变量的全局、Agent 和仓库环境，保留原值并开启“Prompt”；无需开启“进程”，但若原来有命令依赖它，也应同步检查命令中的变量引用。新入口不再读取旧名称，也不会自动改写已有配置；未迁移时子 Agent 名称会为空，入口将按既有校验规则停止。
 
@@ -257,12 +257,17 @@ Prompt 使用沙盒化 Jinja2 渲染，支持 `{{ VARIABLE }}` 和 `{% if %}` �
 | `write_scopes: [workspace]` | 声明代码、提交和推送写操作，并为相关工作区申请串行锁 |
 | `write_scopes: [change_request]` | 声明评论、标签、审批或合并等平台写操作，并为对应 PR / MR 申请串行锁 |
 | `allowed_sub_agents` | 限定 `invoke_agent` 可以调用的 Agent 名称；sub-agent 仍使用自己的模型、权限和 Skill |
-| `skills` | 只为当前 Agent 装载指定 Skill，不自动继承给 sub-agent |
-| 仓库 `allowed_skills` | 省略或 `[]` 表示不额外限制，非空列表与当前 Agent 的 `skills` 取交集，`null` 表示禁止所有 Skill |
+| Agent `skills` | 当前 Agent 的全局 Skill 策略，子 Agent 独立计算 |
+| 仓库 `allowed_skills` | 与当前 Agent 的全局策略取交集 |
+| 仓库 `agent_skills` | 按 Agent 名称设置独立策略，优先于上述两项 |
 
 “SKILL”页支持三种来源：直接新建受管 `SKILL.md`、从电脑导入完整 Skill 文件夹，以及注册服务端已有目录。受管 Skill 可以在线编辑名称、用于发现和匹配的 `description` 及 Markdown 操作说明；更新根 `SKILL.md` 时会保留扩展 frontmatter 和同目录的 `scripts/`、`references/`、`assets/` 等资源。外部目录保持只读，移除配置引用也不会删除磁盘上的 Skill 文件。
 
-仓库详情通过三张单选卡片明确配置 Skill 策略。“不额外限制”是默认状态；“仅允许所选”要求至少选择一个全局 Skill；“禁止所有 Skill”会让该仓库触发的根 Agent 和 sub-agent 都不装载 Skill。每次运行先取仓库为当前 Agent 设置的 `agent_skills`，未设置时使用 Agent 自身的 `skills`，再应用仓库策略。
+仓库、Agent 和独立配置都可选择“全部”“仅允许所选”或“禁止所有”，新建时默认禁止所有。“全部”自动包含以后注册的 Skill。仓库详情的“查看各 Agent 生效的 Skill”可预览结果。
+
+例如，要在仓库 A 只给 Agent2 使用 C，保持仓库“禁止所有”，在“Agent 独立 Skill 配置”下点“添加 Agent”，选择 Agent2，再选“仅允许所选”并勾选 C。该配置只影响 A 的 Agent2。删除独立配置后恢复交集。
+
+新版 YAML 使用 `skill_policy_version: 2`。策略写 `all` 表示全部，非空数组表示仅允许所选，空数组或 `null` 表示禁止所有。旧版未标版本的文件按原生效范围迁移，见[升级说明](docs/design-skill-policies.md#升级)。
 
 模型基座和外部 API Provider 启动时只收到可用 Skill 的 `name`、`description` 和工作区内的 `SKILL.md` 路径。Agent 按任务描述选择 Skill，使用前通过 `execute_command` 读取完整说明。Prompt 明确要求使用的 Skill 须逐个读取并执行。完整 Codex CLI 模式沿用原生发现机制。
 
@@ -668,7 +673,7 @@ sub-agent，并终止对应 Codex 进程树。两类取消的业务语义不同�
 | [`docs/design-managed-comment-model-signature.md`](docs/design-managed-comment-model-signature.md) | 托管评论模型签名设计 |
 | [`docs/design-model-runtime-log-normalization.md`](docs/design-model-runtime-log-normalization.md) | 模型运行消息与日志归一化设计 |
 | [`docs/design-managed-skill-authoring.md`](docs/design-managed-skill-authoring.md) | 受管 Skill 在线新建与编辑设计 |
-| [`docs/design-repository-skill-policy.md`](docs/design-repository-skill-policy.md) | 仓库级 Skill 三态策略与运行时交集设计 |
+| [`docs/design-skill-policies.md`](docs/design-skill-policies.md) | Skill 三态策略、独立配置与旧版本迁移 |
 | [`docs/design-skill-discovery.md`](docs/design-skill-discovery.md) | Skill 清单、按需读取与审核必用项 |
 | [`docs/design-combined-update-dependency-failure-continuation.md`](docs/design-combined-update-dependency-failure-continuation.md) | 组合更新中依赖失败后的文档续跑设计 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 本地开发、测试和前端联调 |

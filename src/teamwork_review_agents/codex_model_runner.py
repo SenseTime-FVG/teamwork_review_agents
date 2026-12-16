@@ -952,7 +952,10 @@ class CodexModelRunner:
                 "reasoning_effort": reasoning_effort,
                 "reasoning_effort_source": reasoning_effort_source,
                 "tool_count": len(tools),
-                "skill_count": len(effective_skill_ids(current_agent, repository, agent_name)),
+                # CI 诊断等没有 Skill 投影的运行不计入仓库独立配置。
+                "skill_count": len(effective_skill_ids(
+                    current_agent, repository, agent_name, skill_files,
+                )) if skill_files else 0,
             },
         )
 
@@ -1689,7 +1692,7 @@ def _instructions(
         sections.append(f"交互风格：{personality}。")
     # 共用工作区的 Agent 各自筛选清单，只公开当前 Agent 可用的工作区副本。
     catalog = []
-    selected = set(effective_skill_ids(agent, repository, agent_name))
+    selected = set(effective_skill_ids(agent, repository, agent_name, skill_files))
     for skill_id, path in sorted(skill_files.items()):
         if skill_id not in selected:
             continue

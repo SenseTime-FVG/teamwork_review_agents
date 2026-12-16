@@ -6,6 +6,7 @@ import copy
 import os
 import hashlib
 import re
+from collections.abc import Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
@@ -18,6 +19,8 @@ from pydantic import AliasChoices, BaseModel, Field, PositiveInt, field_validato
 
 CodexConfigPrimitive = str | int | float | bool
 CodexConfigValue = CodexConfigPrimitive | list[CodexConfigPrimitive]
+# 全部保留动态语义，空列表和 null 均表示禁止所有，非空列表只允许所选 ID。
+SkillPolicy = Literal["all"] | list[str] | None
 
 BUILTIN_CODEX_CLI_PROVIDER_ID = "codex-cli"
 LEGACY_CODEX_OAUTH_PROVIDER_ID = "codex-oauth"
@@ -556,9 +559,9 @@ class RepositoryConfig(BaseModel):
     clone_url: str | None = None
     enabled: bool = True
     remote_ci_wait_timeout_seconds: PositiveInt | None = None
-    allowed_skills: list[str] | None = Field(default_factory=list)
-    # 仅覆盖本仓库指定 Agent 的 Skill 列表，避免向导修改全局共享 Agent。
-    agent_skills: dict[str, list[str]] = Field(default_factory=dict)
+    allowed_skills: SkillPolicy = None
+    # 只有显式添加的 Agent 才使用独立策略，删除键后恢复交集。
+    agent_skills: dict[str, SkillPolicy] = Field(default_factory=dict)
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict)
     agent_workspace: AgentWorkspaceConfig = Field(
         default_factory=AgentWorkspaceConfig,
@@ -635,7 +638,7 @@ class AgentConfig(BaseModel):
     managed_comment_model_signature_language: Literal["zh", "en", "bilingual"] = "zh"
     managed_comment_slot: str | None = Field(default=None, min_length=1, max_length=128)
     allowed_sub_agents: list[str] = Field(default_factory=list)
-    skills: list[str] = Field(default_factory=list)
+    skills: SkillPolicy = Field(default_factory=list)
     output_schema: Path | None = None
     skip_git_repo_check: bool = False
     extra_codex_args: list[str] = Field(default_factory=list)
@@ -750,16 +753,26 @@ def effective_skill_ids(
     agent: AgentConfig,
     repository: RepositoryConfig,
     agent_name: str | None = None,
+    available_skills: Iterable[str] = (),
 ) -> list[str]:
-    """按 Agent 白名单顺序计算当前仓库实际装载的 Skill。"""
+    """独立策略直接生效，否则按 Agent 顺序取交集。全部按本轮已注册的清单展开。"""
 
-    if repository.allowed_skills is None:
-        return []
-    selected = repository.agent_skills.get(agent_name, agent.skills) if agent_name else agent.skills
-    if not repository.allowed_skills:
-        return list(selected)
-    allowed = set(repository.allowed_skills)
-    return [skill_id for skill_id in selected if skill_id in allowed]
+    if agent_name is not None and agent_name in repository.agent_skills:
+        selected = repository.agent_skills[agent_name]
+    elif agent.skills == "all":
+        selected = repository.allowed_skills
+    elif repository.allowed_skills == "all":
+        selected = agent.skills
+    else:
+        allowed = set(repository.allowed_skills or ())
+        selected = [key for key in agent.skills or () if key in allowed]
+    return list(dict.fromkeys(available_skills if selected == "all" else selected or ()))
+
+
+def explicit_skill_ids(policy: SkillPolicy) -> list[str]:
+    """只有固定列表引用了具体的 Skill ID。"""
+
+    return policy if isinstance(policy, list) else []
 
 
 class RuleConfig(BaseModel):
@@ -837,6 +850,7 @@ class AppConfig(BaseModel):
     skills: dict[str, SkillConfig] = Field(default_factory=dict)
     agents: dict[str, AgentConfig] = Field(default_factory=dict)
     builtin_agents_version: int = Field(default=0, ge=0)
+    skill_policy_version: Literal[2] = 2
     rules: list[RuleConfig] = Field(default_factory=list)
     scheduled_rules: list[ScheduledRuleConfig] = Field(default_factory=list)
     config_path: Path = Field(exclude=True)
@@ -963,11 +977,11 @@ class AppConfig(BaseModel):
                 )
             skill_metadata_names[metadata.name] = skill_id
         for repository in self.repositories:
-            unknown_skills = set(repository.allowed_skills or ()) - skill_names
+            unknown_skills = set(explicit_skill_ids(repository.allowed_skills)) - skill_names
             if set(repository.agent_skills) - agent_names:
                 raise ValueError(f"仓库 {repository.id} 的 Skill 分配引用了不存在的 Agent")
             unknown_skills |= {
-                skill for selected in repository.agent_skills.values() for skill in selected
+                skill for selected in repository.agent_skills.values() for skill in explicit_skill_ids(selected)
             } - skill_names
             if unknown_skills:
                 raise ValueError(
@@ -999,7 +1013,7 @@ class AppConfig(BaseModel):
                 raise ValueError(
                     f"Agent {agent_name} 引用了不存在的 sub-agent：{sorted(unknown)}"
                 )
-            unknown_skills = set(agent.skills) - skill_names
+            unknown_skills = set(explicit_skill_ids(agent.skills)) - skill_names
             if unknown_skills:
                 raise ValueError(
                     f"Agent {agent_name} 引用了不存在的 Skill：{sorted(unknown_skills)}"
@@ -1124,12 +1138,34 @@ def protect_provider_credentials(raw: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _migrate_skill_policies(data: dict[str, Any]) -> None:
+    """旧覆盖只在仓库范围内生效，迁移为独立项前先保留原交集。"""
+
+    if data.get("skill_policy_version", 1) != 1:
+        return
+    data["skill_policy_version"] = 2
+    for repository in data.get("repositories", []):
+        if not isinstance(repository, dict):
+            continue
+        allowed = repository.get("allowed_skills", [])
+        if allowed == []:
+            repository["allowed_skills"] = "all"
+            continue
+        assignments = repository.get("agent_skills", {})
+        if not isinstance(assignments, dict) or not (allowed is None or isinstance(allowed, list)):
+            continue
+        for name, selected in assignments.items():
+            if isinstance(selected, list):
+                assignments[name] = [key for key in selected if key in (allowed or [])]
+
+
 def normalize_model_provider_document(raw: dict[str, Any]) -> dict[str, Any]:
     """补齐唯一内置 Provider，并折叠历史 OAuth Provider 引用。"""
 
     data = copy.deepcopy(raw)
     from .builtin_agents import install_builtin_agents
 
+    _migrate_skill_policies(data)
     install_builtin_agents(data)
     runtime = data.setdefault("runtime", {})
     if not isinstance(runtime, dict):
