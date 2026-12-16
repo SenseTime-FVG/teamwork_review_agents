@@ -33,7 +33,7 @@ test("支持固定小时或天间隔及每小时、每天、每周定点计划",
 });
 
 test("卡片位于配置历史上方，唯一保留期入口沿用编辑草稿", () => {
-  assert.ok(app.indexOf("<WorkspaceCleanupPanel ") < app.indexOf("<ConfigHistory />"));
+  assert.ok(app.indexOf("<WorkspaceCleanupPanel ") < app.indexOf("<ConfigHistory key={revision} />"));
   assert.equal([...app.matchAll(/label="工作区保留期（天）"/g)].length, 1);
   assert.match(panel, /fieldset[^>]+disabled=\{!props.editing\}/);
   assert.match(panel, /props.onChange\(\{ \.\.\.props.document, runtime:/);

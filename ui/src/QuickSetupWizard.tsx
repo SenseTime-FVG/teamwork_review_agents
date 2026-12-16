@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { useUpdateGuard } from "./browserUpdates";
 import { api } from "./api";
 import type { AgentSkillPolicies, ConfigDocument, SkillPolicy } from "./types";
 import { RepositorySkillEditor } from "./SkillPolicyEditor";
@@ -17,6 +19,7 @@ type Summary = {
 };
 type Check = { name: string; ok: boolean; detail: string };
 type Props = {
+  updateNotice?: ReactNode;
   document: ConfigDocument; revision: string;
   onClose: () => void;
   onSaved: (document: ConfigDocument, revision: string) => void;
@@ -49,6 +52,7 @@ export function QuickSetupWizard(props: Props) {
   const [checks, setChecks] = useState<Check[] | null>(null);
   const [acceptFailedCheck, setAcceptFailedCheck] = useState(false);
   const [busy, setBusy] = useState(false);
+  useUpdateGuard(true, busy);
   const [error, setError] = useState("");
   const agents = setupAgents(props.document, selected);
   const skills = {
@@ -152,6 +156,7 @@ export function QuickSetupWizard(props: Props) {
 
   return <><dialog className="quick-setup" ref={dialog} aria-labelledby="quick-setup-title" onCancel={(event) => { event.preventDefault(); close(); }}>
     <header className="quick-setup-header"><div><span className="eyebrow">QUICK SETUP</span><h2 id="quick-setup-title">一键配置</h2><p>连接仓库，选择需要的规则，其余沿用现有配置。</p></div><button type="button" className="button secondary" disabled={busy} onClick={close}>取消</button></header>
+    {props.updateNotice}
     <ol className="quick-setup-steps" aria-label="配置步骤">{steps.map((title, index) => <li key={title} aria-current={step === index ? "step" : undefined} className={step === index ? "active" : ""}><span>{index + 1}</span>{title}</li>)}</ol>
     <div className="quick-setup-body">
       {error && <div className="alert error" role="alert">{error}</div>}

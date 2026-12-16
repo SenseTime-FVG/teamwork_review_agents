@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -121,6 +122,12 @@ class ConfigDocumentRequest(BaseModel):
     """UI 提交的完整配置文档。"""
 
     document: dict[str, Any]
+
+
+class SaveConfigRequest(ConfigDocumentRequest):
+    """整页写入必须携带打开编辑器时的配置版本，单独校验文档不需要版本。"""
+
+    revision: str = Field(min_length=1)
 
 
 class AgentConfigRequest(BaseModel):
@@ -299,6 +306,20 @@ def _provider_response_text(response: dict[str, Any]) -> str:
     return "".join(texts).strip()
 
 
+def _ui_version(index_file: Path) -> str | None:
+    """只公布已就绪的前端版本，原地部署时跳过入口或资源尚不完整的时段。"""
+
+    try:
+        html = index_file.read_text(encoding="utf-8")
+        match = re.search(r'<meta name="teamwork-ui-version" content="([0-9a-f]{24})"', html)
+        assets = re.findall(r'(?:src|href)="(/assets/[^"]+)"', html)
+        if match and assets and all((index_file.parent / asset[1:]).is_file() for asset in assets):
+            return match.group(1)
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
 def create_app(
     config_path: str | Path,
     *,
@@ -378,6 +399,9 @@ def create_app(
 
         if request.url.path.startswith("/api/setup/"):
             return JSONResponse(status_code=422, content={"detail": "向导请求格式无效，请检查填写内容或重新打开向导"})
+        # 旧页面缺少版本号时给出明确提示，不回显提交的完整配置。
+        if request.url.path == "/api/config" and request.method == "PUT":
+            return JSONResponse(status_code=422, content={"detail": "保存需要配置文档和版本号，请保留修改内容并刷新页面后重试"})
         return await request_validation_exception_handler(request, exc)
 
     @app.get("/api/health")
@@ -388,7 +412,11 @@ def create_app(
     async def status(repository_id: str | None = None) -> dict[str, Any]:
         """仓库范围只影响概览数据，全局服务控制状态保持不变。"""
 
-        return await runtime.snapshot(repository_id=repository_id or None)
+        snapshot = await runtime.snapshot(repository_id=repository_id or None)
+        # 调度器可能尚未应用新版本，编辑器应跟踪最近一次成功保存的版本。
+        snapshot["saved_config_revision"] = manager.config.revision
+        snapshot["ui_version"] = await asyncio.to_thread(_ui_version, index_file)
+        return snapshot
 
     @app.post("/api/control/scan")
     async def scan_now() -> dict[str, Any]:
@@ -407,11 +435,7 @@ def create_app(
 
     @app.get("/api/config")
     async def get_config() -> dict[str, Any]:
-        return {
-            "revision": manager.config.revision,
-            "document": await asyncio.to_thread(manager.document),
-            "error": manager.last_error,
-        }
+        return {**(await asyncio.to_thread(manager.document_snapshot)), "error": manager.last_error}
 
     @app.post("/api/config/validate")
     async def validate_config(body: ConfigDocumentRequest) -> dict[str, Any]:
@@ -422,28 +446,25 @@ def create_app(
         return {"valid": True, "revision": config.revision}
 
     @app.put("/api/config")
-    async def save_config(body: ConfigDocumentRequest) -> dict[str, Any]:
+    async def save_config(body: SaveConfigRequest) -> dict[str, Any]:
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save,
                 body.document,
                 source="ui",
+                expected_revision=body.revision,
             )
+        except ConfigRevisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return {
-            "revision": config.revision,
-            "document": await asyncio.to_thread(manager.document),
-        }
+        return await item_config_response()
 
-    async def item_config_response(config_revision: str) -> dict[str, Any]:
-        """返回单项操作后的最新完整配置视图。"""
+    async def item_config_response() -> dict[str, Any]:
+        """返回保存后的最新完整配置视图及与其匹配的版本。"""
 
-        return {
-            "revision": config_revision,
-            "document": await asyncio.to_thread(manager.document),
-        }
+        return await asyncio.to_thread(manager.document_snapshot)
 
     async def setup_candidate(body: SetupRequest, *, persist: bool = False):
         """统一配置版本冲突与错误脱敏，禁止校验错误回显 Token。"""
@@ -481,16 +502,16 @@ def create_app(
     async def complete_setup(body: SetupRequest) -> dict[str, Any]:
         """按规则勾选结果原子保存，后台只按正常触发语义继续运行。"""
 
-        config, _ = await setup_candidate(body, persist=True)
+        await setup_candidate(body, persist=True)
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.post("/api/config/agents")
     async def create_agent(body: AgentConfigRequest) -> dict[str, Any]:
         """基于指定版本创建一个 Agent。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_agent,
                 expected_revision=body.revision,
                 name=body.name,
@@ -502,7 +523,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.put("/api/config/agents/{agent_name:path}")
     async def update_agent(
@@ -512,7 +533,7 @@ def create_app(
         """基于指定版本更新或重命名一个 Agent。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_agent,
                 expected_revision=body.revision,
                 original_name=agent_name,
@@ -525,7 +546,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.delete("/api/config/agents/{agent_name:path}")
     async def delete_agent(
@@ -535,7 +556,7 @@ def create_app(
         """基于指定版本删除一个 Agent。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.delete_agent,
                 expected_revision=body.revision,
                 name=agent_name,
@@ -545,14 +566,14 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.post("/api/config/rules")
     async def create_rule(body: RuleConfigRequest) -> dict[str, Any]:
         """基于指定版本创建一条触发规则。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_rule,
                 expected_revision=body.revision,
                 name=body.name,
@@ -564,7 +585,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.put("/api/config/rules/{rule_name:path}")
     async def update_rule(
@@ -574,7 +595,7 @@ def create_app(
         """基于指定版本更新或重命名一条触发规则。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_rule,
                 expected_revision=body.revision,
                 original_name=rule_name,
@@ -587,7 +608,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.delete("/api/config/rules/{rule_name:path}")
     async def delete_rule(
@@ -597,7 +618,7 @@ def create_app(
         """基于指定版本删除一条触发规则。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.delete_rule,
                 expected_revision=body.revision,
                 name=rule_name,
@@ -607,7 +628,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.post("/api/config/scheduled-rules")
     async def create_scheduled_rule(
@@ -616,7 +637,7 @@ def create_app(
         """基于指定版本创建一条定时触发规则。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_scheduled_rule,
                 expected_revision=body.revision,
                 name=body.name,
@@ -628,7 +649,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.put("/api/config/scheduled-rules/{rule_name:path}")
     async def update_scheduled_rule(
@@ -638,7 +659,7 @@ def create_app(
         """基于指定版本更新或重命名一条定时触发规则。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_scheduled_rule,
                 expected_revision=body.revision,
                 original_name=rule_name,
@@ -651,7 +672,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.delete("/api/config/scheduled-rules/{rule_name:path}")
     async def delete_scheduled_rule(
@@ -661,7 +682,7 @@ def create_app(
         """基于指定版本删除一条定时触发规则。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.delete_scheduled_rule,
                 expected_revision=body.revision,
                 name=rule_name,
@@ -671,7 +692,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     async def ensure_repository_idle(repository_id: str) -> None:
         """禁止在基础仓库或 Agent 正在准备工作区时修改目标配置。"""
@@ -687,7 +708,7 @@ def create_app(
         """基于指定版本创建一个平台连接。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_provider,
                 expected_revision=body.revision,
                 name=body.name,
@@ -699,7 +720,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.put("/api/config/providers/{provider_name:path}")
     async def update_provider(
@@ -709,7 +730,7 @@ def create_app(
         """基于指定版本更新或重命名一个平台连接。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_provider,
                 expected_revision=body.revision,
                 original_name=provider_name,
@@ -722,7 +743,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.delete("/api/config/providers/{provider_name:path}")
     async def delete_provider(
@@ -732,7 +753,7 @@ def create_app(
         """基于指定版本安全删除一个平台连接。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.delete_provider,
                 expected_revision=body.revision,
                 name=provider_name,
@@ -742,7 +763,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     def model_provider_snapshot() -> dict[str, Any]:
         """返回 Provider 配置、凭据掩码与引用数量。"""
@@ -807,7 +828,7 @@ def create_app(
         try:
             if body.provider_id in manager.config.model_providers:
                 raise ValueError(f"模型 Provider 已存在：{body.provider_id}")
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_model_provider,
                 expected_revision=body.revision,
                 provider_id=body.provider_id,
@@ -827,7 +848,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
         return {
-            **(await item_config_response(config.revision)),
+            **(await item_config_response()),
             "model_providers": await asyncio.to_thread(model_provider_snapshot),
         }
 
@@ -841,7 +862,7 @@ def create_app(
         if body.provider_id != provider_id:
             raise HTTPException(status_code=422, detail="模型 Provider ID 不允许修改")
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_model_provider,
                 expected_revision=body.revision,
                 provider_id=provider_id,
@@ -861,7 +882,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
         return {
-            **(await item_config_response(config.revision)),
+            **(await item_config_response()),
             "model_providers": await asyncio.to_thread(model_provider_snapshot),
         }
 
@@ -873,7 +894,7 @@ def create_app(
         """删除外部 Provider，并按约定回退默认模型和 Agent。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.delete_model_provider,
                 expected_revision=body.revision,
                 provider_id=provider_id,
@@ -885,7 +906,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
         return {
-            **(await item_config_response(config.revision)),
+            **(await item_config_response()),
             "model_providers": await asyncio.to_thread(model_provider_snapshot),
         }
 
@@ -990,7 +1011,7 @@ def create_app(
             models = await discover_provider_models(provider, api_key)
             provider_document = provider.model_dump(mode="json")
             provider_document["models"] = models
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_model_provider,
                 expected_revision=body.revision,
                 provider_id=provider_id,
@@ -1004,7 +1025,7 @@ def create_app(
         runtime.notify_config_changed()
         return {
             "models": models,
-            **(await item_config_response(config.revision)),
+            **(await item_config_response()),
             "model_providers": await asyncio.to_thread(model_provider_snapshot),
         }
 
@@ -1084,7 +1105,7 @@ def create_app(
         """基于指定版本创建一个仓库。"""
 
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.save_repository,
                 expected_revision=body.revision,
                 repository_id=body.repository_id,
@@ -1096,7 +1117,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.put("/api/config/repositories/{repository_id:path}")
     async def update_repository(
@@ -1150,17 +1171,17 @@ def create_app(
                         raise ValueError(
                             "工作区或本地 CI 正在运行，请等待完成后再迁移仓库"
                         )
-                    config = await save_repository_config()
+                    await save_repository_config()
                     repository_initialization_manager.forget_finished(repository_id)
                     agent_workspace_warmup_manager.forget_finished(repository_id)
             else:
-                config = await save_repository_config()
+                await save_repository_config()
         except ConfigRevisionConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.delete("/api/config/repositories/{repository_id:path}")
     async def delete_repository(
@@ -1171,7 +1192,7 @@ def create_app(
 
         await ensure_repository_idle(repository_id)
         try:
-            config = await asyncio.to_thread(
+            await asyncio.to_thread(
                 manager.delete_repository,
                 expected_revision=body.revision,
                 repository_id=repository_id,
@@ -1181,7 +1202,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         runtime.notify_config_changed()
-        return await item_config_response(config.revision)
+        return await item_config_response()
 
     @app.get("/api/config/versions")
     async def config_versions(limit: int = Query(default=20, ge=1, le=100)):
@@ -2290,9 +2311,10 @@ def create_app(
         async def frontend(path: str):
             static_root = static_directory.resolve()
             requested = (static_root / path).resolve()
-            if path and requested.is_file() and requested.is_relative_to(static_root):
+            if path and requested != index_file.resolve() and requested.is_file() and requested.is_relative_to(static_root):
                 return FileResponse(requested)
-            return FileResponse(index_file)
+            # 只要求入口重新验证，带内容哈希的脚本和样式仍可使用缓存。
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache, must-revalidate"})
     else:
         @app.get("/", include_in_schema=False)
         async def frontend_missing():

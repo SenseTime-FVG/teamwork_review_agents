@@ -1183,7 +1183,7 @@ def test_web_api_config_preview_logs_and_static_ui(tmp_path, snapshot_factory) -
                 "reviewer": {**document["agents"]["reviewer"], "prompt": ""},
             }
         }
-        assert client.put("/api/config", json={"document": invalid}).status_code == 422
+        assert client.put("/api/config", json={"revision": response.json()["revision"], "document": invalid}).status_code == 422
 
         store = app.state.config_manager.store
         snapshot = snapshot_factory(
@@ -2240,3 +2240,61 @@ def test_repository_prompt_variable_catalog(tmp_path):
         assert "broken" in catalog["errors"]
         for text in ("私有文本", "内部文字", "provider-secret", "first-secret"):
             assert text not in response.text
+
+
+def test_browser_config_versions_and_stale_full_save(tmp_path):
+    """两个浏览器从同一版本开始，后提交者不能覆盖先提交者的结果。"""
+
+    app = create_app(write_config(tmp_path), start_scheduler=False)
+    with TestClient(app) as client:
+        initial = client.get("/api/config").json()
+        draft = client.get("/api/config").json()
+        initial["document"]["environment"]["global"]["LEVEL"] = "latest"
+        result = client.put("/api/config", json=initial)
+        assert result.status_code == 200
+        saved = result.json()
+        assert draft["revision"] != saved["revision"]
+        # 关闭调度器时也能观察到保存版本，且无需额外触发扫描。
+        status = client.get("/api/status").json()
+        assert status["saved_config_revision"] == saved["revision"]
+        draft["document"]["environment"]["global"]["LEVEL"] = "stale"
+        assert client.put("/api/config", json=draft).status_code == 409
+        missing = client.put("/api/config", json={"document": draft["document"]})
+        assert missing.status_code == 422 and "stale" not in missing.text
+        current = client.get("/api/config").json()
+        assert current["revision"] == saved["revision"]
+        assert current["document"]["environment"]["global"]["LEVEL"] == "latest"
+        assert current["document"]["environment"]["global"]["GITHUB_TEST_TOKEN"]["value"] == MASK
+        assert client.post("/api/config/validate", json={"document": current["document"]}).status_code == 200
+
+
+def test_ui_version_available_only_with_ready_assets(tmp_path):
+    """构建完成前不能让浏览器加载缺少脚本的入口。"""
+
+    from teamwork_review_agents.webapp import _ui_version
+
+    index = tmp_path / "index.html"
+    assert _ui_version(index) is None
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    version = "a" * 24
+    index.write_text(f'<meta name="teamwork-ui-version" content="{version}">'
+                     '<script src="/assets/example.js"></script><link href="/assets/example.css">')
+    (assets / "example.js").touch()
+    assert _ui_version(index) is None
+    (assets / "example.css").touch()
+    assert _ui_version(index) == version
+    index.write_text(index.read_text().replace(version, "b" * 24))
+    assert _ui_version(index) == "b" * 24
+
+
+def test_browser_build_matches_served_entry(tmp_path):
+    """浏览器当前读取的构建标识与状态接口一致，入口缓存要求重新验证。"""
+
+    with TestClient(create_app(write_config(tmp_path), start_scheduler=False)) as client:
+        version = client.get("/api/status").json()["ui_version"]
+        assert version
+        for path in ["/", "/index.html"]:
+            entry = client.get(path)
+            assert f'name="teamwork-ui-version" content="{version}"' in entry.text
+            assert "no-cache" in entry.headers["cache-control"]

@@ -20,6 +20,8 @@ import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCat
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
+import { UpdateGuard, useBrowserUpdates, useUpdateGuard } from "./browserUpdates";
+import { usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
@@ -2728,7 +2730,7 @@ function ModelProvidersEditor(props: {
     }),
     [props.document.model_providers],
   );
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = usePageLocation<string | null>("provider", null);
   const [draftId, setDraftId] = useState("");
   const [draftDocument, setDraftDocument] = useState<ConfigDocument | null>(null);
   const [creating, setCreating] = useState(false);
@@ -2776,6 +2778,10 @@ function ModelProvidersEditor(props: {
   const activeId = editing ? draftId : selectedId ?? "";
   const selected = activeDocument.model_providers[activeId];
   const original = selectedId ? props.document.model_providers[selectedId] : undefined;
+  useUpdateGuard(editing || !!keyInput || !!pendingAction, busy || modelDiscoveryBusy);
+  useLayoutEffect(() => {
+    if (!editing && selectedId && !original) setSelectedId(null);
+  }, [editing, selectedId, original, setSelectedId]);
   const selectedSnapshot = snapshot?.providers.find((item) => item.id === selectedId);
   const external = selected?.driver !== "codex_cli";
 
@@ -4432,6 +4438,7 @@ function RepositoryConnectionsEditor(props: {
   const [saving, setSaving] = useState(false);
   const providerNames = Object.keys(props.document.providers);
   const repositoryCount = props.document.repositories.length;
+  useUpdateGuard(editingName !== null, saving);
   useEffect(() => { props.onEditingChange?.(editingName !== null); }, [editingName, props.onEditingChange]);
 
   function providerDefaults(kind: "github" | "gitlab") {
@@ -5065,6 +5072,7 @@ function RepositoryEnvironmentEditor(props: {
 }
 
 function RepositoryDetailEditor(props: {
+  revision: string;
   document: ConfigDocument;
   repositoryIndex: number;
   creating: boolean;
@@ -5518,7 +5526,7 @@ function RepositoryDetailEditor(props: {
           )}
         </section>
         <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
-          <RepositoryEnvironmentEditor document={props.document} repository={repository}
+          <RepositoryEnvironmentEditor key={props.revision} document={props.document} repository={repository}
             saved={props.savedAgentEnvironment} onChange={update} />
         </fieldset>
       </article>
@@ -5537,7 +5545,7 @@ function RepositoriesView(props: {
 }) {
   const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
-  const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailId, setDetailId] = usePageLocation<string | null>("repository", null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftDocument, setDraftDocument] = useState<ConfigDocument | null>(null);
@@ -5692,6 +5700,11 @@ function RepositoriesView(props: {
     ...referencingRules.map((rule) => rule.name),
     ...referencingScheduledRules.map((rule) => rule.name),
   ];
+
+  useUpdateGuard(editing || !!pendingAction, saving || !!togglingRepositoryId);
+  useLayoutEffect(() => {
+    if (!editing && detailId && !originalRepository) setDetailId(null);
+  }, [editing, detailId, originalRepository, setDetailId]);
 
   useEffect(() => {
     props.onDirtyChange(dirty);
@@ -5955,7 +5968,7 @@ function RepositoriesView(props: {
     }
   }
 
-  if (!creating && detailId === null) {
+  if (!creating && !originalRepository) {
     const hasProviders = Object.keys(props.document.providers).length > 0;
     return (
       <section className="section-card repository-list-page">
@@ -6082,6 +6095,7 @@ function RepositoriesView(props: {
       )}
       {activeRepository && (
         <RepositoryDetailEditor
+          revision={props.revision}
           key={`${creating ? "new" : detailId}:${editing ? "edit" : "read"}`}
           document={activeDocument}
           repositoryIndex={detailIndex}
@@ -6272,6 +6286,7 @@ function SkillsEditor(props: {
   const [skillEditorLoading, setSkillEditorLoading] = useState(false);
   const [skillEditorSaving, setSkillEditorSaving] = useState(false);
   const [skillEditorError, setSkillEditorError] = useState("");
+  useUpdateGuard(!!skillEditor, uploading || skillEditorLoading || skillEditorSaving);
   const skillEntries = Object.entries(props.document.skills);
   const skillSignature = JSON.stringify(skillEntries.map(([id, skill]) => [id, skill.path]));
 
@@ -7140,7 +7155,7 @@ function AgentsView(props: {
 }) {
   const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
-  const [detailName, setDetailName] = useState<string | null>(null);
+  const [detailName, setDetailName] = usePageLocation<string | null>("agent", null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftDocument, setDraftDocument] = useState<ConfigDocument | null>(null);
@@ -7172,6 +7187,11 @@ function AgentsView(props: {
     || draftName !== detailName
     || JSON.stringify(draftAgent) !== JSON.stringify(originalAgent),
   );
+
+  useUpdateGuard(editing || !!pendingAction, saving);
+  useLayoutEffect(() => {
+    if (!editing && detailName && !originalAgent) setDetailName(null);
+  }, [editing, detailName, originalAgent, setDetailName]);
 
   useEffect(() => {
     props.onDirtyChange(dirty);
@@ -7339,7 +7359,7 @@ function AgentsView(props: {
     }
   }
 
-  const detailOpen = creating || detailName !== null;
+  const detailOpen = creating || !!originalAgent;
   if (!detailOpen) {
     return (
       <section className="section-card agent-list-page">
@@ -7614,7 +7634,7 @@ function EventRulesView(props: {
 }) {
   const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
-  const [detailName, setDetailName] = useState<string | null>(null);
+  const [detailName, setDetailName] = usePageLocation<string | null>("eventRule", null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftDocument, setDraftDocument] = useState<ConfigDocument | null>(null);
@@ -7653,6 +7673,11 @@ function EventRulesView(props: {
     || draftName !== detailName
     || JSON.stringify(draftRule) !== JSON.stringify(originalRule),
   );
+
+  useUpdateGuard(editing || !!pendingAction, saving || !!togglingRuleName);
+  useLayoutEffect(() => {
+    if (!editing && detailName && !originalRule) setDetailName(null);
+  }, [editing, detailName, originalRule, setDetailName]);
 
   useEffect(() => {
     props.onDirtyChange(dirty);
@@ -7842,7 +7867,7 @@ function EventRulesView(props: {
     }
   }
 
-  if (!creating && detailName === null) {
+  if (!creating && !originalRule) {
     return (
       <section className="section-card rule-list-page">
         <div className="section-title-row agent-list-title">
@@ -7990,7 +8015,7 @@ function ScheduledRulesView(props: {
 }) {
   const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
-  const [detailName, setDetailName] = useState<string | null>(null);
+  const [detailName, setDetailName] = usePageLocation<string | null>("scheduledRule", null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftRule, setDraftRule] = useState<ScheduledRule | null>(null);
@@ -8025,6 +8050,11 @@ function ScheduledRulesView(props: {
   );
   const activeRule = editing ? draftRule : originalRule;
   const runtimeRule = props.status.scheduled_rules?.find((rule) => rule.name === (detailName ?? draftName));
+
+  useUpdateGuard(editing || !!pendingAction, saving || !!togglingRuleName);
+  useLayoutEffect(() => {
+    if (!editing && detailName && !originalRule) setDetailName(null);
+  }, [editing, detailName, originalRule, setDetailName]);
 
   useEffect(() => {
     props.onDirtyChange(dirty);
@@ -8223,7 +8253,7 @@ function ScheduledRulesView(props: {
     }
   }
 
-  if (!creating && detailName === null) {
+  if (!creating && !originalRule) {
     return (
       <section className="section-card rule-list-page">
         <div className="section-title-row agent-list-title">
@@ -8415,7 +8445,7 @@ function RulesView(props: {
   onError: (message: string) => void;
   onNotice: (message: string) => void;
 }) {
-  const [kind, setKind] = useState<"event" | "schedule">("event");
+  const [kind, setKind] = usePageLocation<"event" | "schedule">("ruleKind", "event");
   const [dirty, setDirty] = useState(false);
 
   return (
@@ -10167,7 +10197,7 @@ function RunsView(props: {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>(() => preflightRunIdFromHash(window.location.hash) ? "runs" : "overview");
+  const [tab, setTab] = usePageLocation<Tab>("tab", preflightRunIdFromHash(window.location.hash) ? "runs" : "overview");
   const [linkedPreflightId, setLinkedPreflightId] = useState(() => preflightRunIdFromHash(window.location.hash));
   useEffect(() => {
     // 同页片段跳转只打开详情，不切换配置页或放弃正在编辑的草稿。
@@ -10178,7 +10208,7 @@ export default function App() {
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [savedDocument, setSavedDocument] = useState<ConfigDocument | null>(null);
   const [status, setStatus] = useState<RuntimeStatus>(EMPTY_STATUS);
-  const [overviewRepositoryId, setOverviewRepositoryId] = useState("");
+  const [overviewRepositoryId, setOverviewRepositoryId] = usePageLocation<string>("scope", "");
   const [overviewStatus, setOverviewStatus] = useState<RuntimeStatus | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [preflightRuns, setPreflightRuns] = useState<PreflightRunSummary[]>([]);
@@ -10287,6 +10317,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [token, setToken] = useState(getToken());
+  // 正在输入管理 Token 时保留焦点和内容，离开输入框再按新凭据加载。
+  const [tokenEditing, setTokenEditing] = useState(false);
   // 冻结向导打开时的配置与版本，后台变更由保存时的版本校验阻止覆盖。
   const [setupDraft, setSetupDraft] = useState<{ document: ConfigDocument; revision: string } | null>(null);
 
@@ -10303,7 +10335,7 @@ export default function App() {
       : api<PreflightRunSummary[]>(`/api/preflight-runs?${query}`);
     // 健康信息独立生效；执行列表读库失败或超时不能遮住后台故障告警。
     const [statusResult, runsResult, preflightResult] = await Promise.allSettled([
-      api<RuntimeStatus>("/api/status").then((nextStatus) => {
+      api<RuntimeStatus>("/api/status", { cache: "no-store" }).then((nextStatus) => {
         if (requestSequence === operationalRequestSequence.current) setStatus(nextStatus);
       }),
       runsRequest,
@@ -10361,7 +10393,7 @@ export default function App() {
       // 数据库请求可能长时间等待锁，首屏不能等待执行列表才展示健康告警。
       void refreshOperationalData().catch(() => undefined);
       const [config, options] = await Promise.all([
-        api<{ revision: string; document: ConfigDocument; error?: string }>("/api/config"),
+        api<{ revision: string; document: ConfigDocument; error?: string }>("/api/config", { cache: "no-store" }),
         api<{ events: string[] }>("/api/options"),
       ]);
       const normalized = normalizeDocument(config.document);
@@ -10441,16 +10473,32 @@ export default function App() {
     setTab(nextTab);
   }
 
+  // 本地保存后丢弃保存前发出的状态请求，避免把自己的提交误报为外部修改。
+  function acknowledgeRevision(nextRevision: string) {
+    operationalRequestSequence.current += 1;
+    setRevision(nextRevision);
+    setStatus(current => ({ ...current, saved_config_revision: nextRevision }));
+  }
+
   function acceptItemConfig(nextDocument: ConfigDocument, nextRevision: string) {
     setSkillIdDraft(null);
     setDocument(nextDocument);
     setSavedDocument(structuredClone(nextDocument));
-    setRevision(nextRevision);
+    acknowledgeRevision(nextRevision);
     setAgentDetailDirty(false);
     setRuleDetailDirty(false);
     setRepositoryDetailDirty(false);
     setError("");
   }
+
+  const updates = useBrowserUpdates({
+    status, revision, loading, tokenEditing,
+    editing: editing || !!setupDraft || connectionEditing || !!skillIdDraft,
+    saving: saving || confirmingOverviewAction,
+    refresh: refreshOperationalData,
+    receive: (next, version) => acceptItemConfig(normalizeDocument(next), version),
+  });
+  useRestorePosition(!loading && !!document, detail.mainRef);
 
   function beginEditing() {
     if (!document) return;
@@ -10476,12 +10524,12 @@ export default function App() {
     try {
       const result = await api<{ revision: string; document: ConfigDocument }>("/api/config", {
         method: "PUT",
-        body: JSON.stringify({ document: pendingDocument }),
+        body: JSON.stringify({ revision, document: pendingDocument }),
       });
       const normalized = normalizeDocument(result.document);
       setDocument(normalized);
       setSavedDocument(structuredClone(normalized));
-      setRevision(result.revision);
+      acknowledgeRevision(result.revision);
       setSkillIdDraft(null);
       setEditing(false);
       setNotice("配置已校验、保存并通知后台热加载");
@@ -10883,10 +10931,10 @@ export default function App() {
   const repositoryScopeOptions = useMemo(() => overviewRepositoryOptions(overviewRepositories), [overviewRepositories]);
 
   useEffect(() => {
-    if (overviewRepositoryId && !overviewRepositories.some((item) => item.id === overviewRepositoryId)) {
+    if (savedDocument && overviewRepositoryId && !overviewRepositories.some((item) => item.id === overviewRepositoryId)) {
       changeOverviewRepository("");
     }
-  }, [overviewRepositoryId, overviewRepositories, changeOverviewRepository]);
+  }, [savedDocument, overviewRepositoryId, overviewRepositories, changeOverviewRepository]);
 
   useEffect(() => {
     // 配置删除或改名后，局部仓库条件也及时回到全部，避免隐形的失效筛选。
@@ -10928,6 +10976,7 @@ export default function App() {
   );
 
   return (
+    <UpdateGuard.Provider value={updates.register}>
     <RepositoryNamesContext.Provider value={Object.fromEntries((document?.repositories ?? []).map((item) => [item.id, repositoryLabel(item)]))}>
     <div className="app-shell">
       <aside className="sidebar">
@@ -10958,7 +11007,14 @@ export default function App() {
             </div>
           )}
           <div className="top-actions">
-            <label className="token-field"><span>管理 Token</span><input type="password" value={token} placeholder="本机模式可留空" onChange={(event) => setToken(event.target.value)} onBlur={() => { persistToken(token); if (!editing) void load(); }} /></label>
+            <label className="token-field"><span>管理 Token</span><input type="password" value={token} placeholder="本机模式可留空"
+              onChange={(event) => { setTokenEditing(true); setToken(event.target.value); }}
+              onBlur={() => {
+                if (!tokenEditing) return;
+                setTokenEditing(false);
+                persistToken(token);
+                if (!updates.blockedByForm) void load();
+              }} /></label>
             {tab === "overview" && (
               <button
                 type="button"
@@ -10984,6 +11040,7 @@ export default function App() {
             )}
           </div>
         </header>
+        {!setupDraft && updates.banner}
         <div className="content">
           {error && <div className="alert error"><span>{error}</span><button onClick={() => setError("")}>×</button></div>}
           {notice && <div className="alert success">{notice}</div>}
@@ -11058,7 +11115,7 @@ export default function App() {
                     />}
                   </fieldset>
                   {tab === "environment" && <WorkspaceCleanupPanel document={document} savedDocument={savedDocument} editing={editing} revision={revision} onChange={changeDocument} />}
-                  {tab === "environment" && <ConfigHistory />}
+                  {tab === "environment" && <ConfigHistory key={revision} />}
                 </>
               )}
               {tab === "model-providers" && (
@@ -11163,7 +11220,7 @@ export default function App() {
           }}
         />
       )}
-      {setupDraft && <QuickSetupWizard {...setupDraft} onClose={() => setSetupDraft(null)} onSaved={(nextDocument, nextRevision) => {
+      {setupDraft && <QuickSetupWizard {...setupDraft} updateNotice={updates.banner} onClose={() => setSetupDraft(null)} onSaved={(nextDocument, nextRevision) => {
         acceptItemConfig(normalizeDocument(nextDocument), nextRevision);
         setSetupDraft(null);
         setNotice("仓库配置已完成，所选规则已生效；未额外立即执行 Agent。");
@@ -11243,5 +11300,6 @@ export default function App() {
       />
     </div>
     </RepositoryNamesContext.Provider>
+    </UpdateGuard.Provider>
   );
 }
