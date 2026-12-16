@@ -37,6 +37,8 @@ class SetupRequest(BaseModel):
     allowed_skills: SkillPolicy = None
     agent_skills: dict[str, SkillPolicy] = Field(default_factory=dict)
     new_skills: dict[str, str] = Field(default_factory=dict)
+    # 新版向导在完成页明确列出待注册项，旧请求仍只注册选中的目录。
+    register_new_skills: bool = False
 
 
 def normalized_connection(request: SetupRequest) -> tuple[str, str]:
@@ -222,8 +224,8 @@ def build_setup_document(
         selected_skills = {key for policy in policies for key in explicit_skill_ids(policy)}
         skills = document.setdefault("skills", {})
         for name, path in request.new_skills.items():
-            # 草稿中试填但最终未分配的目录不注册，也不影响最终配置校验。
-            if name not in selected_skills and "all" not in policies:
+            # 注册与授权分开，显式添加的 Skill 不会自动写入仓库或 Agent 白名单。
+            if not request.register_new_skills and name not in selected_skills and "all" not in policies:
                 continue
             if not name.strip() or not path.strip():
                 raise ValueError("新增 Skill 需要名称和服务端目录")

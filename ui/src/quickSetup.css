@@ -29,6 +29,26 @@
 .quick-setup input:is(:autofill, :-webkit-autofill) { animation: quick-setup-autofill .001s; }
 @keyframes quick-setup-autofill { from { opacity: 1; } to { opacity: 1; } }
 .quick-setup-agent { padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
+/* 添加入口紧邻策略标题，已添加的目录和移除操作单独排列。 */
+.setup-skill-heading, .setup-skill-folder { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; }
+.setup-skill-heading .button.secondary { padding: 7px 12px; color: var(--accent); border-color: #315948; background: #10251c; }
+.setup-pending-skill { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 12px; }
+.setup-pending-skill .field > span { color: var(--bright); font-size: 13px; overflow-wrap: anywhere; }
+.setup-pending-skill .button { min-height: 40px; }
+/* 新建表单较长，仅滚动内容，始终保留取消和提交入口。 */
+.quick-setup.setup-add-skill { width: min(700px, calc(100vw - 32px)); }
+.setup-add-skill .quick-setup-header { padding-block: 14px; border-bottom: 1px solid var(--line); }
+.setup-add-skill .quick-setup-header h2 { font-size: 18px; }
+.setup-add-skill .quick-setup-body { min-height: 0; overscroll-behavior: contain; }
+.setup-skill-modes { display: flex; gap: 4px; margin-bottom: 20px; padding: 4px; background: #090f18; border-radius: 10px; }
+.setup-skill-modes button { flex: 1; padding: 9px 4px; border: 1px solid transparent; border-radius: 7px; color: var(--muted); background: transparent; font-size: 13px; text-wrap: balance; cursor: pointer; }
+.setup-skill-modes button:hover { color: var(--bright); }
+.setup-skill-modes button[aria-pressed="true"] { color: var(--accent); background: #14291e; border-color: #315948; }
+.setup-add-skill .field { font-size: 13px; }
+.setup-add-skill .field textarea { min-height: 0; resize: vertical; }
+.setup-add-skill .field small { font-size: 11px; color: var(--muted); }
+.setup-add-skill .quick-setup-footer > span { line-height: 1.6; }
+.setup-add-skill .alert { margin: 0 20px 12px; overflow-wrap: anywhere; max-height: 20dvh; overflow: auto; }
 .quick-setup-skill-options { display: flex; gap: 12px 20px; flex-wrap: wrap; margin-top: 12px; }
 .quick-setup-skill-options label { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; font-size: 13px; }
 .quick-setup details summary { cursor: pointer; color: var(--blue); margin-bottom: 14px; }
@@ -51,6 +71,8 @@
 .quick-setup-exit-actions .button { min-width: 110px; }
 .quick-setup-exit :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 @media (max-width: 650px) {
+  .setup-skill-modes button { flex-basis: auto; font-size: 12px; }
+  .setup-add-skill .quick-setup-footer { flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
   .quick-setup-header, .quick-setup-footer, .quick-setup-body { padding: 16px; }
   .quick-setup-steps { gap: 6px; padding: 10px; }
   .quick-setup-steps li { flex-direction: column; font-size: 10px; text-align: center; }

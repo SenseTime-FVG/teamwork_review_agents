@@ -14,7 +14,7 @@ GitHub、GitLab 使用默认 API 地址，自定义用于指定 GitHub Enterpris
 
 ## Skill 隔离
 
-仓库策略默认禁止所有。向导支持选择已注册的 Skill 或引用新的服务端目录，也可为关联 Agent 和子 Agent 添加独立配置。独立配置直接生效，未配置的 Agent 使用仓库与 Agent 全局策略的交集。向导不改共享 Agent，保留本次未涉及的 Agent 独立项。Agent 改名或删除同步维护引用。
+仓库策略默认禁止所有。向导支持选择已注册的 Skill，也可在第 4 步[新建、导入或引用 Skill](design-quick-setup-skills.md)。新建或导入的文件立即保留在服务端，配置引用随向导完成时注册。关联 Agent 和子 Agent 可添加独立配置。独立配置直接生效，未配置的 Agent 使用仓库与 Agent 全局策略的交集。向导不改共享 Agent，保留本次未涉及的 Agent 独立项。Agent 改名或删除同步维护引用。
 
 ## 保存和检查
 

@@ -1,0 +1,88 @@
+async (page) => {
+  // 在本地构建页用 Playwright CLI 的 run-code 执行，拦截全部接口，避免改动实际配置。
+  const config = {
+    skills: { existing: { path: "./skills/existing" } },
+    agents: { root: { prompt: "审核", allowed_sub_agents: ["child"] }, child: { prompt: "辅助" } },
+    rules: [{ name: "审核", events: ["change_request.opened"], agents: ["root"] }],
+    providers: {}, repositories: [], scheduled_rules: [],
+  };
+  const replies = {
+    "/api/config": { revision: "demo", document: config },
+    "/api/options": { events: ["change_request.opened"] },
+    "/api/status": { stats: { runs: {}, events: {}, change_requests: {} } },
+    "/api/events": { items: [], total: 0, page: 1, page_size: 10, total_pages: 1 },
+    "/api/codex/runtime-options": { models: [], inherited_model: {}, inherited_settings: {} },
+  };
+  replies["/api/change-requests"] = replies["/api/events"];
+  const writes = [];
+  await page.route("**/api/**", route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === "GET") return route.fulfill({ json: replies[path] ?? [] });
+    if (path === "/api/skill-directories") {
+      const { name } = req.postDataJSON();
+      return route.fulfill({ json: { name, valid: true, path: "./skills/" + name } });
+    }
+    if (path === "/api/skill-directories/inspect") {
+      return route.fulfill({ json: { name: "server", valid: true, path: req.postDataJSON().path } });
+    }
+    if (path === "/api/setup/preview" || path === "/api/setup/complete") {
+      const draft = req.postDataJSON();
+      writes.push(draft);
+      return route.fulfill({ json: path.endsWith("preview") ? { ...draft, rules: [] } : replies["/api/config"] });
+    }
+    return route.abort();
+  });
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const button = (root, name) => root.getByRole("button", { name, exact: true });
+  const wizard = page.getByRole("dialog", { name: "一键配置" });
+  const modal = page.getByRole("dialog", { name: "添加 Skill" });
+  const add = button(wizard, "+ 添加 Skill");
+  page.setDefaultTimeout(4000);
+  await page.reload();
+  await button(page, "一键配置").first().click();
+  await button(wizard, "下一步").click();
+  await wizard.locator('[name="repository-remote"]').fill("https://github.com/example/demo");
+  await wizard.locator('[aria-label="平台凭据"]').waitFor();
+  await wizard.locator('[name="platform-access-token"]').click();
+  await wizard.locator('[name="platform-access-token"]').fill("test-only");
+  await button(wizard, "下一步").click();
+  await button(wizard, "下一步").click();
+  await add.click();
+  await page.keyboard.press("Escape");
+  await modal.waitFor({ state: "detached" });
+  check(await add.evaluate(el => document.activeElement === el), "Esc 应只关闭添加框并恢复焦点");
+  await add.click();
+  await button(modal, "从电脑导入文件夹").click();
+  check(await modal.locator("input[webkitdirectory]").count() === 1, "导入应选择完整目录");
+  await button(modal, "新建 Skill").click();
+  await modal.getByLabel(/^配置 ID/).fill("existing");
+  await button(modal, "创建并添加").click();
+  await modal.getByText(/ID 已存在/).waitFor();
+  await modal.getByLabel(/^配置 ID/).fill("new-id");
+  await modal.getByLabel(/^Skill 名称/).fill("my-review");
+  await modal.getByLabel(/^描述/).fill("测试用审核");
+  await modal.getByLabel(/^操作说明/).fill("测试说明");
+  await button(modal, "创建并添加").click();
+  await add.click();
+  await button(modal, "引用已有目录").click();
+  await modal.getByLabel(/^包含 SKILL/).fill("./server");
+  await button(modal, "添加到草稿").click();
+
+  // 只给子 Agent 分配，移除目录时也要清理已选的独立项。
+  await button(wizard, "+ 添加 Agent").click();
+  await wizard.getByLabel("选择独立配置的 Agent").selectOption("child");
+  const child = wizard.locator(".skill-override");
+  await child.getByText("仅允许所选", { exact: true }).click();
+  for (const id of ["server", "new-id"]) await child.getByText(id, { exact: true }).click();
+  await button(wizard, "移除待注册 Skill server").click();
+  await button(wizard, "检查配置").click();
+  await button(wizard, "完成配置").waitFor();
+  check(writes.length === 1, "预览前不应提交配置");
+  await button(wizard, "完成配置").click();
+  await wizard.waitFor({ state: "detached" });
+  check(writes.length === 2 && JSON.stringify(writes[0]) === JSON.stringify(writes[1]), "预览和完成的配置应一致");
+  const draft = writes[1];
+  check(draft.register_new_skills && draft.new_skills["new-id"] === "./skills/my-review" && !draft.new_skills.server, "注册列表错误");
+  check(draft.allowed_skills === null && draft.agent_skills.child.join() === "new-id" && !("root" in draft.agent_skills), "授权范围错误");
+}
