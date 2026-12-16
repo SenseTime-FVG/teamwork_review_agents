@@ -201,7 +201,9 @@ Teamwork 启动的后台 Codex 会关闭原生项目指令发现，因此源分�
 | `DOC_UPDATE_INDEX_PATH` | `docs/README.md` |
 | `DOC_UPDATE_EXCLUDE_DIRECTORIES` | `vendor,generated` |
 
-以上配置变量只需在对应 Agent 的环境变量中开启“传给 Prompt”；它们会在模型启动前直接渲染到内置 Prompt，不需要模型通过 Bash、`env` 或 `printenv` 再次读取。“传给进程”仅在确实需要让 Agent 启动的命令读取变量时开启。`REVIEW_AUTO_MERGE` 只有去除空白且不区分大小写等于 `true` 时，通用审核 Agent 才会在全部门禁通过后自动合并，缺失或其他值均只审核和评论。`REVIEW_SKILLS` 不是仓库路径；Skill 应导入本服务后再分配给 Agent。
+以上配置变量只需在对应 Agent 的环境变量中开启“传给 Prompt”；它们会在模型启动前直接渲染到内置 Prompt，不需要模型通过 Bash、`env` 或 `printenv` 再次读取。“传给进程”仅在确实需要让 Agent 启动的命令读取变量时开启。`REVIEW_AUTO_MERGE` 只有去除空白且不区分大小写等于 `true` 时，通用审核 Agent 才会在全部门禁通过后自动合并，缺失或其他值均只审核和评论。
+
+通用审核模板用 `REVIEW_SKILLS` 指定必用的审核 Skill。请先将 Skill 分配给 Agent，再填写其 `SKILL.md` 头部的 `name`。留空表示没有专属审核 Skill，直接使用通用审核标准。勾选 Skill 不会自动填写这个变量。
 
 已有部署升级时，请将组合更新入口使用的 `DEPENDENCY_AUTO_UPDATE_AGENT_NAME` 改名为 `DEPENDENCY_REVIEWER_AGENT_NAME`，将 `INCREMENTAL_DOC_UPDATE_AGENT_NAME` 改名为 `INCREMENTAL_DOC_UPDATER_AGENT_NAME`。请检查配置这些变量的全局、Agent 和仓库环境，保留原值并开启“Prompt”；无需开启“进程”，但若原来有命令依赖它，也应同步检查命令中的变量引用。新入口不再读取旧名称，也不会自动改写已有配置；未迁移时子 Agent 名称会为空，入口将按既有校验规则停止。
 
@@ -260,7 +262,9 @@ Prompt 使用沙盒化 Jinja2 渲染，支持 `{{ VARIABLE }}` 和 `{% if %}` �
 
 “SKILL”页支持三种来源：直接新建受管 `SKILL.md`、从电脑导入完整 Skill 文件夹，以及注册服务端已有目录。受管 Skill 可以在线编辑名称、用于发现和匹配的 `description` 及 Markdown 操作说明；更新根 `SKILL.md` 时会保留扩展 frontmatter 和同目录的 `scripts/`、`references/`、`assets/` 等资源。外部目录保持只读，移除配置引用也不会删除磁盘上的 Skill 文件。
 
-仓库详情通过三张单选卡片明确配置 Skill 策略。“不额外限制”是默认状态；“仅允许所选”要求至少选择一个全局 Skill；“禁止所有 Skill”会让该仓库触发的根 Agent 和 sub-agent 都不装载 Skill。每次运行都会用当前 Agent 自身的 `skills` 与仓库策略重新计算有效列表。
+仓库详情通过三张单选卡片明确配置 Skill 策略。“不额外限制”是默认状态；“仅允许所选”要求至少选择一个全局 Skill；“禁止所有 Skill”会让该仓库触发的根 Agent 和 sub-agent 都不装载 Skill。每次运行先取仓库为当前 Agent 设置的 `agent_skills`，未设置时使用 Agent 自身的 `skills`，再应用仓库策略。
+
+模型基座和外部 API Provider 启动时只收到可用 Skill 的 `name`、`description` 和工作区内的 `SKILL.md` 路径。Agent 按任务描述选择 Skill，使用前通过 `execute_command` 读取完整说明。Prompt 明确要求使用的 Skill 须逐个读取并执行。完整 Codex CLI 模式沿用原生发现机制。
 
 ## 触发规则与定时调度
 
@@ -392,7 +396,7 @@ Teamwork 托管的模型循环每轮新请求都会重新从主模型开始尝�
 
 托管模型循环的交互轮数上限通过 `runtime.max_tool_rounds` 配置，默认 **256**。Agent 的 `max_tool_rounds` 可单独覆盖，省略或 `null` 表示继承全局；表单显示当前有效轮数及来源。根 Agent 与子 Agent 各自计数，一次正常模型请求及其返回工具的执行算一轮，同轮多个工具仍算一轮，摘要请求及同轮回退不额外计数；预算在运行开始时确定，压缩与热更新不重置。含当前请求剩余 32 轮时提示梳理待办，提醒不能代替必要验证。最后一轮返回最终答复仍可完成，否则明确记录“轮次耗尽、任务未完成”，保留用量和日志，错误码为 `agent_tool_round_limit`，不再自动从头重试。原有取消及超时机制保留，未新增主 Agent 总时限；完整 Codex CLI 模式不套用此上限。
 
-托管模型循环默认开启历史压缩：系统指令、权限约束、Skill 正文、工具定义、输出 Schema 和原始任务 Prompt 原样保留，仅将较早的完整执行回合归纳为文本交接摘要。摘要从当前完整对话深拷贝出独立副本，保留原 system prompt、消息角色、模型回复及工具调用/结果结构，再在末尾追加简短交接请求；沿用当前 Provider、模型、推理参数和工具定义，但禁止工具调用、解除原任务输出 Schema。完整副本装不下时明确报错并保留原历史，不再转为 JSON 文本分片。摘要以 assistant 历史材料回传，不变成新的系统指令；近期调用与结果成组保留，专用压缩消息不进入正常历史。交接记录已完成检查及重查条件、修改/提交/推送状态、失败操作、待办和证据位置，恢复后继续同一次任务。普通工具结果完整脱敏后送给模型，不再默认按 4KB 截掉中间内容。大结果提供可补读的完整文件，和历史摘要是两种不同机制。文本摘要有损，不能替代原始证据；关键事实不确定时应重新定向读取文件或查询状态，而不是重复执行提交、推送等已完成操作。
+托管模型循环默认开启历史压缩：系统指令、权限约束、Skill 清单、工具定义、输出 Schema 和原始任务 Prompt 原样保留，仅将较早的完整执行回合归纳为文本交接摘要。按需读取的 Skill 正文随对应工具结果参与压缩。摘要从当前完整对话深拷贝出独立副本，保留原 system prompt、消息角色、模型回复及工具调用/结果结构，再在末尾追加简短交接请求；沿用当前 Provider、模型、推理参数和工具定义，但禁止工具调用、解除原任务输出 Schema。完整副本装不下时明确报错并保留原历史，不再转为 JSON 文本分片。摘要以 assistant 历史材料回传，不变成新的系统指令；近期调用与结果成组保留，专用压缩消息不进入正常历史。交接记录已完成检查及重查条件、修改/提交/推送状态、失败操作、待办和证据位置，恢复后继续同一次任务。普通工具结果完整脱敏后送给模型，不再默认按 4KB 截掉中间内容。大结果提供可补读的完整文件，和历史摘要是两种不同机制。文本摘要有损，不能替代原始证据；关键事实不确定时应重新定向读取文件或查询状态，而不是重复执行提交、推送等已完成操作。
 
 上下文窗口通过 `context_window_tokens` 分层配置，完整示例见 `config_example.yaml`。Provider 留空统一使用 **272000**；全局默认模型和每个全局回退项留空时跟随各自 Provider。Agent 继承全局模型时跟随全局默认模型的有效窗口；Agent 显式选择 Provider 时改为跟随该 Provider（即使与全局 Provider 相同），不继承全局窗口覆盖。每个 Agent 回退项同样独立跟随自己的 Provider。各节点显式值优先，省略或 `null` 表示继承；UI 在编辑和只读状态均展示具体数值与来源，保存不会将继承值固化。运行快照记录每个候选的窗口，模型切换时重新预算；不再读取 Codex 模型缓存中的窗口。配置值不代表模型实际容量，请按上游能力填写；也不会向外部 API 注入非标准参数。旧 `runtime.context_compaction.default_context_window_tokens` 和 `model_context_windows` 会迁移到可见字段，新字段优先；未使用的旧模型覆盖以 `legacy_model_context_windows` 归档保留、不参与运行，启用时需重新配置。
 
@@ -410,7 +414,7 @@ Teamwork 托管的模型循环每轮新请求都会重新从主模型开始尝�
 
 删除 API Provider 时，如果全局默认模型引用它，全局默认会先回退到 `codex-cli`；所有显式引用它的 Agent 会清除自己的 Provider 与模型并改为继承新的全局默认。停用与删除不同：停用会保留全部引用，新运行直接明确失败，不会悄悄改用其他模型。如果回退后的 Codex CLI 本身处于停用状态，配置迁移仍会完成，但需要重新启用或更换全局默认后才能运行。
 
-Codex CLI 内置 Provider 默认使用基座模式，也可以在详情中切换为完整 CLI 模式。基座模式和外部 API Provider 由 Teamwork 提供 `execute_command`、`apply_patch`、白名单 `invoke_agent`，以及按 Agent 配置开放的 `publish_comment`，负责函数调用回传、Skill 指令、日志、取消、超时和 Token 用量；它们不继承完整 Codex CLI 的内置工具、用户 MCP 或仓库 `.codex/config.toml`。Codex OAuth token 和外部 API Key 都只用于宿主模型请求。
+Codex CLI 内置 Provider 默认使用基座模式，也可以在详情中切换为完整 CLI 模式。基座模式和外部 API Provider 由 Teamwork 提供 `execute_command`、`apply_patch`、白名单 `invoke_agent`，以及按 Agent 配置开放的 `publish_comment`，负责函数调用回传、Skill 清单、日志、取消、超时和 Token 用量；它们不继承完整 Codex CLI 的内置工具、用户 MCP 或仓库 `.codex/config.toml`。Codex OAuth token 和外部 API Key 都只用于宿主模型请求。
 
 ## Teamwork 跨平台外层沙盒
 
@@ -665,6 +669,7 @@ sub-agent，并终止对应 Codex 进程树。两类取消的业务语义不同�
 | [`docs/design-model-runtime-log-normalization.md`](docs/design-model-runtime-log-normalization.md) | 模型运行消息与日志归一化设计 |
 | [`docs/design-managed-skill-authoring.md`](docs/design-managed-skill-authoring.md) | 受管 Skill 在线新建与编辑设计 |
 | [`docs/design-repository-skill-policy.md`](docs/design-repository-skill-policy.md) | 仓库级 Skill 三态策略与运行时交集设计 |
+| [`docs/design-skill-discovery.md`](docs/design-skill-discovery.md) | Skill 清单、按需读取与审核必用项 |
 | [`docs/design-combined-update-dependency-failure-continuation.md`](docs/design-combined-update-dependency-failure-continuation.md) | 组合更新中依赖失败后的文档续跑设计 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 本地开发、测试和前端联调 |
 | [`docs/implementation-plan.md`](docs/implementation-plan.md) | 历史实施阶段和验收记录 |

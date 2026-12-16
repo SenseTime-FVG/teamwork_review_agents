@@ -59,7 +59,7 @@ from .run_control import RunControl, RunStop, active_run_control, cancellation_s
 from .tool_results import ToolResultError, ToolResultStore
 from .sandbox_git import SandboxGitError, current_sandbox_git
 from .sandbox_curl import current_sandbox_curl
-from .skill_files import SkillProjection
+from .skill_files import SkillProjection, read_skill_metadata
 from .subprocess_utils import (
     WINDOWS_REQUIRED_ENVIRONMENT_NAMES,
     remove_environment_names,
@@ -1670,7 +1670,7 @@ def _instructions(
     provider_name: str = "Codex",
     agent_name: str | None = None,
 ) -> str:
-    """构造 Teamwork 运行时边界并内联已选 Skill 指令。"""
+    """构造运行时边界和可用 Skill 清单，正文由 Agent 按需读取。"""
 
     sections = [
         f"你是由 Teamwork 编排的编码 Agent，当前模型由 {provider_name} 提供。",
@@ -1687,19 +1687,24 @@ def _instructions(
     ]
     if personality and personality != "none":
         sections.append(f"交互风格：{personality}。")
+    # 共用工作区的 Agent 各自筛选清单，只公开当前 Agent 可用的工作区副本。
+    catalog = []
     selected = set(effective_skill_ids(agent, repository, agent_name))
     for skill_id, path in sorted(skill_files.items()):
         if skill_id not in selected:
             continue
-        content = path.read_text(encoding="utf-8")
+        metadata = read_skill_metadata(path.parent)
+        catalog.append(
+            {"name": metadata.name, "description": metadata.description, "path": str(path)}
+        )
+    if catalog:
         sections.append(
-            "\n".join(
-                [
-                    f"# 已启用 Skill：{skill_id}",
-                    f"投影文件：{path}",
-                    content,
-                ]
-            )
+            "# 可用 Skill\n"
+            "只从下列清单中选用 Skill。遵循任务 Prompt 对 Skill 的要求，"
+            "明确要求使用的必须执行，其余按 description 判断是否需要。"
+            "使用前通过 execute_command 完整读取对应 path 指向的 SKILL.md，"
+            "按其中的步骤执行，并相对于该文件所在目录读取所需资源。\n"
+            + json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
         )
     return "\n\n".join(sections)
 

@@ -392,6 +392,7 @@ agents:
     # 只授予 invoke_agent 调用权限；空数组表示不能委托其他 Agent。
     allowed_sub_agents: []
     # 可选：当前 Agent 独立装载的 Skill ID，不继承给 sub-agent。
+    # 模型基座和外部 API 默认只接收名称、描述和工作区路径，Agent 按需读取正文。
     # skills: []
     # 可选：output_schema、skip_git_repo_check 和 extra_codex_args 仍可按需配置。
     environment:
@@ -410,6 +411,7 @@ agents:
         expose_to_process: false
       # 下面三个变量会在模型启动前直接渲染进 prompts/general-review.md。
       # 留空或省略时，Prompt 会按自身规则执行自动发现或使用默认行为。
+      # REVIEW_SKILLS 按 SKILL.md 中的 name 指定必用项。留空表示没有专属审核 Skill。
       # REVIEW_SKILLS:
       #   value: 'security-review, style-review'
       #   secret: false

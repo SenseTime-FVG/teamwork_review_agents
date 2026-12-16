@@ -35,7 +35,7 @@ Teamwork 当前只在 Agent 上配置 Skill 列表。同一个 Agent 被多个�
 
 ## 运行时边界
 
-Codex CLI 模式只把交集内 Skill 标记为启用。模型基座模式只把交集内 `SKILL.md` 注入模型指令，并以交集数量记录运行日志。
+Codex CLI 模式只把交集内 Skill 标记为启用。模型基座和外部 API Provider 只向模型列出交集内 Skill 的名称、描述及工作区文件路径，正文由 Agent 按需读取。运行日志中的 `skill_count` 统计可用数量。
 
 Skill 投影继续覆盖应用配置中的 Skill，以兼容 sub-agent 继承父工作区但使用不同 Agent 白名单的现有机制。仓库策略与 Agent 策略控制运行时装载，不把 Skill 文件本身作为机密隔离边界。
 
