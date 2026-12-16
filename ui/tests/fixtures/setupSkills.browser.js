@@ -2,7 +2,7 @@ async (page) => {
   // 在本地构建页用 Playwright CLI 的 run-code 执行，拦截全部接口，避免改动实际配置。
   const config = {
     skills: { existing: { path: "./skills/existing" } },
-    agents: { root: { prompt: "审核", allowed_sub_agents: ["child"] }, child: { prompt: "辅助" } },
+    agents: { root: { prompt: "审核", allowed_sub_agents: ["child"] }, child: { prompt: "辅助" }, outside: {} },
     rules: [{ name: "审核", events: ["change_request.opened"], agents: ["root"] }],
     providers: {}, repositories: [], scheduled_rules: [],
   };
@@ -79,7 +79,14 @@ async (page) => {
 
   // 只给子 Agent 分配，移除目录时也要清理已选的独立项。
   await button(wizard, "+ 添加 Agent").click();
-  await wizard.getByLabel("选择独立配置的 Agent").selectOption("child");
+  const picker = wizard.getByRole("combobox", { name: "选择独立配置的 Agent" });
+  const agents = wizard.getByRole("listbox", { name: "可选 Agent" });
+  check((await agents.getByRole("option").count()) === 2, "向导只能选择已关联的 Agent");
+  await picker.press("Escape");
+  check(!await agents.count() && !await page.getByRole("alertdialog").count(), "Esc 应只收起候选");
+  await button(wizard, "展开 Agent 列表").click();
+  await picker.fill("CHILD");
+  await picker.press("Enter");
   const child = wizard.locator(".skill-override");
   await child.getByText("仅允许所选", { exact: true }).click();
   for (const id of ["server", "new-id"]) await child.getByText(id, { exact: true }).click();
@@ -101,7 +108,9 @@ async (page) => {
   await shared.getByRole("option", { name: "REVIEW_SKILLS" }).click();
   await shared.getByLabel("REVIEW_SKILLS 的变量值").fill("my-review");
   await button(group, "+ 添加 Agent").click();
-  await group.getByLabel("选择独立环境变量的 Agent").selectOption("child");
+  // 第 4 步配置过 Skill 的 Agent 在第 5 步仍可配置独立环境变量。
+  await group.getByRole("combobox", { name: "选择独立环境变量的 Agent" }).fill("chi");
+  await group.getByRole("option", { name: "child" }).click();
   await group.getByLabel("CHILD_ONLY 的变量值").fill("child-setting");
   await button(wizard, "上一步").click();
   await button(wizard, "下一步").click();

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AgentPicker } from "./AgentPicker";
 import { ChoiceCards, SingleChoiceCards } from "./ChoiceCards";
 import { effectiveSkills } from "./skillPolicy";
 import type { Agent, AgentSkillPolicies, Skill, SkillPolicy } from "./types";
@@ -83,19 +84,15 @@ export function RepositorySkillEditor(props: {
             <strong>Agent 独立 Skill 配置</strong>
             <p>独立策略直接生效，优先于仓库和 Agent 全局策略。删除后恢复交集。</p>
           </div>
-          <button type="button" className="button secondary" disabled={!remaining.length}
-            onClick={() => setAdding(!adding)}>{adding ? "取消" : "+ 添加 Agent"}</button>
+          {!adding && <button type="button" className="button secondary" disabled={!remaining.length}
+            onClick={() => setAdding(true)}>+ 添加 Agent</button>}
         </div>
         {adding && remaining.length > 0 && (
-          <select aria-label="选择独立配置的 Agent" autoFocus value="" onChange={(event) => {
-            const name = event.target.value;
-            if (!remaining.includes(name)) return;
+          <AgentPicker label="选择独立配置的 Agent" names={remaining} onCancel={() => setAdding(false)} onSelect={name => {
+            // 建立独立策略后仍从“禁止所有”开始。
             props.onOverridesChange({ ...props.overrides, [name]: null });
             setAdding(false);
-          }}>
-            <option value="" disabled>选择 Agent…</option>
-            {remaining.map((name) => <option key={name} value={name}>{name}</option>)}
-          </select>
+          }} />
         )}
         {!assigned.length && !adding && (
           <div className="choice-empty">暂无独立配置，所有 Agent 使用仓库与全局策略的交集。</div>

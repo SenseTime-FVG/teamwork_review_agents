@@ -1176,7 +1176,6 @@ tbody tr:last-child td { border-bottom: 0; }
 .environment-name-input .model-combobox-options { max-height: min(240px, 35vh); overscroll-behavior: contain; }
 .environment-name-input .model-combobox-option > span { font-size: 11px; }
 .environment-name-input .error-text { display: block; margin-top: 5px; font-size: 11px; }
-.repository-agent-environments > select { width: min(100%, 380px); border: 1px solid var(--line); border-radius: 8px; background: #090f18; color: var(--text); font: inherit; padding: 10px 12px; }
 .repository-agent-environment { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--line); background: #0b131e; border-radius: 10px; }
 .repository-agent-environment .nested-section { margin: 0; padding: 0; border: none; }
 .repository-agent-environment h2 { color: var(--accent); }

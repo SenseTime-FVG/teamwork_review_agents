@@ -1,0 +1,22 @@
+/* 搜索框和菜单共用宽度，窄屏长名称在选项内部换行。 */
+.agent-picker-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.agent-picker-row > .button { flex: none; height: 38px; padding: 0 13px; font-size: 12px; }
+.agent-picker { position: relative; flex: 0 1 480px; min-width: 0; }
+.agent-picker-field { display: flex; align-items: center; height: 38px; border: 1px solid #29374a; border-radius: 8px; background: #090f18; color: var(--muted); }
+.agent-picker-field > svg { position: absolute; left: 12px; pointer-events: none; }
+.agent-picker-field:focus-within { border-color: #47775d; box-shadow: 0 0 0 3px #60d39412; color: var(--accent); }
+.agent-picker-field input { flex: 1; min-width: 0; height: 100%; padding: 0 0 0 36px; border: 0; background: transparent; color: var(--text); font-size: 13px; }
+.agent-picker-field input::placeholder { color: var(--muted); }
+.agent-picker .agent-picker-field input:focus-visible { outline: none; }
+.agent-picker-field button { display: grid; place-items: center; width: 36px; height: 100%; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.agent-picker-field button[aria-expanded="true"] svg { transform: rotate(180deg); }
+@media (prefers-reduced-motion: no-preference) {
+  .agent-picker-field button svg { transition: transform .15s ease; }
+}
+
+/* 菜单在输入框旁浮动，滚轮停在列表边缘时不带动向导。 */
+.agent-picker-menu { position: absolute; z-index: 16; inset: calc(100% + 6px) 0 auto; padding: 5px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #384a60 transparent; border: 1px solid #304156; border-radius: 10px; background: #0e1622; box-shadow: 0 12px 32px #0007; }
+.agent-picker-menu.above { top: auto; bottom: calc(100% + 6px); }
+.agent-picker-menu [role="option"] { display: block; width: 100%; padding: 9px 11px; border: 0; border-radius: 6px; background: transparent; color: #c6d2e1; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; text-align: left; cursor: pointer; }
+.agent-picker-menu [aria-selected="true"] { background: #153126; color: #81e5ae; }
+.agent-picker-menu [role="status"] { padding: 16px; text-align: center; color: var(--muted); font-size: 12px; }
