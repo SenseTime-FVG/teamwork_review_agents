@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from jinja2 import Undefined, nodes
+from jinja2 import Undefined, meta, nodes
 from jinja2.exceptions import TemplateError
 from jinja2.sandbox import SandboxedEnvironment
 
@@ -136,6 +136,16 @@ def _repository_cli_defaults(
             value=host, expose_to_prompt=False, expose_to_process=True,
         ),
     }
+
+
+# 这些名称由服务按运行场景注入，不能通过 Agent 环境变量覆盖。
+RUNTIME_VARIABLE_NAMES = frozenset({
+    "REPOSITORY_ID", "REPOSITORY_PROJECT", "REPOSITORY_WORKSPACE", "RUN_ID",
+    "SCHEDULE_RULE_NAME", "SCHEDULE_OCCURRENCE_ID", "SCHEDULED_AT",
+    "SCHEDULE_BRANCH", "SCHEDULE_HEAD_SHA",
+    "MR_NUMBER", "MR_TITLE", "MR_STATE", "MR_HEAD_SHA", "MR_SOURCE_BRANCH",
+    "MR_TARGET_BRANCH", "MR_URL", "EVENT_TYPE",
+})
 
 
 def runtime_variables(
@@ -288,12 +298,39 @@ def resolve_repository_process_environment(
     )
 
 
+def _normalize_prompt(template: str) -> str:
+    """变量识别、工具选择和渲染共用旧式占位符转换规则。"""
+
+    return TEMPLATE_PATTERN.sub(lambda match: "{{ " + match.group(1) + " }}", template)
+
+
+def prompt_variable_names(template: str) -> list[str]:
+    """按模板引用顺序列出可配置的外部变量，不读取变量值或渲染模板。"""
+
+    try:
+        syntax = PROMPT_TEMPLATE_ENVIRONMENT.parse(_normalize_prompt(template))
+        external = meta.find_undeclared_variables(syntax) - RUNTIME_VARIABLE_NAMES
+    except TemplateError as exc:
+        # 文件可能含有私有内容，识别失败只返回行号。
+        line = getattr(exc, "lineno", None)
+        location = f"第 {line} 行" if line else ""
+        raise PromptRenderError(f"请检查 Prompt {location}的模板语法") from exc
+    except RecursionError as exc:
+        raise PromptRenderError("Prompt 模板嵌套过深") from exc
+
+    # Jinja 的外部变量集合会排除循环变量、宏参数和局部赋值，但不保留顺序。
+    return list(dict.fromkeys(
+        node.name for node in syntax.find_all(nodes.Name)
+        if node.ctx == "load" and node.name in external
+        and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", node.name)
+    ))
+
+
 def prompt_allows_ci_wait(template: str, values: dict[str, str]) -> bool:
     """使用审核开关的模板按实际模式裁剪等待工具，普通 Agent 保持原有能力。"""
 
-    normalized = TEMPLATE_PATTERN.sub(lambda match: "{{ " + match.group(1) + " }}", template)
     try:
-        syntax = PROMPT_TEMPLATE_ENVIRONMENT.parse(normalized)
+        syntax = PROMPT_TEMPLATE_ENVIRONMENT.parse(_normalize_prompt(template))
     except TemplateError as exc:
         message = getattr(exc, "message", None) or str(exc)
         raise PromptRenderError(f"Prompt 模板渲染失败：{message}") from exc
@@ -305,12 +342,8 @@ def prompt_allows_ci_wait(template: str, values: dict[str, str]) -> bool:
 def render_prompt(template: str, values: dict[str, str]) -> str:
     """使用沙盒 Jinja 渲染 Prompt，并兼容旧 `${{NAME}}` 语法。"""
 
-    normalized = TEMPLATE_PATTERN.sub(
-        lambda match: "{{ " + match.group(1) + " }}",
-        template,
-    )
     try:
-        return PROMPT_TEMPLATE_ENVIRONMENT.from_string(normalized).render(values)
+        return PROMPT_TEMPLATE_ENVIRONMENT.from_string(_normalize_prompt(template)).render(values)
     except TemplateError as exc:
         message = getattr(exc, "message", None) or str(exc)
         raise PromptRenderError(f"Prompt 模板渲染失败：{message}") from exc

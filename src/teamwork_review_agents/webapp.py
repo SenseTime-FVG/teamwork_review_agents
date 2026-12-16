@@ -33,7 +33,7 @@ from .config import ModelProviderConfig
 from .config_manager import ConfigManager, ConfigRevisionConflict
 from .quick_setup import SetupRequest, check_setup_connection, setup_summary
 from .codex_settings import codex_home, inspect_runtime_options
-from .environment import PromptRenderError, render_prompt
+from .environment import PromptRenderError, prompt_variable_names, render_prompt
 from .events import (
     FIELD_EVENTS,
     TARGET_COMMITS_CHANGED_EVENT,
@@ -42,7 +42,12 @@ from .events import (
     create_manual_replay_event,
     detect_events,
 )
-from .prompt_files import MAX_PROMPT_FILE_BYTES, import_prompt_file, list_prompt_files
+from .prompt_files import (
+    MAX_PROMPT_FILE_BYTES,
+    import_prompt_file,
+    list_prompt_files,
+    read_prompt_for_variables,
+)
 from .model_provider_client import (
     ExternalModelClient,
     discover_model_catalog,
@@ -255,6 +260,13 @@ class PromptPreviewRequest(BaseModel):
 
     template: str
     variables: dict[str, str] = Field(default_factory=dict)
+
+
+class PromptVariablesRequest(BaseModel):
+    """识别变量只需要一种模板来源，不接收变量值。"""
+
+    template: str | None = None
+    prompt_file: str | None = None
 
 
 class SkillInspectRequest(BaseModel):
@@ -1416,6 +1428,22 @@ def create_app(
         except PromptRenderError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"rendered": rendered}
+
+    @app.post("/api/prompts/variables")
+    def prompt_variables(body: PromptVariablesRequest) -> dict[str, list[str]]:
+        """在工作线程内读取并解析模板，只返回可配置的变量名。"""
+
+        if (body.template is None) == (body.prompt_file is None):
+            raise HTTPException(status_code=422, detail="请选择文件或内联模板中的一种")
+        try:
+            template = body.template
+            if template is None:
+                template = read_prompt_for_variables(manager.config, body.prompt_file or "")
+            if len(template.encode("utf-8")) > MAX_PROMPT_FILE_BYTES:
+                raise ValueError("自动识别变量的 Prompt 不能超过 1 MiB")
+            return {"names": prompt_variable_names(template)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/prompt-files")
     async def prompt_files() -> list[dict[str, Any]]:
