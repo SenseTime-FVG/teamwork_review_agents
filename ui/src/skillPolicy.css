@@ -7,7 +7,6 @@
 .skill-override-head > strong { color: var(--accent); font-size: 13px; }
 .skill-override-head button { min-height: 32px; padding: 6px 12px; font-size: 12px; }
 .skill-override { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: #0b131e; }
-.skill-overrides select { width: min(100%, 380px); padding: 10px 12px; color: var(--text); background: #090f18; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
 .skill-policy-picker .choice-card span { min-width: 0; overflow-wrap: anywhere; }
 .skill-policy-preview summary { color: var(--accent); cursor: pointer; font-size: 12px; }
 .skill-policy-preview dl { margin: 10px 0 0; }

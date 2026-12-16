@@ -25,7 +25,9 @@ import { usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
-import { EnvironmentChevron, EnvironmentNameInput } from "./EnvironmentNameInput";
+import { AgentPicker } from "./AgentPicker";
+import { DropdownChevron } from "./DropdownChevron";
+import { EnvironmentNameInput } from "./EnvironmentNameInput";
 import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnvironmentProps } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
@@ -1493,7 +1495,7 @@ function EnvironmentEditor(props: {
                 <SelectControl
                   value={source}
                   ariaLabel="变量来源"
-                  chevron={props.candidates ? <EnvironmentChevron /> : undefined}
+                  chevron={props.candidates ? <DropdownChevron /> : undefined}
                   options={[
                     { value: "value", label: "固定值" },
                     { value: "system", label: "宿主机环境" },
@@ -5048,18 +5050,14 @@ function RepositoryEnvironmentEditor(props: RepositoryEnvironmentProps) {
           <h2>Agent 独立环境变量</h2>
           <p>仅覆盖此 Agent 在本仓库的同名变量。子 Agent 使用自己的配置，仓库扫描和公共 CI 不受影响。</p>
         </div>
-        <button type="button" className="button secondary" disabled={!available.length}
-          onClick={() => setAdding(!adding)}>{adding ? "取消" : "+ 添加 Agent"}</button>
+        {!adding && <button type="button" className="button secondary" disabled={!available.length}
+          onClick={() => setAdding(true)}>+ 添加 Agent</button>}
       </div>
-      {adding && <select aria-label="选择独立环境变量的 Agent" autoFocus value="" onChange={(event) => {
-        const name = event.target.value;
-        if (!available.includes(name)) return;
+      {adding && <AgentPicker label="选择独立环境变量的 Agent" names={available} onCancel={() => setAdding(false)} onSelect={name => {
+        // 保留空分组，供用户填写此 Agent 的 Prompt 变量。
         setAgent(name, {});
         setAdding(false);
-      }}>
-        <option value="" disabled>选择 Agent…</option>
-        {available.map(name => <option key={name} value={name}>{name}</option>)}
-      </select>}
+      }} />}
       {!adding && !Object.keys(overrides).length && <div className="choice-empty">暂无独立配置，所有 Agent 沿用已有环境变量。</div>}
       {Object.entries(overrides).map(([name, values]) => {
         const inherited = { ...globals, ...document.agents[name]?.environment, ...repository.environment };
