@@ -25,7 +25,7 @@ import { usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
-import { EnvironmentNameInput } from "./EnvironmentNameInput";
+import { EnvironmentChevron, EnvironmentNameInput } from "./EnvironmentNameInput";
 import { repositoryVariableNames, type AgentPromptCatalog } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
@@ -494,6 +494,8 @@ function SelectControl(props: {
   value: string;
   onChange: (value: string) => void;
   options: SelectOption[];
+  // 允许同一行的不同控件共用箭头，其余选择器保留原样。
+  chevron?: ReactNode;
   ariaLabel?: string;
   ariaLabelledBy?: string;
   className?: string;
@@ -634,7 +636,7 @@ function SelectControl(props: {
         }}
       >
         <span>{selectedOption?.label ?? props.value}</span>
-        <span className="select-combobox-chevron" aria-hidden="true">⌄</span>
+        <span className="select-combobox-chevron" aria-hidden="true">{props.chevron ?? "⌄"}</span>
       </button>
       {open && (
         <div
@@ -1483,6 +1485,7 @@ function EnvironmentEditor(props: {
                 <SelectControl
                   value={source}
                   ariaLabel="变量来源"
+                  chevron={props.candidates ? <EnvironmentChevron /> : undefined}
                   options={[
                     { value: "value", label: "固定值" },
                     { value: "system", label: "宿主机环境" },
