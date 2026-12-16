@@ -244,6 +244,108 @@ def test_setup_keeps_dynamic_policy_and_unrelated_agent_overrides(setup_manager)
     assert config.repository_map()[key].agent_skills == {"child": None}
 
 
+def test_setup_environment_preview_and_save(setup_manager):
+    """第 5 步随仓库一次提交，预览只列名称，独立配置不改变共享 Agent。"""
+
+    manager = setup_manager
+    client = TestClient(create_app(manager.path, start_scheduler=False))
+    original = manager.path.read_bytes()
+    payload = draft(manager, scheduled_rules=["all"]).model_dump(mode="json")
+    payload.update(
+        token="test-credential",
+        environment={
+            "REVIEW_SKILLS": "demo-review",
+            "SETTING": {"from_system": "LOCAL_SETTING", "expose_to_process": False},
+            "PRIVATE": {"value": "private-public-value", "secret": True},
+        },
+        agent_environment={
+            "child": {"PRIVATE": {"value": "private-child-value", "secret": True}},
+            "review": {"REVIEW_SKILLS": {"value": "another-review", "expose_to_process": False}},
+        },
+    )
+    preview = client.post("/api/setup/preview", json=payload)
+    assert preview.status_code == 200, preview.text
+    assert manager.path.read_bytes() == original
+    assert preview.json()["environment_names"] == ["REVIEW_SKILLS", "SETTING", "PRIVATE"]
+    assert preview.json()["agent_environment_names"] == {"child": ["PRIVATE"], "review": ["REVIEW_SKILLS"]}
+    for value in ("demo-review", "another-review", "LOCAL_SETTING"):
+        assert value not in preview.text
+    saved = client.post("/api/setup/complete", json=payload)
+    assert saved.status_code == 200, saved.text
+    repo = saved.json()["document"]["repositories"][-1]
+    assert repo["environment"]["PRIVATE"]["value"] == "********"
+    assert repo["agent_environment"]["child"]["PRIVATE"]["value"] == "********"
+    manager.reload_if_changed()
+    config = manager.config.repository_map()[repo["id"]]
+    assert config.environment["GITHUB_TOKEN"].value == "test-credential"
+    assert config.environment["SETTING"].from_system == "LOCAL_SETTING"
+    assert not config.environment["SETTING"].expose_to_process
+    assert config.agent_environment["review"]["REVIEW_SKILLS"].value == "another-review"
+    assert not manager.config.agents["review"].environment
+    assert not manager.config.repository_map()["old-a"].environment
+    with manager.store.connect() as connection:
+        versions = str([tuple(row) for row in connection.execute("SELECT * FROM config_versions")])
+    for value in ("test-credential", "private-public-value", "private-child-value"):
+        assert value not in preview.text + saved.text + versions
+
+
+def test_setup_environment_update_skip_and_clear(setup_manager):
+    """同名掩码分别还原，未选规则的独立配置保留，显式清空不影响第 2 步。"""
+
+    manager = setup_manager
+    original = manager.document(mask_secrets=False)
+    original["agents"]["other"] = {"prompt": "其他规则"}
+    original["repositories"][0].update(
+        environment={
+            "GITHUB_TOKEN": {"secret": True, "value": "existing-provider", "expose_to_process": False},
+            "SHARED": {"secret": True, "value": "original-public"},
+        },
+        agent_environment={
+            "child": {"SHARED": {"secret": True, "value": "original-child"}},
+            "other": {"OTHER": "unchanged"},
+        },
+    )
+    manager.path.write_text(yaml.safe_dump(original), encoding="utf-8")
+    manager.reload_if_changed()
+    target = dict(existing_repository_id="old-a", remote="https://github.com/owner/old-a",
+                  token_source="existing", event_rules=["all"])
+    config, key = manager.prepare_setup(draft(manager, **target))
+    assert config.repository_map()[key].environment == manager.config.repository_map()[key].environment
+    assert config.repository_map()[key].agent_environment == manager.config.repository_map()[key].agent_environment
+    masked = {"secret": True, "value": "********", "expose_to_process": False}
+    config, _ = manager.prepare_setup(draft(
+        manager, **target, environment={"SHARED": masked, "NEW": True},
+        agent_environment={"child": {"SHARED": masked}, "review": {}},
+    ), persist=True)
+    repo = config.repository_map()[key]
+    assert repo.environment["SHARED"].value == "original-public"
+    assert repo.agent_environment["child"]["SHARED"].value == "original-child"
+    assert not repo.agent_environment["child"]["SHARED"].expose_to_process
+    assert repo.agent_environment["other"]["OTHER"].value == "unchanged"
+    assert "review" not in repo.agent_environment
+    cleared, _ = manager.prepare_setup(draft(manager, **target, environment={}, agent_environment={}), persist=True)
+    repo = cleared.repository_map()[key]
+    assert set(repo.environment) == {"GITHUB_TOKEN"}
+    assert repo.environment["GITHUB_TOKEN"].value == "existing-provider"
+    assert not repo.environment["GITHUB_TOKEN"].expose_to_process
+    assert set(repo.agent_environment) == {"other"}
+
+
+@pytest.mark.parametrize("changes", [
+    {"agent_environment": {"child": {"A": "out-of-scope"}}},
+    {"environment": {"GITHUB_TOKEN": {"value": "duplicate"}}},
+    {"environment": {"RENAMED": {"secret": True, "value": "********"}}},
+    {"environment": {"BAD-NAME": {"secret": True, "value": "invalid-secret"}}},
+])
+def test_setup_invalid_variables_cannot_partially_save(setup_manager, changes):
+    """未选 Agent、重复凭证、失去来源的掩码和非法变量名都不能部分写入。"""
+
+    original = setup_manager.path.read_bytes()
+    with pytest.raises(ValueError):
+        setup_manager.prepare_setup(draft(setup_manager, **changes), persist=True)
+    assert setup_manager.path.read_bytes() == original
+
+
 def test_setup_api_masks_success_error_and_validation(setup_manager):
     """成功、业务失败及请求体格式错误均不能返回 Token 明文。"""
 

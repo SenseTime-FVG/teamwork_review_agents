@@ -1,5 +1,15 @@
 import type { ConfigDocument, Repository } from "./types";
 
+// 向导新建仓库时还没有 ID 或工作目录，编辑器仅依赖连接和两层变量。
+export type RepositoryVariables = Pick<Repository, "environment" | "agent_environment">;
+export type RepositoryEnvironmentProps = {
+  document: ConfigDocument;
+  repository: RepositoryVariables & Pick<Repository, "provider">;
+  saved?: Repository["agent_environment"];
+  managedCredential?: { name: string; source: string };
+  onChange: (patch: RepositoryVariables) => void;
+};
+
 // 每个 Agent 的模板单独解析，返回名称与可展示的失败原因，不传递变量值。
 export type AgentPromptCatalog = {
   names: Record<string, string[]>;
@@ -8,7 +18,7 @@ export type AgentPromptCatalog = {
 };
 
 export function repositoryVariableNames(
-  document: ConfigDocument, repository: Repository, catalog: AgentPromptCatalog,
+  document: ConfigDocument, repository: RepositoryEnvironmentProps["repository"], catalog: AgentPromptCatalog,
 ): string[] {
   const provider = document.providers[repository.provider];
   const names = new Set<string>();

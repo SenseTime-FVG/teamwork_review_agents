@@ -9,6 +9,8 @@ async (page) => {
   const replies = {
     "/api/config": { revision: "demo", document: config },
     "/api/options": { events: ["change_request.opened"] },
+    "/api/prompts/agent-variables": { names: { root: ["REVIEW_SKILLS"], child: ["CHILD_ONLY", "INHERIT"] },
+      errors: {}, reserved: [] },
     "/api/status": { stats: { runs: {}, events: {}, change_requests: {} } },
     "/api/events": { items: [], total: 0, page: 1, page_size: 10, total_pages: 1 },
     "/api/codex/runtime-options": { models: [], inherited_model: {}, inherited_settings: {} },
@@ -29,7 +31,13 @@ async (page) => {
     if (path === "/api/setup/preview" || path === "/api/setup/complete") {
       const draft = req.postDataJSON();
       writes.push(draft);
-      return route.fulfill({ json: path.endsWith("preview") ? { ...draft, rules: [] } : replies["/api/config"] });
+      if (path.endsWith("complete")) return route.fulfill({ json: replies["/api/config"] });
+      return route.fulfill({ json: {
+        rules: [], allowed_skills: draft.allowed_skills, agent_skills: draft.agent_skills,
+        environment_names: Object.keys(draft.environment ?? {}),
+        agent_environment_names: Object.fromEntries(Object.entries(draft.agent_environment ?? {})
+          .map(([name, values]) => [name, Object.keys(values)])),
+      } });
     }
     return route.abort();
   });
@@ -76,13 +84,38 @@ async (page) => {
   await child.getByText("仅允许所选", { exact: true }).click();
   for (const id of ["server", "new-id"]) await child.getByText(id, { exact: true }).click();
   await button(wizard, "移除待注册 Skill server").click();
+  // 跳过可选的环境变量步骤，保留前一步配置的 Skill。
+  await button(wizard, "下一步").click();
   await button(wizard, "检查配置").click();
   await button(wizard, "完成配置").waitFor();
   check(writes.length === 1, "预览前不应提交配置");
+  check(!("environment" in writes[0]) && !("agent_environment" in writes[0]), "跳过不应提交空覆盖");
+
+  // 从第 6 步返回再填写，检查凭证、公共变量与子 Agent 的独立项随 Skill 一并保存。
+  await button(wizard, "上一步").click();
+  const shared = wizard.locator(".repository-environment section").first();
+  const group = wizard.locator(".repository-agent-environments");
+  await button(shared, "+ 添加变量").click();
+  await shared.getByRole("option", { name: "REVIEW_SKILLS" }).waitFor();
+  check(!(await shared.getByRole("option", { name: "GITHUB_TOKEN" }).count()), "第 2 步凭证不能重复添加");
+  await shared.getByRole("option", { name: "REVIEW_SKILLS" }).click();
+  await shared.getByLabel("REVIEW_SKILLS 的变量值").fill("my-review");
+  await button(group, "+ 添加 Agent").click();
+  await group.getByLabel("选择独立环境变量的 Agent").selectOption("child");
+  await group.getByLabel("CHILD_ONLY 的变量值").fill("child-setting");
+  await button(wizard, "上一步").click();
+  await button(wizard, "下一步").click();
+  check(await group.getByLabel("CHILD_ONLY 的变量值").inputValue() === "child-setting", "返回后应保留独立变量");
+  await button(wizard, "检查配置").click();
+  const summary = await wizard.locator(".quick-setup-summary").innerText();
+  check(summary.includes("REVIEW_SKILLS") && summary.includes("CHILD_ONLY") && !summary.includes("child-setting"),
+    "摘要只应列变量名");
   await button(wizard, "完成配置").click();
   await wizard.waitFor({ state: "detached" });
-  check(writes.length === 2 && JSON.stringify(writes[0]) === JSON.stringify(writes[1]), "预览和完成的配置应一致");
-  const draft = writes[1];
+  check(writes.length === 3 && JSON.stringify(writes[1]) === JSON.stringify(writes[2]), "最后一次预览和完成的配置应一致");
+  const draft = writes[2];
+  check(draft.environment.REVIEW_SKILLS.value === "my-review" && draft.agent_environment.child.CHILD_ONLY.value === "child-setting"
+    && !("INHERIT" in draft.agent_environment.child), "公共变量、独立项或空行继承异常");
   check(draft.register_new_skills && draft.new_skills["new-id"] === "./skills/my-review" && !draft.new_skills.server, "注册列表错误");
   check(draft.allowed_skills === null && draft.agent_skills.child.join() === "new-id" && !("root" in draft.agent_skills), "授权范围错误");
 }
