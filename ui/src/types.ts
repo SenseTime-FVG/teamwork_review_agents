@@ -58,6 +58,8 @@ export type Repository = {
   allowed_skills?: SkillPolicy;
   agent_skills?: AgentSkillPolicies;
   environment?: EnvironmentMap;
+  // 仓库公共变量之上的按 Agent 覆盖项。
+  agent_environment?: Record<string, EnvironmentMap>;
   agent_workspace?: RepositoryAgentWorkspace;
   preflight?: RepositoryPreflight;
 };

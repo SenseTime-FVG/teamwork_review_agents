@@ -196,10 +196,11 @@ def resolve_environment(
     event: ChangeEvent | None,
     run_id: str,
     *,
+    agent_name: str | None = None,
     include_change_request: bool = True,
     schedule: ScheduledRunContext | None = None,
 ) -> ResolvedEnvironment:
-    """按全局、Agent、仓库、运行变量顺序合并，后者整项覆盖前者。"""
+    """依次合并全局、Agent、仓库公共、仓库内 Agent 独立变量，内置运行变量最后注入。"""
 
     # 自动主机只作为默认值，显式配置仍整项覆盖，包括空值与暴露开关。
     definitions = _repository_cli_defaults(config, repository)
@@ -207,6 +208,12 @@ def resolve_environment(
     definitions.update(agent.environment)
     # Agent 提供复用默认值，当前仓库统一覆盖值、来源及暴露开关。
     definitions.update(repository.environment)
+    # 执行器会复制 Agent 应用模型回退，必须按运行名称匹配。直接使用原配置的调用方可按身份识别。
+    if repository.agent_environment:
+        if agent_name is None:
+            agent_name = next((name for name, item in config.agents.items() if item is agent), None)
+        if agent_name is not None:
+            definitions.update(repository.agent_environment.get(agent_name, {}))
     provider_token_names = {
         provider.token_env for provider in config.providers.values()
     }

@@ -206,7 +206,7 @@ web:
   # admin_token_env: TEAMWORK_ADMIN_TOKEN
 
 # 可选：全部仓库和 Agent 都会继承的环境变量。
-# 合并顺序为：全局 → Agent → 仓库 → 系统运行变量，后者整项覆盖前者。
+# 合并顺序为全局 → Agent 自身 → 仓库公共 → 仓库内 Agent 独立配置 → 系统运行变量，后者整项覆盖前者。
 # 同名变量的值、来源、Secret 和暴露开关一起覆盖；空值不自动回退。
 # environment:
 #   global:
@@ -293,6 +293,14 @@ web:
 #       REPOSITORY_TIER: production
 #       GITHUB_TOKEN:
 #         from_system: GITHUB_TOKEN_EXAMPLE_REPOSITORY
+#     # 可选，仅对本仓库中指定的 Agent 生效。删除变量后恢复继承。
+#     # 子 Agent 使用自己的配置，扫描和仓库公共 CI 不读取此处变量。
+#     agent_environment:
+#       general-reviewer:
+#         REVIEW_SKILLS:
+#           value: example-review
+#           expose_to_prompt: true
+#           expose_to_process: false
 #     # 可选：模型启动前在隔离工作区安装依赖，并校验、接入工作区 Python。
 #     # 不自动猜测包管理器；此例要求项目已有与 pyproject.toml 一致的 uv.lock。
 #     agent_workspace:

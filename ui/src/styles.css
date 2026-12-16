@@ -1152,3 +1152,24 @@ tbody tr:last-child td { border-bottom: 0; }
   .run-metadata div { grid-template-columns: 90px minmax(0, 1fr); }
   .event-dispatch-card dl { grid-template-columns: 1fr; }
 }
+
+/* 仓库公共变量沿用环境变量行的列宽，下拉只显示名称。 */
+.repository-environment .section-title-row { align-items: center; flex-wrap: wrap; gap: 10px; }
+.repository-environment .section-title-row > div:first-child { flex: 1 1 270px; min-width: 0; overflow-wrap: anywhere; }
+.repository-environment .env-add-row small { grid-column: 2 / -1; color: var(--muted); font-size: 11px; }
+.environment-name-input { min-width: 0; }
+.environment-name-input .model-combobox > input { padding-right: 38px; }
+.environment-name-input .model-combobox-options { max-height: min(240px, 35vh); overscroll-behavior: contain; }
+.environment-name-input .model-combobox-option > span { font-size: 11px; }
+.environment-name-input .error-text { display: block; margin-top: 5px; font-size: 11px; }
+.repository-agent-environments > select { width: min(100%, 380px); border: 1px solid var(--line); border-radius: 8px; background: #090f18; color: var(--text); font: inherit; padding: 10px 12px; }
+.repository-agent-environment { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--line); background: #0b131e; border-radius: 10px; }
+.repository-agent-environment .nested-section { margin: 0; padding: 0; border: none; }
+.repository-agent-environment h2 { color: var(--accent); }
+@media (max-width: 980px) {
+  /* 窄屏也保留独立环境变量的三个范围开关。 */
+  .repository-environment .env-row { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 9px; }
+  .repository-environment .env-name-cell, .repository-environment .env-row > .select-combobox,
+  .repository-environment .env-row > input, .repository-environment .env-add-row > * { grid-column: 1 / -1; }
+  .repository-environment .env-row .mini-check { display: flex; }
+}

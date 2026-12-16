@@ -563,6 +563,8 @@ class RepositoryConfig(BaseModel):
     # 只有显式添加的 Agent 才使用独立策略，删除键后恢复交集。
     agent_skills: dict[str, SkillPolicy] = Field(default_factory=dict)
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict)
+    # 仅对本仓库运行的指定 Agent 生效，缺省继续继承公共配置。
+    agent_environment: dict[str, dict[str, EnvironmentVariable]] = Field(default_factory=dict)
     agent_workspace: AgentWorkspaceConfig = Field(
         default_factory=AgentWorkspaceConfig,
     )
@@ -928,20 +930,16 @@ class AppConfig(BaseModel):
 
         # Provider Token 始终是 Secret；是否暴露由对应变量的显式配置决定。
         environment_maps = [self.environment.global_variables]
-        environment_maps.extend(
-            repository.environment for repository in self.repositories
-        )
+        for repository in self.repositories:
+            environment_maps.append(repository.environment)
+            environment_maps.extend(repository.agent_environment.values())
         environment_maps.extend(agent.environment for agent in self.agents.values())
         for environment_map in environment_maps:
             for name in provider_token_names & environment_map.keys():
                 definition = environment_map[name]
                 definition.secret = True
 
-        environment_names = set(self.environment.global_variables)
-        for repository in self.repositories:
-            environment_names.update(repository.environment)
-        for agent in self.agents.values():
-            environment_names.update(agent.environment)
+        environment_names = {name for variables in environment_maps for name in variables}
         invalid_environment_names = sorted(
             name
             for name in environment_names
@@ -978,6 +976,8 @@ class AppConfig(BaseModel):
             skill_metadata_names[metadata.name] = skill_id
         for repository in self.repositories:
             unknown_skills = set(explicit_skill_ids(repository.allowed_skills)) - skill_names
+            if set(repository.agent_environment) - agent_names:
+                raise ValueError(f"仓库 {repository.id} 的环境变量引用了不存在的 Agent")
             if set(repository.agent_skills) - agent_names:
                 raise ValueError(f"仓库 {repository.id} 的 Skill 分配引用了不存在的 Agent")
             unknown_skills |= {
@@ -1083,6 +1083,28 @@ def _resolve_path(base_dir: Path, value: str | Path) -> Path:
     return expanded.resolve()
 
 
+def document_environment_maps(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """统一遍历原始配置的四层变量，确保保存与加载时的凭据保护范围一致。"""
+
+    maps: list[Any] = []
+    environment = data.get("environment", {})
+    if isinstance(environment, dict):
+        maps.append(environment.get("global", {}))
+    repositories = data.get("repositories", [])
+    if isinstance(repositories, list):
+        for repository in repositories:
+            if not isinstance(repository, dict):
+                continue
+            maps.append(repository.get("environment", {}))
+            overrides = repository.get("agent_environment", {})
+            if isinstance(overrides, dict):
+                maps.extend(overrides.values())
+    agents = data.get("agents", {})
+    if isinstance(agents, dict):
+        maps.extend(agent.get("environment", {}) for agent in agents.values() if isinstance(agent, dict))
+    return [item for item in maps if isinstance(item, dict)]
+
+
 def protect_provider_credentials(raw: dict[str, Any]) -> dict[str, Any]:
     """复制配置并为所有 Provider Token 设置默认暴露策略。"""
 
@@ -1098,28 +1120,7 @@ def protect_provider_credentials(raw: dict[str, Any]) -> dict[str, Any]:
     if not token_names:
         return data
 
-    environment_maps: list[Any] = []
-    environment = data.get("environment", {})
-    if isinstance(environment, dict):
-        environment_maps.append(environment.get("global", {}))
-    repositories = data.get("repositories", [])
-    if isinstance(repositories, list):
-        environment_maps.extend(
-            repository.get("environment", {})
-            for repository in repositories
-            if isinstance(repository, dict)
-        )
-    agents = data.get("agents", {})
-    if isinstance(agents, dict):
-        environment_maps.extend(
-            agent.get("environment", {})
-            for agent in agents.values()
-            if isinstance(agent, dict)
-        )
-
-    for environment_map in environment_maps:
-        if not isinstance(environment_map, dict):
-            continue
+    for environment_map in document_environment_maps(data):
         for name in token_names & environment_map.keys():
             raw_definition = environment_map[name]
             if isinstance(raw_definition, dict):

@@ -2136,3 +2136,107 @@ def test_user_config_fallback_does_not_guess_missing_layered_values(tmp_path) ->
         "source": "unknown",
         "known": False,
     }
+
+
+def test_repository_agent_environment_isolated_from_other_runs(tmp_path, monkeypatch):
+    """运行副本按名称选择覆盖层，独立项不会流到子 Agent、其他仓库或公共任务。"""
+
+    path = write_config(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["agents"]["child"] = {"prompt": "子任务"}
+    document["repositories"][0]["agent_environment"] = {
+        "reviewer": {
+            "LEVEL": {"from_system": "TEST_REVIEW_LEVEL", "secret": True, "expose_to_process": False},
+            "ONLY_ROOT": {"value": "yes", "expose_to_process": False},
+            "RUN_ID": "不覆盖系统变量",
+            "GITHUB_TEST_TOKEN": "test-private",
+        },
+        "child": {"CHILD_ONLY": "child"},
+    }
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    monkeypatch.setenv("TEST_REVIEW_LEVEL", "private-level")
+    config = load_config(path)
+    first, second = config.repositories
+    root = config.agents["reviewer"].model_copy(deep=True)
+    result = resolve_environment(config, first, root, None, "run", agent_name="reviewer")
+    assert result.all_values["LEVEL"] == "private-level"
+    assert result.prompt_values["LEVEL"] == ""
+    assert result.audit_values["LEVEL"] == MASK
+    assert "LEVEL" not in result.process_values
+    assert result.prompt_values["ONLY_ROOT"] == "yes"
+    assert "ONLY_ROOT" not in result.process_values
+    assert result.prompt_values["RUN_ID"] == "run"
+    assert result.prompt_values["GITHUB_TEST_TOKEN"] == ""
+    assert result.process_values["GITHUB_TEST_TOKEN"] == "test-private"
+    assert result.audit_values["GITHUB_TEST_TOKEN"] == MASK
+    assert resolve_provider_token(config, config.providers[first.provider], first) == "provider-secret"
+    child = resolve_environment(config, first, config.agents["child"], None, "sub", agent_name="child")
+    assert child.prompt_values["LEVEL"] == "repository"
+    assert child.prompt_values["CHILD_ONLY"] == "child"
+    assert "ONLY_ROOT" not in child.all_values
+    assert "ONLY_ROOT" not in resolve_environment(config, second, root, None, "other", agent_name="reviewer").all_values
+    shared = resolve_repository_process_environment(config, first, "ci")
+    assert "ONLY_ROOT" not in shared.all_values and "CHILD_ONLY" not in shared.all_values
+    assert shared.process_values["LEVEL"] == "repository"
+    assert shared.process_values["GITHUB_TEST_TOKEN"] == "provider-secret"
+
+
+def test_repository_agent_environment_masked_save_and_rename(tmp_path):
+    """仓库局部保存、Agent 更名和删除都应保留正确的配置归属和脱敏行为。"""
+
+    manager = ConfigManager(write_config(tmp_path))
+    repo = manager.document()["repositories"][0]
+    repo["agent_environment"] = {"reviewer": {
+        "GITHUB_TEST_TOKEN": "nested-test-value",
+        "CUSTOM": {"value": "nested-custom", "secret": True},
+    }}
+    manager.save_repository(expected_revision=manager.config.revision, original_id="first",
+                            repository_id="first", repository=repo)
+    masked = manager.document()["repositories"][0]
+    assert masked["agent_environment"]["reviewer"]["GITHUB_TEST_TOKEN"]["value"] == MASK
+    assert masked["agent_environment"]["reviewer"]["CUSTOM"]["value"] == MASK
+    masked["display_name"] = "新名称"
+    manager.save_repository(expected_revision=manager.config.revision, original_id="first",
+                            repository_id="first", repository=masked)
+    agent = manager.document()["agents"]["reviewer"]
+    updated = manager.save_agent(expected_revision=manager.config.revision, original_name="reviewer",
+                                 name="renamed", agent=agent)
+    mapping = updated.repositories[0].agent_environment
+    assert list(mapping) == ["renamed"]
+    assert mapping["renamed"]["GITHUB_TEST_TOKEN"].value == "nested-test-value"
+    assert mapping["renamed"]["CUSTOM"].value == "nested-custom"
+    updated = manager.delete_agent(expected_revision=updated.revision, name="renamed")
+    assert not updated.repositories[0].agent_environment
+
+
+@pytest.mark.parametrize("agent, key", [("missing", "OK"), ("reviewer", "invalid-name")])
+def test_repository_agent_environment_rejects_unknown_references(tmp_path, agent, key):
+    """与已有的仓库配置使用相同的引用和变量名称约束。"""
+
+    path = write_config(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["repositories"][0]["agent_environment"] = {agent: {key: "test"}}
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="环境变量"):
+        load_config(path)
+
+
+def test_repository_prompt_variable_catalog(tmp_path):
+    """按 Agent 返回模板名称，坏模板独立报错，结果不包含内容、变量值和局部变量。"""
+
+    path = write_config(tmp_path)
+    (tmp_path / "example.md").write_text("内部文字 {{ FILE_VAR }} {{ RUN_ID }} {{ FILE_VAR }}", encoding="utf-8")
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["agents"]["file"] = {"prompt_file": "./example.md"}
+    document["agents"]["broken"] = {"prompt": "私有文本 {{ BAD + }}"}
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    with TestClient(create_app(path, start_scheduler=False)) as client:
+        response = client.get("/api/prompts/agent-variables")
+        assert response.status_code == 200
+        catalog = response.json()
+        assert catalog["names"]["file"] == ["FILE_VAR"]
+        assert catalog["names"]["reviewer"] == ["LEVEL", "GLOBAL_SECRET", "MISSING"]
+        assert "RUN_ID" in catalog["reserved"]
+        assert "broken" in catalog["errors"]
+        for text in ("私有文本", "内部文字", "provider-secret", "first-secret"):
+            assert text not in response.text

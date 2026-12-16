@@ -23,6 +23,8 @@ import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } 
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
+import { EnvironmentNameInput } from "./EnvironmentNameInput";
+import { repositoryVariableNames, type AgentPromptCatalog } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
 import { QuickSetupWizard } from "./QuickSetupWizard";
@@ -1325,8 +1327,14 @@ function EnvironmentEditor(props: {
   compact?: boolean;
   protectedNames?: ReadonlySet<string>;
   prompt?: PromptEnvironment;
+  candidates?: string[];
+  secretNames?: ReadonlySet<string>;
+  onRemoveGroup?: () => void;
 }) {
   const protectedNames = props.protectedNames ?? new Set<string>();
+  const [adding, setAdding] = useState(false);
+  // 只在选中候选或回车确认时定位值输入框，失焦时保留用户选择的目标。
+  const focusValueName = useRef<string | null>(null);
   // 未填值的临时开关不进入 Agent 草稿。
   const [pending, setPending] = useState<Record<string, EnvironmentVariable>>({});
   const entries = props.prompt
@@ -1334,13 +1342,26 @@ function EnvironmentEditor(props: {
     : Object.entries(props.value);
   const [exposureConfirmation, setExposureConfirmation] = useState<ProviderExposureConfirmation | null>(null);
 
+  // 公共变量和仓库内的独立变量可以重名，但同一个编辑区不能覆盖已有条目。
+  function commitName(old: string, name: string, variable: EnvironmentVariable, focusValue: boolean): boolean {
+    if (Object.hasOwn(props.value, name)) return false;
+    if (focusValue) focusValueName.current = name;
+    const secret = props.secretNames?.has(name);
+    update(old, name, secret ? { ...variable, secret: true, expose_to_prompt: false } : variable);
+    setAdding(false);
+    return true;
+  }
+
   function update(name: string, nextName: string, variable: EnvironmentVariable) {
     const next = { ...props.value };
-    delete next[name];
+    if (name !== nextName) delete next[name];
     if (name === nextName && props.prompt
       && isUnfilledPromptVariable(name, variable, props.prompt, props.value)) {
       setPending({ ...pending, [name]: variable });
-      if (Object.hasOwn(props.value, name)) props.onChange(next);
+      if (Object.hasOwn(props.value, name)) {
+        delete next[name];
+        props.onChange(next);
+      }
       return;
     }
     if (nextName) {
@@ -1387,7 +1408,7 @@ function EnvironmentEditor(props: {
             label: "暴露范围",
             value: exposureConfirmation.destination === "prompt"
               ? "Agent Prompt"
-              : "Agent、工具命令与仓库 CI",
+              : props.prompt ? "当前 Agent 与工具命令" : "Agent、工具命令与仓库 CI",
           },
           { label: "Secret 保护", value: "保持启用，日志与配置历史继续脱敏" },
         ],
@@ -1407,19 +1428,27 @@ function EnvironmentEditor(props: {
         <div className="section-title-row">
           <div>
             <h2>{props.title}</h2>
-            <p>{props.description ?? "优先级从高到低：仓库 > Agent > 全局；同名变量按整项配置覆盖。"}</p>
+            <p>{props.description ?? "仓库内 Agent 独立配置优先，其次是仓库公共、Agent 自身和全局配置。"}</p>
           </div>
-          <button
-            type="button"
-            className="button secondary"
-            onClick={() => props.onChange({ ...props.value, NEW_VARIABLE: "" })}
-          >
-            + 添加变量
-          </button>
+          <div className="button-group">
+            <button type="button" className="button secondary"
+              // 点击取消时先保留焦点，避免变量名输入框失焦后自动提交。
+              onMouseDown={(event) => { if (adding) event.preventDefault(); }}
+              onClick={() => props.candidates ? setAdding(!adding) : props.onChange({ ...props.value, NEW_VARIABLE: "" })}>
+              {adding ? "取消添加" : "+ 添加变量"}
+            </button>
+            {props.onRemoveGroup && <button type="button" className="button danger"
+              aria-label={`删除 ${props.title} 的独立环境变量`} onClick={props.onRemoveGroup}>删除配置</button>}
+          </div>
         </div>
         {props.prompt?.error && <p role="status" className="inline-message error-text">未能识别 Prompt 变量，{props.prompt.error}</p>}
-        {entries.length === 0 && <div className="empty">还没有配置环境变量</div>}
+        {entries.length === 0 && !adding && <div className="empty">还没有配置环境变量</div>}
         <div className="env-list">
+          {adding && props.candidates && <div className="env-row env-add-row">
+            <EnvironmentNameInput name="" candidates={props.candidates}
+              onCommit={(name, focus) => commitName("", name, normalizeVariable(""), focus)} />
+            <small>选择已有变量名，或输入自定义名称后按回车</small>
+          </div>}
           {entries.map(([name, raw]) => {
             const placeholder = !Object.hasOwn(props.value, name);
             const isProviderCredential = protectedNames.has(name);
@@ -1434,7 +1463,8 @@ function EnvironmentEditor(props: {
                 <div className="env-name-cell">
                   {placeholder ? (
                     <input className="mono" readOnly value={name} aria-label="Prompt 变量名" title="变量名来自 Prompt" />
-                  ) : <CommitField
+                  ) : props.candidates ? <EnvironmentNameInput name={name} candidates={props.candidates}
+                    onCommit={(nextName, focus) => commitName(name, nextName, variable, focus)} /> : <CommitField
                     label=""
                     value={name}
                     className="env-name-field"
@@ -1465,11 +1495,17 @@ function EnvironmentEditor(props: {
                   }}
                 />
                 <input
+                  ref={(element) => {
+                    if (element && focusValueName.current === name) {
+                      focusValueName.current = null;
+                      element.focus();
+                    }
+                  }}
                   type={variable.secret && source === "value" ? "password" : "text"}
                   aria-label={`${name} 的${source === "system" ? "宿主机变量名" : "变量值"}`}
                   value={source === "system" ? variable.from_system ?? "" : variable.value ?? ""}
                   placeholder={source === "system" ? "宿主机变量名" : placeholder
-                    ? (Object.hasOwn(props.prompt?.globals ?? {}, name) ? "留空沿用全局配置" : "来自 Prompt，留空不保存")
+                    ? (Object.hasOwn(props.prompt?.globals ?? {}, name) ? "留空沿用已有配置" : "来自 Prompt，留空不保存")
                     : "变量值"}
                   onChange={(event) =>
                     update(name, name, {
@@ -2570,7 +2606,7 @@ function GlobalEnvironment(props: {
       </section>
       <EnvironmentEditor
         title="全局环境变量"
-        description="优先级从高到低：仓库 > Agent > 全局；全局变量作为默认值。Provider Token 默认进入运行进程但不进入 Prompt。"
+        description="仓库内 Agent 独立配置优先，其次是仓库公共、Agent 自身和全局配置。Provider Token 默认进入运行进程但不进入 Prompt。"
         value={props.document.environment.global}
         protectedNames={protectedNames}
         onChange={(global) => props.onChange({ ...props.document, environment: { global } })}
@@ -4936,12 +4972,105 @@ function repositoryWorkspaceStatusLabel(status: RepositoryWorkspaceStatus["statu
   }[status];
 }
 
+// 仓库公共变量和指定 Agent 的覆盖项共用编辑器，模板识别结果不进入保存草稿。
+function RepositoryEnvironmentEditor(props: {
+  document: ConfigDocument;
+  repository: Repository;
+  saved?: Repository["agent_environment"];
+  onChange: (patch: Partial<Repository>) => void;
+}) {
+  const { document, repository } = props;
+  const [catalog, setCatalog] = useState<AgentPromptCatalog>({ names: {}, errors: {}, reserved: [] });
+  const [failed, setFailed] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const overrides = repository.agent_environment ?? {};
+  const available = Object.keys(document.agents).filter((name) => !Object.hasOwn(overrides, name));
+  const protectedNames = providerCredentialNames(document);
+  const token = document.providers[repository.provider]?.token_env;
+  const candidates = repositoryVariableNames(document, repository, catalog);
+  const globals = document.environment.global;
+  const secretNames = new Set<string>();
+  // 手选覆盖 Secret 时继承保护标记，绝不将其他层的值带入新行。
+  for (const map of [globals, repository.environment, ...Object.values(document.agents).map(agent => agent.environment), ...Object.values(overrides)]) {
+    for (const [name, entry] of Object.entries(map ?? {})) {
+      if (typeof entry === "object" && entry?.secret) secretNames.add(name);
+    }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<AgentPromptCatalog>("/api/prompts/agent-variables", { signal: controller.signal })
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        // 服务端尚未更新或目录响应不完整时，保留手工编辑和已有配置。
+        if (result?.names && result.errors && Array.isArray(result.reserved)) setCatalog(result);
+        else setFailed(true);
+      })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, []);
+
+  function setAgent(name: string, variables?: EnvironmentMap) {
+    const next = { ...overrides };
+    if (variables) next[name] = variables;
+    else delete next[name];
+    // 刚添加又移除最后一个分组时恢复原始缺省状态。
+    props.onChange({ agent_environment: Object.keys(next).length || props.saved ? next : undefined });
+  }
+
+  return <div className="repository-environment">
+    <EnvironmentEditor compact title="仓库公共环境变量"
+      description={`同名变量覆盖 Agent 自身和全局配置，可输入变量名或从列表选择。${token ? `扫描和平台操作优先使用本仓库的 ${token}。` : ""}`}
+      value={repository.environment ?? {}} protectedNames={protectedNames}
+      candidates={candidates} secretNames={secretNames}
+      onChange={(environment) => props.onChange({ environment })} />
+    {(failed || Object.keys(catalog.errors).length > 0) && <p role="status" className="section-note error-text">
+      {failed ? "暂时无法获取 Prompt 变量" : `以下 Agent 的 Prompt 解析失败：${Object.keys(catalog.errors).join("、")}`}，仍可手动输入变量名。
+    </p>}
+    <section className="nested-section repository-agent-environments">
+      <div className="section-title-row">
+        <div>
+          <h2>Agent 独立环境变量</h2>
+          <p>仅覆盖此 Agent 在本仓库的同名变量。子 Agent 使用自己的配置，仓库扫描和公共 CI 不受影响。</p>
+        </div>
+        <button type="button" className="button secondary" disabled={!available.length}
+          onClick={() => setAdding(!adding)}>{adding ? "取消" : "+ 添加 Agent"}</button>
+      </div>
+      {adding && <select aria-label="选择独立环境变量的 Agent" autoFocus value="" onChange={(event) => {
+        const name = event.target.value;
+        if (!available.includes(name)) return;
+        setAgent(name, {});
+        setAdding(false);
+      }}>
+        <option value="" disabled>选择 Agent…</option>
+        {available.map(name => <option key={name} value={name}>{name}</option>)}
+      </select>}
+      {!adding && !Object.keys(overrides).length && <div className="choice-empty">暂无独立配置，所有 Agent 沿用已有环境变量。</div>}
+      {Object.entries(overrides).map(([name, values]) => {
+        const inherited = { ...globals, ...document.agents[name]?.environment, ...repository.environment };
+        const names = catalog.names[name] ?? [];
+        const choices = Object.keys(inherited).filter(key =>
+          !Object.hasOwn(values, key) && !names.includes(key) && !catalog.reserved.includes(key));
+        return <div className="repository-agent-environment" key={name}>
+          <EnvironmentEditor compact title={name} value={values} protectedNames={protectedNames}
+            description="自动列出 Prompt 变量，提示行留空时沿用原配置。删除已保存的变量可恢复继承。"
+            prompt={{ names, globals: inherited, saved: props.saved?.[name], error: catalog.errors[name] }}
+            candidates={choices} secretNames={secretNames}
+            onChange={(environment) => setAgent(name, environment)}
+            onRemoveGroup={() => setAgent(name)} />
+        </div>;
+      })}
+    </section>
+  </div>;
+}
+
 function RepositoryDetailEditor(props: {
   document: ConfigDocument;
   repositoryIndex: number;
   creating: boolean;
   disabled: boolean;
   originalWorkspace?: string;
+  savedAgentEnvironment?: Repository["agent_environment"];
   preflightAction?: ReactNode;
   agentWorkspaceAction?: ReactNode;
   agentWorkspaceWarmup?: RepositoryWorkspaceWarmupStatus | null;
@@ -4952,11 +5081,7 @@ function RepositoryDetailEditor(props: {
   const directoryEdited = useRef(false);
   const repository = props.document.repositories[props.repositoryIndex];
   const providerNames = Object.keys(props.document.providers);
-  const protectedNames = providerCredentialNames(props.document);
   if (!repository) return <div className="empty tall">仓库配置不存在</div>;
-  const providerTokenName = String(
-    props.document.providers[repository.provider]?.token_env ?? "",
-  ).trim();
   const preflightPlatform = props.document.providers[repository.provider]?.kind === "gitlab" ? "GitLab" : "GitHub";
 
   const preflight: Required<Omit<RepositoryPreflight, "steps">> & {
@@ -5393,16 +5518,8 @@ function RepositoryDetailEditor(props: {
           )}
         </section>
         <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
-          <EnvironmentEditor
-            compact
-            title="仓库环境变量"
-            description={providerTokenName
-              ? `仓库环境变量会覆盖 Agent 和全局的同名变量，包括值、来源和暴露开关；Provider Token 变量 ${providerTokenName} 配置在这里时，扫描、状态、评论和 Agent 进程优先使用此仓库的值。`
-              : "仓库环境变量会覆盖 Agent 和全局的同名变量，包括值、来源和暴露开关。"}
-            value={repository.environment ?? {}}
-            protectedNames={protectedNames}
-            onChange={(environment) => update({ environment })}
-          />
+          <RepositoryEnvironmentEditor document={props.document} repository={repository}
+            saved={props.savedAgentEnvironment} onChange={update} />
         </fieldset>
       </article>
     </section>
@@ -5970,6 +6087,7 @@ function RepositoriesView(props: {
           repositoryIndex={detailIndex}
           creating={creating}
           originalWorkspace={originalRepository?.workspace}
+          savedAgentEnvironment={originalRepository?.agent_environment}
           disabled={!editing || saving || gitActive}
           agentWorkspaceWarmup={!editing ? workspaceWarmup : null}
           agentWorkspaceAction={!editing ? (
@@ -6499,7 +6617,7 @@ function AgentPromptSettings(props: {
         compact
         prompt={{ names, globals: props.globals, saved: props.savedEnvironment, error }}
         title="Agent 环境变量"
-        description="Agent 环境变量覆盖全局默认，但会被仓库同名变量整项覆盖。来自 Prompt 的空行仅供填写，留空不保存。"
+        description="Agent 环境变量覆盖全局默认，仓库公共变量和仓库内 Agent 独立变量可依次覆盖同名项。来自 Prompt 的空行仅供填写，留空不保存。"
         value={agent.environment ?? {}}
         protectedNames={props.protectedNames}
         onChange={(environment) => props.onChange({ environment: agentEnvironmentDraft(environment, props.savedEnvironment) })}
