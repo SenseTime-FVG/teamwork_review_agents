@@ -43,6 +43,22 @@ export function updateSkillReferences(document: ConfigDocument, id: string, repl
   };
 }
 
+// 输入时保留原 ID 作为卡片的键，防止逐字改名导致输入框失焦和重复检查目录。
+export type SkillIdDraft = { id: string; value: string };
+
+export function previewSkillId(document: ConfigDocument, { id, value }: SkillIdDraft) {
+  const nextId = value.trim();
+  if (!nextId) return { document, error: "配置 ID 不能为空" };
+  if (nextId === id) return { document, error: "" };
+  if (Object.hasOwn(document.skills, nextId)) return { document, error: "配置 ID 已存在" };
+
+  // 失焦和直接保存使用同一份结果，配置键与三处策略引用一起替换。
+  const skills = Object.fromEntries(Object.entries(document.skills).map(([key, skill]) =>
+    [key === id ? nextId : key, skill],
+  ));
+  return { document: { ...updateSkillReferences(document, id, nextId), skills }, error: "" };
+}
+
 // 预览区保留动态全部和固定列表的区别。
 export function policyLabel(policy: SkillPolicy): string {
   if (policy === "all") return "全部";

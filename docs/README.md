@@ -28,6 +28,7 @@
 | [`design-gitlab-optional-approvals.md`](design-gitlab-optional-approvals.md) | GitLab 社区版可选审批与企业版强制门禁的区别 | GitLab Provider、根 Agent 输入与通用审核 Prompt | 平台版本探测、审批语义或未知能力处理变化；实施见 [`implementation-plan-gitlab-optional-approvals.md`](implementation-plan-gitlab-optional-approvals.md) |
 | [`design.md`](design.md) | 当前系统实现语义的权威设计记录 | `src/teamwork_review_agents/`、`ui/src/` | 已实现的配置、事件、运行时、API 或 UI 语义变化 |
 | [`design-detail-navigation.md`](design-detail-navigation.md) | 配置详情页固定导航 | 仓库、Agent、事件和定时规则详情页 | 导航和编辑操作变化，实施见 [`implementation-plan-detail-navigation.md`](implementation-plan-detail-navigation.md) |
+| [`design-skill-save.md`](design-skill-save.md) | SKILL 页面保存反馈 | 配置 ID 和顶部保存按钮 | 改名和保存状态变化，实施见 [`implementation-plan-skill-save.md`](implementation-plan-skill-save.md) |
 | [`design-quick-setup.md`](design-quick-setup.md) | 一键配置、规则范围和仓库级 Skill 隔离 | `quick_setup.py`、`QuickSetupWizard.tsx` | 向导步骤、规则适用性、凭据或保存语义变化 |
 | [`design-git-provider-credential-context.md`](design-git-provider-credential-context.md) | 原生 Git 临时凭据程序与错误脱敏 | `git_auth.py`、`workspace.py`、`sandbox_git.py` | Git 凭据传递、跨平台入口或故障展示变化 |
 | [`design-background-startup-confirmation.md`](design-background-startup-confirmation.md) | 后台启动等待与健康检查诊断 | `process_manager.py`、`cli.py` | 启动时限、健康探测或启动确认语义变化 |
