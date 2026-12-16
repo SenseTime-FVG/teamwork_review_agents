@@ -26,7 +26,7 @@ test("关闭 CI 详情只移除定位参数，不丢失路径、查询或其他�
 
 test("深链接使用现有认证后的 CI 详情与实时日志，不依赖执行列表，不覆盖编辑草稿", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /useState<Tab>\(\(\) => preflightRunIdFromHash\(window.location.hash\) \? "runs" : "overview"\)/);
+  assert.match(app, /usePageLocation<Tab>\("tab", preflightRunIdFromHash\(window.location.hash\) \? "runs" : "overview"\)/);
   assert.match(app, /!loading && document && linkedPreflightId &&/);
   assert.match(app, /key=\{linkedPreflightId\}\s+runId=\{linkedPreflightId\}/);
   assert.match(app, /window.history.replaceState\(window.history.state, "", withoutPreflightHash\(window.location.href\)\)/);

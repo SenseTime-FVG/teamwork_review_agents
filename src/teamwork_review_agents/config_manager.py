@@ -32,7 +32,7 @@ from .repository_migration import (
 
 
 class ConfigRevisionConflict(ValueError):
-    """配置版本已经变化，当前局部修改不能安全合并。"""
+    """配置版本已经变化，当前修改不能安全合并。"""
 
 
 def _apply_new_provider_credential_exposure_defaults(
@@ -144,6 +144,12 @@ class ConfigManager:
             raw = protect_provider_credentials(self._read_raw())
         return self._mask_secrets(raw) if mask_secrets else raw
 
+    def document_snapshot(self) -> dict[str, Any]:
+        """同一把锁内取得版本与脱敏文档，避免并发保存使两者错位。"""
+
+        with self._lock:
+            return {"revision": self._config.revision, "document": self.document()}
+
     def _record_version(self, config: AppConfig, source: str) -> None:
         """只保存脱敏后的配置历史。"""
 
@@ -176,11 +182,16 @@ class ConfigManager:
         merged["builtin_agents_version"] = current.get("builtin_agents_version", 1)
         return parse_config_data(merged, self.path)
 
-    def save(self, document: dict[str, Any], *, source: str = "ui") -> AppConfig:
+    def save(
+        self, document: dict[str, Any], *, source: str = "ui", expected_revision: str | None = None,
+    ) -> AppConfig:
         """校验后在同目录原子替换 YAML，并更新有效配置。"""
 
         with self._lock:
             current_raw = protect_provider_credentials(self._read_raw())
+            # 浏览器提交基准版本，必须在合并脱敏值和写文件前完成比较。
+            if expected_revision is not None:
+                self._assert_revision(current_raw, expected_revision)
             incoming = protect_provider_credentials(document)
             merged = protect_provider_credentials(
                 self._merge_masked(incoming, current_raw)
@@ -961,7 +972,7 @@ class ConfigManager:
         current_raw: dict[str, Any],
         expected_revision: str,
     ) -> None:
-        """确认局部保存仍基于管理员打开详情时的配置版本。"""
+        """确认保存仍基于管理员打开编辑器时的配置版本。"""
 
         current_revision = parse_config_data(current_raw, self.path).revision
         if current_revision != expected_revision:
