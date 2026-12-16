@@ -3,17 +3,16 @@ import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   api,
-  createManagedSkill,
   getToken,
+  inspectSkillDirectory,
   loadManagedSkill,
   setToken as persistToken,
   streamPreflightLogs,
   streamRunLogs,
   uploadPromptFile,
   uploadSkillDirectory,
-  updateManagedSkill,
 } from "./api";
-import type { ManagedPromptFile, ManagedSkillDirectory, ManagedSkillDocument } from "./api";
+import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
@@ -23,7 +22,9 @@ import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspa
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
-import { previewSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
+import { Field } from "./Field";
+import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
+import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
@@ -481,35 +482,6 @@ function workspaceStatusLabel(status?: string | null): string {
     "not-created": "未创建",
   };
   return status ? labels[status] ?? status : "未知";
-}
-
-function Field(props: {
-  label: string;
-  value: string | number;
-  onChange: (value: string) => void;
-  type?: string;
-  min?: number;
-  max?: number;
-  placeholder?: string;
-  help?: string;
-  disabled?: boolean;
-  className?: string;
-}) {
-  return (
-    <label className={`field ${props.className ?? ""}`}>
-      <span>{props.label}</span>
-      <input
-        type={props.type ?? "text"}
-        min={props.min}
-        max={props.max}
-        value={props.value}
-        placeholder={props.placeholder}
-        disabled={props.disabled}
-        onChange={(event) => props.onChange(event.target.value)}
-      />
-      {props.help && <small>{props.help}</small>}
-    </label>
-  );
 }
 
 type SelectOption = { value: string; label: string };
@@ -6109,15 +6081,6 @@ function RepositoriesView(props: {
   );
 }
 
-type SkillDocumentEditorState = {
-  mode: "create" | "edit";
-  configId: string;
-  directory?: string;
-  name: string;
-  description: string;
-  body: string;
-};
-
 function SkillDocumentDrawer(props: {
   state: SkillDocumentEditorState;
   loading: boolean;
@@ -6164,50 +6127,7 @@ function SkillDocumentDrawer(props: {
                   <p>描述用于 Codex 发现和匹配 Skill；操作说明会在 Skill 被使用时作为完整指令读取。</p>
                 </div>
               </div>
-              {!editing && (
-                <Field
-                  label="配置 ID"
-                  value={props.state.configId}
-                  onChange={(configId) => props.onChange({ ...props.state, configId })}
-                  placeholder="例如 dependency-review"
-                  help="Teamwork 配置和 Agent 引用使用的稳定标识；创建后仍需保存页面配置。"
-                />
-              )}
-              {editing && props.state.configId && (
-                <div className="skill-editor-context">
-                  <span>配置 ID</span>
-                  <code>{props.state.configId}</code>
-                  <small>这里直接保存 SKILL.md 内容，不会修改配置 ID，也不会被页面右上角“取消”回滚。</small>
-                </div>
-              )}
-              <Field
-                label="Skill 名称"
-                value={props.state.name}
-                onChange={(name) => props.onChange({ ...props.state, name })}
-                placeholder="例如 dependency-review"
-                help="写入 frontmatter 的 name，供 Codex 识别技能。"
-              />
-              <label className="field">
-                <span>描述</span>
-                <textarea
-                  rows={4}
-                  value={props.state.description}
-                  placeholder="简要说明何时应使用这个 Skill，以及它能完成什么。"
-                  onChange={(event) => props.onChange({ ...props.state, description: event.target.value })}
-                />
-                <small>这不是只给人看的备注；Codex 会根据它发现和匹配 Skill。</small>
-              </label>
-              <label className="field skill-body-field">
-                <span>操作说明（Markdown 正文）</span>
-                <textarea
-                  className="mono"
-                  rows={22}
-                  value={props.state.body}
-                  placeholder={"# 技能说明\n\n写清执行步骤、输入输出和边界。"}
-                  onChange={(event) => props.onChange({ ...props.state, body: event.target.value })}
-                />
-                <small>保存时会保留已有的其他 frontmatter 字段，以及 scripts、references、assets 等目录资源。</small>
-              </label>
+              <SkillDocumentFields state={props.state} onChange={props.onChange} />
             </section>
           )}
         </div>
@@ -6251,10 +6171,7 @@ function SkillsEditor(props: {
     async function inspectConfiguredSkills() {
       const results = await Promise.all(skillEntries.map(async ([id, skill]) => {
         try {
-          const metadata = await api<ManagedSkillDirectory>("/api/skill-directories/inspect", {
-            method: "POST",
-            body: JSON.stringify({ path: skill.path }),
-          });
+          const metadata = await inspectSkillDirectory(skill.path);
           return [id, metadata] as const;
         } catch (reason) {
           return [id, {
@@ -6274,19 +6191,8 @@ function SkillsEditor(props: {
     return () => { cancelled = true; };
   }, [skillSignature]);
 
-  function uniqueId(name: string): string {
-    const normalized = name
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/^[-._]+|[-._]+$/g, "") || "skill";
-    let id = normalized;
-    let index = 2;
-    while (props.document.skills[id]) id = `${normalized}-${index++}`;
-    return id;
-  }
-
   function addSkill(skill?: ManagedSkillDirectory) {
-    const id = uniqueId(skill?.name ?? `skill-${skillEntries.length + 1}`);
+    const id = uniqueSkillId(props.document.skills, skill?.name);
     const value: Skill = { path: skill?.path ?? `./skills/${id}` };
     props.onChange({
       ...props.document,
@@ -6297,13 +6203,7 @@ function SkillsEditor(props: {
   function startCreatingSkill() {
     setSkillEditorError("");
     setSkillEditorLoading(false);
-    setSkillEditor({
-      mode: "create",
-      configId: uniqueId(`skill-${skillEntries.length + 1}`),
-      name: "",
-      description: "",
-      body: "",
-    });
+    setSkillEditor(newSkillDocument(props.document.skills));
   }
 
   async function startEditingSkill(configId: string, metadata: ManagedSkillDirectory) {
@@ -6341,29 +6241,13 @@ function SkillsEditor(props: {
   async function saveSkillDocument() {
     if (!skillEditor) return;
     const configId = skillEditor.configId.trim();
-    const name = skillEditor.name.trim();
-    const description = skillEditor.description.trim();
-    const body = skillEditor.body.trim();
-    if (skillEditor.mode === "create" && !configId) {
-      setSkillEditorError("配置 ID 不能为空");
-      return;
-    }
-    if (skillEditor.mode === "create" && props.document.skills[configId]) {
-      setSkillEditorError(`配置 ID 已存在：${configId}`);
-      return;
-    }
-    if (!name || !description || !body) {
-      setSkillEditorError("Skill 名称、描述和操作说明都不能为空");
-      return;
-    }
     setSkillEditorSaving(true);
     setSkillEditorError("");
     setMessage("");
     setError("");
     try {
-      let saved: ManagedSkillDocument;
+      const saved = await saveSkillFile(skillEditor, props.document.skills);
       if (skillEditor.mode === "create") {
-        saved = await createManagedSkill({ name, description, body });
         props.onChange({
           ...props.document,
           skills: {
@@ -6373,7 +6257,6 @@ function SkillsEditor(props: {
         });
         setMessage(`已创建 ${saved.name} 并加入配置草稿，请点击右上角“保存配置”完成注册。`);
       } else {
-        saved = await updateManagedSkill(skillEditor.directory!, { name, description, body });
         if (configId) {
           setInspected((current) => ({ ...current, [configId]: saved }));
         }
@@ -6419,24 +6302,8 @@ function SkillsEditor(props: {
           <div className="button-group">
             <button className="button primary" type="button" onClick={startCreatingSkill}>+ 新建 Skill</button>
             <button className="button secondary" type="button" onClick={() => addSkill()}>配置已有目录</button>
-            <label className={`button secondary file-button ${uploading ? "disabled" : ""}`}>
-              {uploading ? "正在导入…" : "从电脑导入文件夹"}
-              <input
-                type="file"
-                multiple
-                disabled={uploading}
-                ref={(input) => {
-                  if (input) {
-                    input.setAttribute("webkitdirectory", "");
-                    input.setAttribute("directory", "");
-                  }
-                }}
-                onChange={(event) => {
-                  void importDirectory(Array.from(event.target.files ?? []));
-                  event.target.value = "";
-                }}
-              />
-            </label>
+            <SkillDirectoryPicker disabled={uploading} onSelect={importDirectory}
+              label={uploading ? "正在导入…" : "从电脑导入文件夹"} />
           </div>
         </div>
         <div className="agent-workspace-note">

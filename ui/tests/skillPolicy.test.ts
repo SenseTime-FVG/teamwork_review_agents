@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { effectiveSkills, policyLabel, previewSkillId, updateSkillReferences } from "../src/skillPolicy.ts";
+import { effectiveSkills, policyLabel, previewSkillId, uniqueSkillId, updateSkillReferences } from "../src/skillPolicy.ts";
 import type { ConfigDocument, SkillPolicy } from "../src/types.ts";
 
 const ids = ["C", "D", "E"];
+
+test("向导新建和导入时同时避开已注册 ID 和待注册 ID", () => {
+  // 同名的配置键可能来自不同目录，自动生成的 ID 不能覆盖其中任何一项。
+  const registered = { review: { path: "./old" } };
+  const pending = { "review-2": { path: "./draft" }, "skill-4": { path: "./another" } };
+  const skills = { ...registered, ...pending };
+  assert.equal(uniqueSkillId(skills, " Review "), "review-3");
+  assert.equal(uniqueSkillId(skills), "skill-4-2");
+  assert.equal(uniqueSkillId(skills, "新建"), "skill");
+});
 
 test("配置 ID 草稿即时区分改回原值、空白、重复和有效改名", () => {
   // 配置 ID 与 Skill 名称互相独立，改名不能改变路径或审核变量。

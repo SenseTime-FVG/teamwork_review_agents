@@ -1,5 +1,14 @@
 import type { AgentSkillPolicies, ConfigDocument, SkillPolicy } from "./types";
 
+// SKILL 页和一键配置共用 ID 生成规则，保留导入文件中的原始 Skill 名称。
+export function uniqueSkillId(skills: ConfigDocument["skills"], name = `skill-${Object.keys(skills).length + 1}`): string {
+  const base = name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-._]+|[-._]+$/g, "") || "skill";
+  let id = base;
+  let index = 2;
+  while (Object.hasOwn(skills, id)) id = `${base}-${index++}`;
+  return id;
+}
+
 // 先检查键是否存在，独立项显式禁用时不能回退到交集。
 export function effectiveSkills(
   registered: string[], repository: SkillPolicy, agent: SkillPolicy,

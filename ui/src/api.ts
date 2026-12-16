@@ -111,6 +111,14 @@ export async function createManagedSkill(
   });
 }
 
+// 引用服务端目录时先读取元数据，路径问题可以在添加弹窗内直接修正。
+export function inspectSkillDirectory(path: string): Promise<ManagedSkillDirectory> {
+  return api<ManagedSkillDirectory>("/api/skill-directories/inspect", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
 export async function loadManagedSkill(
   directory: string,
 ): Promise<ManagedSkillDocument> {

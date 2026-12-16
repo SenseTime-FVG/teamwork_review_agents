@@ -6,6 +6,7 @@ import { editSkillList, editSkillOverrides, policyLabel } from "./skillPolicy";
 import { initialSetupRules, setupAgents, setupRuleDescription, setupRules } from "./quickSetup";
 import { SetupIntentInput } from "./SetupIntentInput";
 import { SetupExitConfirmation } from "./SetupExitConfirmation";
+import { SetupSkillDialog } from "./SetupSkillDialog";
 import "./quickSetup.css";
 
 type Summary = {
@@ -22,7 +23,7 @@ type Props = {
 };
 const steps = ["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "检查与完成"];
 
-// 向导仅保留内存草稿，取消或关闭后不保存 Token，不覆盖共享 Agent。
+// 配置草稿只在内存中，取消时保留已创建或导入的文件，不保存 Token 或改写共享 Agent。
 export function QuickSetupWizard(props: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [step, setStep] = useState(0);
@@ -43,8 +44,7 @@ export function QuickSetupWizard(props: Props) {
   const [policy, setPolicy] = useState<SkillPolicy>(null);
   const [assignments, setAssignments] = useState<AgentSkillPolicies>({});
   const [newSkills, setNewSkills] = useState<Record<string, string>>({});
-  const [skillName, setSkillName] = useState("");
-  const [skillPath, setSkillPath] = useState("");
+  const [addingSkill, setAddingSkill] = useState(false);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [checks, setChecks] = useState<Check[] | null>(null);
   const [acceptFailedCheck, setAcceptFailedCheck] = useState(false);
@@ -55,7 +55,7 @@ export function QuickSetupWizard(props: Props) {
     ...props.document.skills,
     ...Object.fromEntries(Object.entries(newSkills).map(([id, path]) => [id, { path }])),
   };
-  const skillIds = Object.keys(skills);
+  const pendingSkills = Object.entries(newSkills);
   const tokenName = kind === "github" ? "GITHUB_TOKEN" : "GITLAB_TOKEN";
 
   useEffect(() => {
@@ -109,7 +109,8 @@ export function QuickSetupWizard(props: Props) {
       token: tokenSource === "value" ? token : "", token_system_variable: systemVariable,
       event_rules: rules.filter(({ key, kind }) => selected.includes(key) && kind === "event").map(({ rule }) => rule.name),
       scheduled_rules: rules.filter(({ key, kind }) => selected.includes(key) && kind === "scheduled").map(({ rule }) => rule.name),
-      allowed_skills: policy, new_skills: newSkills,
+      // 明确添加到草稿的目录统一注册，不借助“全部”改变授权范围。
+      allowed_skills: policy, new_skills: newSkills, register_new_skills: pendingSkills.length > 0,
       agent_skills: Object.fromEntries(Object.entries(assignments).filter(([name]) => agents.includes(name))),
     };
   }
@@ -180,19 +181,33 @@ export function QuickSetupWizard(props: Props) {
           <p className="quick-setup-note">原“全部仓库”规则取消勾选后，会改为只包含旧仓库的白名单。原关闭规则勾选后，只为当前仓库开启。没有适用仓库时关闭规则，避免空列表误变成全部。</p>
         </section>}
         {step === 3 && <section className="page-stack">
-          <h3>仓库 Skill 策略</h3>
+          <div className="setup-skill-heading">
+            <h3>仓库 Skill 策略</h3>
+            <button type="button" className="button secondary" aria-haspopup="dialog"
+              onClick={() => setAddingSkill(true)}>+ 添加 Skill</button>
+          </div>
           <p className="quick-setup-note">可单独配置所选规则的 Agent 和子 Agent。未参与这些规则的独立配置保持不变。</p>
-            <details><summary>引用新的服务端 Skill 目录</summary><div className="form-grid two"><label className="field"><span>Skill ID</span><input value={skillName} onChange={(event) => setSkillName(event.target.value)} /></label><label className="field"><span>包含 SKILL.md 的服务端目录</span><input value={skillPath} onChange={(event) => setSkillPath(event.target.value)} placeholder="./skills/my-skill" /></label></div><button type="button" className="button secondary" disabled={!skillName.trim() || !skillPath.trim() || skillIds.includes(skillName.trim())} onClick={() => { setNewSkills({ ...newSkills, [skillName.trim()]: skillPath.trim() }); setSkillName(""); setSkillPath(""); }}>加入本次草稿</button><p className="quick-setup-note">这里不复制文件，完成时才注册目录。也可先在 SKILL 页导入完整文件夹，再重新打开向导选择。</p></details>
-            {!agents.length && <div className="empty-state">请先返回上一步选择至少一条规则。</div>}
-            {Object.entries(newSkills).map(([id, path]) => <div className="quick-setup-agent page-stack" key={id}>
-              <label className="field"><span>待注册 Skill：{id}</span><input value={path} onChange={(event) => setNewSkills({ ...newSkills, [id]: event.target.value })} /><small>本次选择此 Skill 或使用“全部”时注册。注册后其他使用“全部”的策略也会包含它。</small></label>
-              <button type="button" className="button secondary" onClick={() => {
-                const remaining = { ...newSkills }; delete remaining[id]; setNewSkills(remaining);
+          {!!pendingSkills.length && <div className="quick-setup-agent page-stack">
+            <div>
+              <strong>待注册 Skill（{pendingSkills.length}）</strong>
+              <p className="quick-setup-note">完成配置时统一注册。使用“全部”的策略会自动包含新 Skill，其他仓库也适用。移除只影响本次草稿。</p>
+            </div>
+            {pendingSkills.map(([id, path]) => <div className="setup-pending-skill" key={id}>
+              <label className="field"><span>{id}</span>
+                <input value={path} onChange={(event) => setNewSkills({ ...newSkills, [id]: event.target.value })} />
+              </label>
+              <button type="button" className="button danger" aria-label={`移除待注册 Skill ${id}`} onClick={() => {
+                // 同步清理仓库和独立策略中的引用，保留“全部”及“禁止所有”。
+                const remaining = { ...newSkills };
+                delete remaining[id];
+                setNewSkills(remaining);
                 setAssignments(editSkillOverrides(assignments, id));
                 setPolicy(editSkillList(policy, id));
-              }}>移除待注册 Skill</button>
+              }}>移除</button>
             </div>)}
-            {!skillIds.length && <div className="empty-state">尚无可选 Skill，可引用上面的服务端目录，或暂不使用 Skill。</div>}
+          </div>}
+          {!agents.length && <div className="empty-state">返回上一步选择规则后，可为 Agent 单独配置 Skill。</div>}
+          {!Object.keys(skills).length && <div className="empty-state">尚无可选 Skill，点击“添加 Skill”即可新建、导入或引用已有目录。</div>}
           <RepositorySkillEditor
             agents={Object.fromEntries(agents.map((name) => [name, props.document.agents[name]]))}
             skills={skills} policy={policy} overrides={assignments}
@@ -200,6 +215,7 @@ export function QuickSetupWizard(props: Props) {
           />
         </section>}
         {step === 4 && summary && <section className="page-stack"><h3>确认配置</h3><dl className="quick-setup-summary"><dt>仓库</dt><dd>{summary.project}</dd><dt>仓库 ID</dt><dd>{summary.repository_id}</dd><dt>本地目录</dt><dd>{summary.workspace}</dd><dt>平台连接</dt><dd>{summary.provider}</dd><dt>凭证变量</dt><dd>{summary.token_env} · {tokenSource === "existing" ? "保留原配置" : "Secret 开 / 进程开 / Prompt 关"}</dd><dt>模型</dt><dd>沿用 Agent 当前配置；未指定时继承全局默认，不作修改。</dd><dt>仓库 Skill</dt><dd>{policyLabel(summary.allowed_skills)}</dd>
+            {!!pendingSkills.length && <><dt>将注册的 Skill</dt><dd>{pendingSkills.map(([id]) => id).join("、")}</dd></>}
             <dt>独立配置</dt><dd>{Object.entries(summary.agent_skills).map(([name, value]) =>
               <div key={name}>{name} · {policyLabel(value)}</div>
             )}{!Object.keys(summary.agent_skills).length && "无"}</dd></dl>
@@ -213,7 +229,14 @@ export function QuickSetupWizard(props: Props) {
       </fieldset>
     </div>
     <footer className="quick-setup-footer"><span>{step + 1} / {steps.length}{busy ? " · 处理中…" : " · 尚未保存"}</span><div className="button-group"><button type="button" className="button secondary" disabled={busy || step === 0} onClick={() => changeStep(step - 1)}>上一步</button>{step < 3 ? <button type="button" className="button primary" disabled={busy || (step === 0 && !baseUrl.trim()) || (step === 1 && !connectionReady)} onClick={() => changeStep(step + 1)}>下一步</button> : step === 3 ? <button type="button" className="button primary" disabled={busy} onClick={() => void preview()}>检查配置</button> : <button type="button" className="button primary" disabled={busy || !summary || Boolean(hasFailedCheck && !acceptFailedCheck)} onClick={() => void complete()}>完成配置</button>}</div></footer>
-  </dialog>{confirmExit && <SetupExitConfirmation onContinue={() => setConfirmExit(false)} onDiscard={() => {
+  </dialog>
+  {addingSkill && <SetupSkillDialog skills={skills} onClose={() => setAddingSkill(false)}
+    onAdd={(id, path) => {
+      setNewSkills((current) => ({ ...current, [id]: path }));
+      setError("");
+      setAddingSkill(false);
+    }} />}
+  {confirmExit && <SetupExitConfirmation onContinue={() => setConfirmExit(false)} onDiscard={() => {
     setToken(""); props.onClose();
   }} />}</>;
 }

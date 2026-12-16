@@ -149,6 +149,31 @@ def test_invalid_draft_cannot_partially_save(setup_manager, overrides):
     assert setup_manager.path.read_bytes() == previous
 
 
+@pytest.mark.parametrize("register", [False, True])
+def test_setup_registers_explicit_additions_without_granting_access(setup_manager, tmp_path, register):
+    """明确添加的目录完成后才注册，旧客户端仍忽略未选目录，两者都不改变授权。"""
+
+    manager = setup_manager
+    directory = tmp_path / "draft"
+    directory.mkdir()
+    (directory / "SKILL.md").write_text("---\nname: local-review\ndescription: 本地审核\n---\n说明", encoding="utf-8")
+    request = draft(
+        manager, event_rules=["all"], allowed_skills=None,
+        new_skills={"local": "./draft"}, register_new_skills=register,
+    )
+    original = manager.path.read_bytes()
+    preview, key = manager.prepare_setup(request)
+    assert ("local" in preview.skills) is register
+    assert manager.path.read_bytes() == original
+    saved, _ = manager.prepare_setup(request, persist=True)
+    assert ("local" in saved.skills) is register
+    repository = saved.repository_map()[key]
+    assert repository.allowed_skills is None
+    assert repository.agent_skills == {}
+    assert saved.agents["review"].skills == []
+    assert effective_skill_ids(saved.agents["review"], repository, "review") == []
+
+
 def test_gitlab_system_token_and_scoped_skills(setup_manager, tmp_path, monkeypatch):
     """自建 GitLab、子组项目、宿主机 Token 与 sub-agent 独立 Skill 分配。"""
 
