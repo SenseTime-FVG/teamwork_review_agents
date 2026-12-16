@@ -16,6 +16,7 @@ from .builtin_agents import CI_DIAGNOSIS_AGENT
 from .config import (
     AppConfig,
     BUILTIN_CODEX_CLI_PROVIDER_ID,
+    document_environment_maps,
     load_config,
     normalize_model_provider_document,
     parse_config_data,
@@ -42,28 +43,7 @@ def _apply_new_provider_credential_exposure_defaults(
 
     if not token_names:
         return
-    environment_maps: list[Any] = []
-    environment = document.get("environment", {})
-    if isinstance(environment, dict):
-        environment_maps.append(environment.get("global", {}))
-    repositories = document.get("repositories", [])
-    if isinstance(repositories, list):
-        environment_maps.extend(
-            repository.get("environment", {})
-            for repository in repositories
-            if isinstance(repository, dict)
-        )
-    agents = document.get("agents", {})
-    if isinstance(agents, dict):
-        environment_maps.extend(
-            agent.get("environment", {})
-            for agent in agents.values()
-            if isinstance(agent, dict)
-        )
-
-    for environment_map in environment_maps:
-        if not isinstance(environment_map, dict):
-            continue
+    for environment_map in document_environment_maps(document):
         for name in token_names & environment_map.keys():
             definition = environment_map[name]
             if isinstance(definition, dict):
@@ -265,9 +245,11 @@ class ConfigManager:
 
             if current_name is not None and current_name != next_name:
                 for repository in document.get("repositories", []):
-                    assignments = repository.get("agent_skills", {})
-                    if current_name in assignments:
-                        assignments[next_name] = assignments.pop(current_name)
+                    # 仓库中的两类独立配置都跟随 Agent 改名。
+                    for field in ("agent_skills", "agent_environment"):
+                        assignments = repository.get(field, {})
+                        if current_name in assignments:
+                            assignments[next_name] = assignments.pop(current_name)
                     preflight = repository.setdefault("preflight", {})
                     if preflight.get("failure_diagnosis_agent", CI_DIAGNOSIS_AGENT) == current_name:
                         preflight["failure_diagnosis_agent"] = next_name
@@ -340,7 +322,8 @@ class ConfigManager:
                 if agent_name != name
             }
             for repository in document.get("repositories", []):
-                repository.get("agent_skills", {}).pop(name, None)
+                for field in ("agent_skills", "agent_environment"):
+                    repository.get(field, {}).pop(name, None)
             for value in next_agents.values():
                 if not isinstance(value, dict):
                     continue

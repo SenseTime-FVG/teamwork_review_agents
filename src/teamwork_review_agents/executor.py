@@ -783,6 +783,7 @@ class AgentExecutor:
                 if preflight_run_id is None and isinstance(runner, (CodexRunner, CodexModelRunner)):
                     readiness_environment = resolve_environment(
                         self.config, configured_repository, agent, event, reservation.run_id,
+                        agent_name=agent_name,
                         include_change_request=task is None and event is not None,
                         schedule=resolved_schedule,
                     )
@@ -1028,6 +1029,7 @@ class AgentExecutor:
                     agent,
                     event,
                     reservation.run_id,
+                    agent_name=agent_name,
                     include_change_request=task is None and event is not None,
                     schedule=resolved_schedule,
                 )

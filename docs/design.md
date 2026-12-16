@@ -146,7 +146,7 @@ Codex 沙箱按 Agent 配置，默认 `read-only`。只有明确需要修改工�
 
 ## 12. 分层环境变量与模板
 
-环境变量依次合并：全局、Agent、仓库、系统运行变量。后者整项覆盖前者，包括值、来源、Secret 和暴露开关；空值不自动回退。系统运行变量不可被用户覆盖，Provider Token 仍强制脱敏。详见[仓库环境优先级设计](design-repository-environment-precedence.md)。
+环境变量依次合并全局、Agent 自身、仓库公共、仓库内 Agent 独立配置和系统运行变量。后者整项覆盖前者，包括值、来源、Secret 和暴露开关。显式空值不自动回退。系统运行变量不可被用户覆盖，Provider Token 仍强制脱敏。详见[仓库公共与 Agent 独立环境变量设计](design-repository-agent-environment.md)。
 
 每个变量支持字面值或显式引用宿主机环境变量，并可分别控制是否传给 Codex 进程、是否允许渲染进 Prompt。模板支持 Jinja 和旧式 `${{ENV_NAME}}` 语法，变量不存在或禁止向 Prompt 暴露时渲染为空字符串。Agent 详情页会[自动列出 Prompt 引用的可配置变量](design-agent-prompt-variables.md)，未填写的提示行不参与分层覆盖。
 
@@ -1147,7 +1147,7 @@ Provider Token 无论来自仓库、全局还是宿主机，都继续强制标�
 
 Provider Token 继续强制按 Secret 处理，固定值在配置读取、配置历史、运行快照、日志和错误摘要中保持脱敏；Secret 身份本身不再等同于禁止运行使用。Provider Token 的 `expose_to_prompt` 与 `expose_to_process` 继续独立配置：Prompt 缺省关闭，进程缺省开启；用户明确配置的值保持不变。原生 Git 使用的临时凭证上下文不由 `expose_to_process` 控制。
 
-开启 `expose_to_prompt` 后，本轮按仓库 > Agent > 全局优先级解析出的 Token 可以进入 Prompt 模板上下文，模型能够读取该明文，但持久化的 Prompt 快照和普通日志仍必须经 Secret 脱敏。开启 `expose_to_process` 后，Token 可以进入 Agent 的 Codex CLI 环境、模型基座工具命令环境和仓库 Preflight / CI 环境；关闭时上述进程都不得继承。Provider 服务侧扫描、状态和评论继续按阶段 122 的仓库、全局、宿主机优先级解析，不受暴露开关影响。
+开启 `expose_to_prompt` 后，按仓库内 Agent 独立配置 > 仓库公共 > Agent 自身 > 全局优先级解析出的 Token 可以进入 Prompt 模板上下文，模型能够读取该明文，但持久化的 Prompt 快照和普通日志仍必须经 Secret 脱敏。`expose_to_process` 控制 Token 是否进入 Agent 的 Codex CLI 环境和模型基座工具命令环境。仓库 Preflight / CI 只合并全局和仓库公共变量，并使用合并后的进程开关。Provider 服务侧扫描、状态和评论继续按阶段 122 的仓库、全局、宿主机优先级解析，不受暴露开关影响。
 
 管理界面识别到名称被任一 Provider 的 `token_env` 使用时，自动将变量设为 Secret，默认关闭 Prompt 并开启进程暴露。用户把 Prompt 或进程开关改为开启时，按原有风险确认流程处理；取消不改变开关。关闭进程暴露只移除普通 Agent、工具和 CI 环境中的变量，不影响 Teamwork 原生 Git 凭证。
 

@@ -33,7 +33,7 @@ from .config import ModelProviderConfig
 from .config_manager import ConfigManager, ConfigRevisionConflict
 from .quick_setup import SetupRequest, check_setup_connection, setup_summary
 from .codex_settings import codex_home, inspect_runtime_options
-from .environment import PromptRenderError, prompt_variable_names, render_prompt
+from .environment import RUNTIME_VARIABLE_NAMES, PromptRenderError, prompt_variable_names, render_prompt
 from .events import (
     FIELD_EVENTS,
     TARGET_COMMITS_CHANGED_EVENT,
@@ -1428,6 +1428,28 @@ def create_app(
         except PromptRenderError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"rendered": rendered}
+
+    @app.get("/api/prompts/agent-variables")
+    def agent_prompt_variables() -> dict[str, Any]:
+        """仓库编辑器一次读取全部可选 Agent 的模板变量名，不返回模板、变量值或宿主机环境。"""
+
+        config = manager.config
+        names: dict[str, list[str]] = {}
+        errors: dict[str, str] = {}
+        # 每次请求只解析一次相同模板。单个模板不可用时仍提供其余 Agent 的候选。
+        parsed: dict[Path | str, list[str]] = {}
+        for name, agent in config.agents.items():
+            source = agent.prompt_file or agent.prompt or ""
+            try:
+                if source not in parsed:
+                    template = read_prompt_for_variables(config, str(source)) if agent.prompt_file else str(source)
+                    if len(template.encode("utf-8")) > MAX_PROMPT_FILE_BYTES:
+                        raise ValueError("自动识别变量的 Prompt 不能超过 1 MiB")
+                    parsed[source] = prompt_variable_names(template)
+                names[name] = parsed[source]
+            except ValueError as exc:
+                errors[name] = str(exc)
+        return {"names": names, "errors": errors, "reserved": sorted(RUNTIME_VARIABLE_NAMES)}
 
     @app.post("/api/prompts/variables")
     def prompt_variables(body: PromptVariablesRequest) -> dict[str, list[str]]:

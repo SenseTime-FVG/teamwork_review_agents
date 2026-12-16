@@ -61,7 +61,9 @@ async def diagnose_ci_failure(
     selected_event = selected_event.model_copy(update={
         "current": selected_event.current_snapshot.model_copy(update={"head_sha": run["head_sha"]}),
     })
-    environment = resolve_environment(config, repository, config.agents[agent_name], selected_event, result.run_id)
+    environment = resolve_environment(
+        config, repository, config.agents[agent_name], selected_event, result.run_id, agent_name=agent_name,
+    )
     token = resolve_provider_token(config, config.providers[repository.provider], repository)
     redactor = SecretRedactor((*environment.secret_values, token))
     context: dict[str, Any] = {

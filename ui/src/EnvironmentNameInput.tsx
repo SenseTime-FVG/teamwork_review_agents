@@ -1,0 +1,89 @@
+import { useEffect, useId, useRef, useState } from "react";
+
+// 新增行只在选择或提交合法名称后写入草稿，手输时不限制为候选列表中的名称。
+export function EnvironmentNameInput(props: {
+  name: string;
+  candidates: string[];
+  onCommit: (name: string, focusValue: boolean) => boolean;
+}) {
+  const listId = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const [value, setValue] = useState(props.name);
+  const [open, setOpen] = useState(!props.name);
+  const [active, setActive] = useState(-1);
+  const [error, setError] = useState("");
+  const query = value === props.name ? "" : value.trim().toLowerCase();
+  const options = props.candidates.filter((item) => item.toLowerCase().includes(query));
+  const current = options[active];
+
+  useEffect(() => {
+    if (open && current) document.getElementById(listId + "-" + current)?.scrollIntoView({ block: "nearest" });
+  }, [open, current, listId]);
+
+  function commit(next: string, focusValue = true) {
+    setOpen(false);
+    setActive(-1);
+    next = next.trim();
+    if (next === props.name) {
+      setValue(props.name);
+      setError("");
+    } else {
+      const valid = /^[A-Za-z][A-Za-z0-9_]*$/.test(next);
+      if (valid && props.onCommit(next, focusValue)) return;
+      // 已有行失焦时恢复实际名称，避免把未提交的名称误看成已修改。
+      if (!focusValue && props.name) setValue(props.name);
+      setError(valid ? "此变量已配置" : "变量名须以字母开头，只能包含字母、数字和下划线");
+    }
+  }
+
+  return <div className="environment-name-input">
+    <div className={`model-combobox ${open ? "open" : ""}`}>
+      <input ref={input} className="mono" value={value} autoFocus={!props.name}
+        role="combobox" aria-label={props.name ? `${props.name} 的变量名` : "新变量名"}
+        aria-controls={listId} aria-expanded={open} aria-autocomplete="list"
+        aria-activedescendant={open && current ? listId + "-" + current : undefined}
+        aria-invalid={!!error} autoComplete="off" placeholder="输入或选择变量名"
+        onFocus={() => { setOpen(true); setError(""); }} onClick={() => setOpen(true)}
+        onChange={(event) => {
+          setValue(event.target.value);
+          setError("");
+          setActive(-1);
+          setOpen(true);
+        }}
+        onBlur={() => commit(value, false)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape") {
+            event.stopPropagation();
+            setValue(props.name);
+            setError("");
+            setOpen(false);
+            setActive(-1);
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            commit((open && current) || value);
+          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            setOpen(true);
+            if (options.length) setActive(event.key === "ArrowDown"
+              ? (active + 1) % options.length : active <= 0 ? options.length - 1 : active - 1);
+          }
+        }} />
+      <button type="button" className="model-combobox-toggle" aria-label="展开变量名候选" tabIndex={-1}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => { input.current?.focus(); setOpen(!open); setActive(-1); }}>
+        <span aria-hidden="true">⌄</span>
+      </button>
+      {open && <div className="model-combobox-options" id={listId} role="listbox" aria-label="可选变量名"
+        onMouseDown={(event) => event.preventDefault()}>
+        {options.map((item, index) => <button type="button" role="option" key={item} id={listId + "-" + item}
+          className={`model-combobox-option ${index === active ? "active" : ""}`}
+          aria-selected={index === active} tabIndex={-1} onClick={() => commit(item)}>
+          <span className="mono">{item}</span>
+        </button>)}
+        {!options.length && <div className="model-combobox-empty">没有匹配的候选，可直接输入变量名</div>}
+      </div>}
+    </div>
+    {error && <small role="alert" className="error-text">{error}</small>}
+  </div>;
+}
