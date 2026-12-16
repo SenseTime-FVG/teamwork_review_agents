@@ -395,6 +395,8 @@ agents:
     # skills: []
     # 可选：output_schema、skip_git_repo_check 和 extra_codex_args 仍可按需配置。
     environment:
+      # 管理页面会自动列出 Prompt 引用的变量。未填写的提示行不会写入配置。
+      # YAML 中省略变量可继承全局同名配置，显式填写空字符串则会覆盖全局值。
       # 可选：当前审核 Agent 的语言，留空或省略则使用 LANGUAGE，最后默认中文。
       # GENERAL_REVIEWER_LANGUAGE:
       #   value: 中文

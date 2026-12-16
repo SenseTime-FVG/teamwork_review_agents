@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .config import AppConfig, _resolve_path
+
 
 ALLOWED_PROMPT_SUFFIXES = {".md", ".txt"}
 MAX_PROMPT_FILE_BYTES = 1024 * 1024
@@ -17,6 +19,36 @@ def prompt_directory(config_path: str | Path) -> Path:
     """返回配置文件旁的受管 Prompt 目录。"""
 
     return Path(config_path).expanduser().resolve().parent / "prompts"
+
+
+def read_prompt_for_variables(config: AppConfig, filename: str) -> str:
+    """只解析受管模板或配置中已经明确指定的外部 Prompt。"""
+
+    try:
+        path = _resolve_path(config.config_path.parent, filename)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("Prompt 文件路径无效") from exc
+
+    # 比较解析后的路径，目录外的新文件需要先导入或保存为 Agent 的 Prompt。
+    managed = (
+        path.is_relative_to(prompt_directory(config.config_path))
+        and path.suffix.lower() in ALLOWED_PROMPT_SUFFIXES
+    )
+    if not managed and not any(path == agent.prompt_file for agent in config.agents.values()):
+        raise ValueError("请先导入 Prompt 文件，或保存此文件路径后再识别变量")
+
+    try:
+        if not path.is_file():
+            raise ValueError("找不到 Prompt 文件")
+        with path.open("rb") as file:
+            content = file.read(MAX_PROMPT_FILE_BYTES + 1)
+        if len(content) > MAX_PROMPT_FILE_BYTES:
+            raise ValueError("自动识别变量的 Prompt 文件不能超过 1 MiB")
+        return content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Prompt 文件必须使用 UTF-8 编码") from exc
+    except OSError as exc:
+        raise ValueError("无法读取 Prompt 文件") from exc
 
 
 def _display_path(config_path: str | Path, path: Path) -> str:

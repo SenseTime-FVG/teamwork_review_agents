@@ -21,6 +21,7 @@ import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCat
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { QuickSetupWizard } from "./QuickSetupWizard";
+import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
 import { EXTERNAL_REASONING_LEVELS, reasoningEffortOptions, modelSupportsReasoningEffort, reasoningEffortPresentation } from "./reasoningEffort";
 import { EVENT_STATUS_OPTIONS, eventStatusPresentation, unmatchedReasonLabel } from "./eventStatusPresentation";
@@ -1277,6 +1278,7 @@ function SingleChoiceCards(props: {
 function PromptFilePicker(props: {
   value: string;
   onChange: (value: string) => void;
+  onRefresh: () => void;
 }) {
   const [files, setFiles] = useState<ManagedPromptFile[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -1286,6 +1288,7 @@ function PromptFilePicker(props: {
   const loadFiles = useCallback(async () => {
     try {
       setFiles(await api<ManagedPromptFile[]>("/api/prompt-files"));
+      setError("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "读取 Prompt 文件失败");
     }
@@ -1301,6 +1304,7 @@ function PromptFilePicker(props: {
     try {
       const imported = await uploadPromptFile(file);
       props.onChange(imported.path);
+      props.onRefresh();
       setMessage(`已导入 ${imported.name}`);
       await loadFiles();
     } catch (reason) {
@@ -1329,7 +1333,10 @@ function PromptFilePicker(props: {
             ...files.map((file) => ({ value: file.path, label: file.name })),
           ]}
           onChange={(value) => {
-            if (value) props.onChange(value);
+            if (value) {
+              props.onChange(value);
+              if (value === props.value) props.onRefresh();
+            }
           }}
         />
         <label className={`button secondary file-button ${uploading ? "disabled" : ""}`}>
@@ -1344,7 +1351,10 @@ function PromptFilePicker(props: {
             }}
           />
         </label>
-        <button className="button secondary" type="button" onClick={() => { void loadFiles(); }}>刷新列表</button>
+        <button className="button secondary" type="button" onClick={() => {
+          void loadFiles();
+          props.onRefresh();
+        }}>刷新列表</button>
       </div>
       <p className="field-help">选择的文件会复制到配置目录的 `./prompts/`，支持 UTF-8 编码的 `.md` 和 `.txt`，最大 1 MiB。</p>
       {message && <p className="inline-message success-text">{message}</p>}
@@ -1398,14 +1408,25 @@ function EnvironmentEditor(props: {
   onChange: (value: EnvironmentMap) => void;
   compact?: boolean;
   protectedNames?: ReadonlySet<string>;
+  prompt?: PromptEnvironment;
 }) {
-  const entries = Object.entries(props.value);
   const protectedNames = props.protectedNames ?? new Set<string>();
+  // 未填值的临时开关不进入 Agent 草稿。
+  const [pending, setPending] = useState<Record<string, EnvironmentVariable>>({});
+  const entries = props.prompt
+    ? promptEnvironmentEntries(props.value, props.prompt, protectedNames, pending)
+    : Object.entries(props.value);
   const [exposureConfirmation, setExposureConfirmation] = useState<ProviderExposureConfirmation | null>(null);
 
   function update(name: string, nextName: string, variable: EnvironmentVariable) {
     const next = { ...props.value };
     delete next[name];
+    if (name === nextName && props.prompt
+      && isUnfilledPromptVariable(name, variable, props.prompt, props.value)) {
+      setPending({ ...pending, [name]: variable });
+      if (Object.hasOwn(props.value, name)) props.onChange(next);
+      return;
+    }
     if (nextName) {
       const becameProviderCredential = !protectedNames.has(name) && protectedNames.has(nextName);
       next[nextName] = protectProviderVariable(
@@ -1480,9 +1501,11 @@ function EnvironmentEditor(props: {
             + 添加变量
           </button>
         </div>
+        {props.prompt?.error && <p role="status" className="inline-message error-text">未能识别 Prompt 变量，{props.prompt.error}</p>}
         {entries.length === 0 && <div className="empty">还没有配置环境变量</div>}
         <div className="env-list">
           {entries.map(([name, raw]) => {
+            const placeholder = !Object.hasOwn(props.value, name);
             const isProviderCredential = protectedNames.has(name);
             const variable = protectProviderVariable(
               name,
@@ -1493,17 +1516,20 @@ function EnvironmentEditor(props: {
             return (
               <div className={`env-row ${isProviderCredential ? "provider-credential" : ""}`} key={name}>
                 <div className="env-name-cell">
-                  <CommitField
+                  {placeholder ? (
+                    <input className="mono" readOnly value={name} aria-label="Prompt 变量名" title="变量名来自 Prompt" />
+                  ) : <CommitField
                     label=""
                     value={name}
                     className="env-name-field"
                     onCommit={(nextName) => {
+                      if (nextName === name) return true;
                       if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(nextName)) return false;
-                      if (nextName !== name && Object.hasOwn(props.value, nextName)) return false;
+                      if (Object.hasOwn(props.value, nextName)) return false;
                       update(name, nextName, variable);
                       return true;
                     }}
-                  />
+                  />}
                   {isProviderCredential && <span className="credential-badge">Provider 凭据</span>}
                 </div>
                 <SelectControl
@@ -1524,8 +1550,11 @@ function EnvironmentEditor(props: {
                 />
                 <input
                   type={variable.secret && source === "value" ? "password" : "text"}
+                  aria-label={`${name} 的${source === "system" ? "宿主机变量名" : "变量值"}`}
                   value={source === "system" ? variable.from_system ?? "" : variable.value ?? ""}
-                  placeholder={source === "system" ? "宿主机变量名" : "变量值"}
+                  placeholder={source === "system" ? "宿主机变量名" : placeholder
+                    ? (Object.hasOwn(props.prompt?.globals ?? {}, name) ? "留空沿用全局配置" : "来自 Prompt，留空不保存")
+                    : "变量值"}
                   onChange={(event) =>
                     update(name, name, {
                       ...variable,
@@ -1566,25 +1595,31 @@ function EnvironmentEditor(props: {
                   />
                   进程
                 </label>
-                <button
+                {!placeholder && <button
                   type="button"
                   className="icon-button danger"
                   aria-label={`删除 ${name}`}
                   onClick={() => {
+                    // 删除显式配置后，模板仍引用的名称恢复为默认空行。
+                    const rest = { ...pending };
+                    delete rest[name];
+                    setPending(rest);
                     const next = { ...props.value };
                     delete next[name];
                     props.onChange(next);
                   }}
                 >
                   ×
-                </button>
+                </button>}
               </div>
             );
           })}
         </div>
         <p className="section-note">Secret 默认不会进入 Prompt，日志与配置历史中会显示为 ********。</p>
         {entries.some(([name]) => protectedNames.has(name)) && (
-          <p className="section-note credential-note">Provider Token 始终按 Secret 脱敏，默认进入 Agent、工具命令和仓库 CI 进程，但不进入 Prompt；关闭后可按需再次确认开启。</p>
+          <p className="section-note credential-note">{props.prompt
+            ? "Provider Token 始终按 Secret 脱敏。自动列出的凭据默认不勾选 Prompt 和进程，已有配置保持不变。"
+            : "Provider Token 始终按 Secret 脱敏，默认进入 Agent、工具命令和仓库 CI 进程，但不进入 Prompt；关闭后可按需再次确认开启。"}</p>
         )}
       </section>
       <AgentActionConfirmationDialog
@@ -6664,7 +6699,114 @@ function SkillsEditor(props: {
   );
 }
 
+function AgentPromptSettings(props: {
+  savedEnvironment?: EnvironmentMap;
+  agent: Agent;
+  globals: EnvironmentMap;
+  protectedNames: ReadonlySet<string>;
+  editing: boolean;
+  onChange: (patch: Partial<Agent>) => void;
+}) {
+  const { agent } = props;
+  const promptSource = agent.prompt_file != null ? "file" : "inline";
+  const [names, setNames] = useState<string[]>([]);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  const refresh = useCallback(() => setVersion((value) => value + 1), []);
+
+  // 编辑器外修改同一路径的文件后，回到页面或刷新列表都能重新识别。
+  useEffect(() => {
+    if (promptSource !== "file") return;
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [promptSource, refresh]);
+
+  // 同一文件刷新时保留现有输入框，避免窗口重新获得焦点时打断输入。
+  useEffect(() => {
+    setNames([]);
+    setError("");
+  }, [agent.prompt_file, agent.prompt]);
+
+  useEffect(() => {
+    if (!agent.prompt_file && !agent.prompt) return;
+    // 输入停顿后才解析，切换来源时废弃前一次请求，避免旧变量覆盖新模板。
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api<{ names: string[] }>("/api/prompts/variables", {
+          method: "POST",
+          body: JSON.stringify(agent.prompt_file != null
+            ? { prompt_file: agent.prompt_file }
+            : { template: agent.prompt }),
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setNames(result.names);
+          setError("");
+        }
+      } catch (reason) {
+        if (!controller.signal.aborted) {
+          setNames([]);
+          setError(reason instanceof Error ? reason.message : "请检查模板内容");
+        }
+      }
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [agent.prompt_file, agent.prompt, version, props.editing]);
+
+  return (
+    <>
+      <div className="prompt-editor">
+        <div className="prompt-toolbar">
+          <div className="prompt-source-picker">
+            <span>Prompt 来源</span>
+            <SelectControl
+              value={promptSource}
+              ariaLabel="Prompt 来源"
+              onChange={(value) => props.onChange(value === "file"
+                ? { prompt_file: "./prompts/agent.md", prompt: undefined }
+                : { prompt: "请处理当前 MR / PR。", prompt_file: undefined })}
+              options={[
+                { value: "file", label: "文件" },
+                { value: "inline", label: "内联模板" },
+              ]}
+            />
+          </div>
+          <code>{"支持 {{ NAME }}、{% if %} 和 ${{NAME}}，自动识别模板变量"}</code>
+        </div>
+        {promptSource === "file" ? (
+          <PromptFilePicker
+            value={agent.prompt_file ?? ""}
+            onChange={(prompt_file) => props.onChange({ prompt_file })}
+            onRefresh={refresh}
+          />
+        ) : (
+          <textarea value={agent.prompt ?? ""} onChange={(event) => props.onChange({ prompt: event.target.value })} rows={8} />
+        )}
+      </div>
+      <div className="toggle-grid">
+        <Toggle label="跳过 Git 仓库检查" checked={agent.skip_git_repo_check ?? false} onChange={(skip_git_repo_check) => props.onChange({ skip_git_repo_check })} />
+      </div>
+      <EnvironmentEditor
+        key={props.editing ? "draft" : "saved"}
+        compact
+        prompt={{ names, globals: props.globals, saved: props.savedEnvironment, error }}
+        title="Agent 环境变量"
+        description="Agent 环境变量覆盖全局默认，但会被仓库同名变量整项覆盖。来自 Prompt 的空行仅供填写，留空不保存。"
+        value={agent.environment ?? {}}
+        protectedNames={props.protectedNames}
+        onChange={(environment) => props.onChange({ environment: agentEnvironmentDraft(environment, props.savedEnvironment) })}
+      />
+    </>
+  );
+}
+
 function AgentsEditor(props: {
+  savedEnvironment?: EnvironmentMap;
+  editing: boolean;
   document: ConfigDocument;
   codexOptions: CodexRuntimeOptions;
   onChange: (document: ConfigDocument) => void;
@@ -6778,7 +6920,6 @@ function AgentsEditor(props: {
             agent.sandbox,
             selectedProvider,
           );
-          const promptSource = agent.prompt_file ? "file" : "inline";
           const writeScopes = agent.write_scopes ?? [];
           const subAgentOptions = allNames
             .filter((item) => item !== name)
@@ -7135,40 +7276,13 @@ function AgentsEditor(props: {
                   onChange={(skills) => update(name, { skills })}
                 />
               </div>
-              <div className="prompt-editor">
-                <div className="prompt-toolbar">
-                  <div className="prompt-source-picker">
-                    <span>Prompt 来源</span>
-                    <SelectControl
-                      value={promptSource}
-                      ariaLabel="Prompt 来源"
-                      onChange={(value) => update(name, value === "file"
-                        ? { prompt_file: "./prompts/agent.md", prompt: undefined }
-                        : { prompt: "请处理当前 MR / PR。", prompt_file: undefined })}
-                      options={[
-                        { value: "file", label: "文件" },
-                        { value: "inline", label: "内联模板" },
-                      ]}
-                    />
-                  </div>
-                  <code>{"支持 ${{ENV_NAME}}，缺失变量会渲染为空"}</code>
-                </div>
-                {promptSource === "file" ? (
-                  <PromptFilePicker value={agent.prompt_file ?? ""} onChange={(prompt_file) => update(name, { prompt_file })} />
-                ) : (
-                  <textarea value={agent.prompt ?? ""} onChange={(event) => update(name, { prompt: event.target.value })} rows={8} />
-                )}
-              </div>
-              <div className="toggle-grid">
-                <Toggle label="跳过 Git 仓库检查" checked={agent.skip_git_repo_check ?? false} onChange={(skip_git_repo_check) => update(name, { skip_git_repo_check })} />
-              </div>
-              <EnvironmentEditor
-                compact
-                title="Agent 环境变量"
-                description="Agent 环境变量覆盖全局默认，但会被仓库同名变量整项覆盖；Provider Token 始终按 Secret 脱敏，默认进入进程但不进入 Prompt，两项范围仍可独立调整。"
-                value={agent.environment ?? {}}
+              <AgentPromptSettings
+                savedEnvironment={props.savedEnvironment}
+                agent={agent}
+                globals={props.document.environment.global}
                 protectedNames={protectedNames}
-                onChange={(environment) => update(name, { environment })}
+                editing={props.editing}
+                onChange={(patch) => update(name, patch)}
               />
               <p className="network-credential-note">
                 临时 HOME 与独立 Git 工作区相互独立：运行工作区隔离仓库文件和 Git 元数据，临时 HOME 隔离 <code>~/.cache</code>、<code>~/.config</code> 等用户级写入。Codex Home 与已存在的 gh / glab / Git / SSH 登录入口会单独桥接；Provider Token 默认进入 Agent 进程并优先提供平台认证，也可以显式关闭。
@@ -7496,6 +7610,8 @@ function AgentsView(props: {
       )}
       <fieldset className="config-editor-surface agent-detail-surface" disabled={!editing || saving}>
         <AgentsEditor
+          savedEnvironment={originalAgent?.environment}
+          editing={editing}
           document={activeDocument}
           codexOptions={props.codexOptions}
           visibleNames={[activeName]}

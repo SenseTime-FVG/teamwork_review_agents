@@ -148,7 +148,7 @@ Codex 沙箱按 Agent 配置，默认 `read-only`。只有明确需要修改工�
 
 环境变量依次合并：全局、Agent、仓库、系统运行变量。后者整项覆盖前者，包括值、来源、Secret 和暴露开关；空值不自动回退。系统运行变量不可被用户覆盖，Provider Token 仍强制脱敏。详见[仓库环境优先级设计](design-repository-environment-precedence.md)。
 
-每个变量支持字面值或显式引用宿主机环境变量，并可分别控制是否传给 Codex 进程、是否允许渲染进 Prompt。模板语法为 `${{ENV_NAME}}`，变量不存在或禁止向 Prompt 暴露时渲染为空字符串。
+每个变量支持字面值或显式引用宿主机环境变量，并可分别控制是否传给 Codex 进程、是否允许渲染进 Prompt。模板支持 Jinja 和旧式 `${{ENV_NAME}}` 语法，变量不存在或禁止向 Prompt 暴露时渲染为空字符串。Agent 详情页会[自动列出 Prompt 引用的可配置变量](design-agent-prompt-variables.md)，未填写的提示行不参与分层覆盖。
 
 系统注入 `REPOSITORY_ID`、`REPOSITORY_PROJECT`、`REPOSITORY_WORKSPACE`、`MR_NUMBER`、`MR_TITLE`、`MR_STATE`、`MR_HEAD_SHA`、`MR_SOURCE_BRANCH`、`MR_TARGET_BRANCH`、`MR_URL`、`EVENT_TYPE` 和 `RUN_ID`。
 
