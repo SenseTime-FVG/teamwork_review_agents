@@ -1,5 +1,13 @@
 import { useEffect, useId, useRef, useState } from "react";
 
+// 变量名和来源共用对称的箭头，避免使用字符时箭头随字体基线偏移。
+export function EnvironmentChevron() {
+  return <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"
+    fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M4 6l4 4 4-4" />
+  </svg>;
+}
+
 // 新增行只在选择或提交合法名称后写入草稿，手输时不限制为候选列表中的名称。
 export function EnvironmentNameInput(props: {
   name: string;
@@ -69,10 +77,11 @@ export function EnvironmentNameInput(props: {
               ? (active + 1) % options.length : active <= 0 ? options.length - 1 : active - 1);
           }
         }} />
-      <button type="button" className="model-combobox-toggle" aria-label="展开变量名候选" tabIndex={-1}
+      <button type="button" className="environment-name-toggle" tabIndex={-1}
+        aria-label={open ? "收起变量名候选" : "展开变量名候选"} aria-expanded={open} aria-controls={open ? listId : undefined}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => { input.current?.focus(); setOpen(!open); setActive(-1); }}>
-        <span aria-hidden="true">⌄</span>
+        <EnvironmentChevron />
       </button>
       {open && <div className="model-combobox-options" id={listId} role="listbox" aria-label="可选变量名"
         onMouseDown={(event) => event.preventDefault()}>

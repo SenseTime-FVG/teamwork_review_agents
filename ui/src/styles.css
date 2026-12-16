@@ -1157,8 +1157,22 @@ tbody tr:last-child td { border-bottom: 0; }
 .repository-environment .section-title-row { align-items: center; flex-wrap: wrap; gap: 10px; }
 .repository-environment .section-title-row > div:first-child { flex: 1 1 270px; min-width: 0; overflow-wrap: anywhere; }
 .repository-environment .env-add-row small { grid-column: 2 / -1; color: var(--muted); font-size: 11px; }
+/* 公共和独立变量共用三列高度，保留复选框和凭据标签的原始尺寸。 */
+.repository-environment .env-row input:not([type="checkbox"]),
+.repository-environment .env-row .select-combobox-trigger { height: 36px; }
+.repository-environment .env-row .select-combobox-chevron { display: grid; place-items: center; }
+.repository-environment .env-row .select-combobox-trigger:focus .select-combobox-chevron { color: var(--accent); }
 .environment-name-input { min-width: 0; }
 .environment-name-input .model-combobox > input { padding-right: 38px; }
+/* 让箭头融入输入框，保留整个右端的点击范围和输入框的焦点边框。 */
+.environment-name-toggle { position: absolute; inset: 0 0 0 auto; width: 34px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; color: #7f8da0; cursor: pointer; }
+.environment-name-input:focus-within .environment-name-toggle,
+.environment-name-toggle[aria-expanded="true"] { color: var(--accent); }
+.environment-name-toggle svg { transition: transform .15s ease; }
+.environment-name-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) {
+  .environment-name-toggle svg, .repository-environment .env-row .select-combobox-chevron { transition: none; }
+}
 .environment-name-input .model-combobox-options { max-height: min(240px, 35vh); overscroll-behavior: contain; }
 .environment-name-input .model-combobox-option > span { font-size: 11px; }
 .environment-name-input .error-text { display: block; margin-top: 5px; font-size: 11px; }

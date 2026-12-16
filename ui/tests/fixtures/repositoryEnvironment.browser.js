@@ -38,17 +38,44 @@ async (page) => {
   const field = shared.getByRole("combobox", { name: "新变量名" });
   const value = (at, name) => at.getByLabel(name + " 的变量值", { exact: true });
   const add = () => button(shared, "+ 添加变量").click();
+  // 检查实际渲染尺寸，避免字号或字体基线使同一行的控件和箭头错位。
+  const checkRow = async at => {
+    const aligned = await value(at, "COMMON").evaluate(input => {
+      const row = input.closest(".env-row");
+      const controls = [row.querySelector(".env-name-cell input"), row.querySelector(".select-combobox-trigger"), input];
+      const arrows = row.querySelectorAll(".environment-name-toggle svg, .select-combobox-chevron svg");
+      const center = element => {
+        const rect = element.getBoundingClientRect();
+        return rect.top + rect.height / 2;
+      };
+      return input.offsetHeight > 0 && controls.every(control => control.offsetHeight === input.offsetHeight)
+        && arrows.length === 2 && [...arrows].every((arrow, i) => Math.abs(center(arrow) - center(controls[i])) < 1);
+    });
+    check(aligned, "变量名、来源和变量值应等高，两个下拉箭头应居中");
+  };
   await page.locator(".sidebar nav button").filter({ hasText: "仓库" }).click();
-  await page.locator(".repository-config-row").first().click();
+  // 窄屏时整行的中心可能落在启用开关上，直接点击详情按钮。
+  await button(page, "查看仓库 example").click();
   await button(top, "编辑仓库").click();
   await add();
   const common = shared.getByRole("option", { name: "COMMON" });
+  await common.waitFor();
+  // 透明按钮仍可独立收起和展开候选，并保留输入焦点。
+  const toggle = shared.locator(".env-add-row .environment-name-toggle");
+  check(await toggle.evaluate(el => {
+    const style = getComputedStyle(el);
+    return style.borderLeftWidth === "0px" && style.backgroundColor === "rgba(0, 0, 0, 0)";
+  }), "变量名箭头不应带独立背景或分隔线");
+  await toggle.click();
+  check(!(await common.count()) && await field.evaluate(el => el.matches(":focus")), "收起后应保留输入焦点");
+  await toggle.click();
   await common.waitFor();
   check(!(await shared.getByRole("option", { name: "BASE" }).count()), "已配置的公共变量应排除");
   await field.fill("comm");
   await field.press("ArrowDown");
   await field.press("Enter");
   check(await value(shared, "COMMON").evaluate(el => el.matches(":focus")), "下拉选中后应聚焦值输入框");
+  await checkRow(shared);
   await value(shared, "COMMON").fill("public");
   await add();
   check(!(await common.count()), "已选名称应即时隐藏");
@@ -68,6 +95,7 @@ async (page) => {
   await group.getByLabel("选择独立环境变量的 Agent").selectOption("reviewer");
   check(!(await value(group, "CHILD").count()), "不能混入其他 Agent 的模板变量");
   await value(group, "COMMON").fill("local");
+  await checkRow(group);
   await button(top, "保存仓库").click();
   await button(top, "编辑仓库").waitFor();
   const repo = document.repositories[0];
