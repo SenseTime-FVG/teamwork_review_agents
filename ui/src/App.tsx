@@ -26,7 +26,7 @@ import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
 import { EnvironmentChevron, EnvironmentNameInput } from "./EnvironmentNameInput";
-import { repositoryVariableNames, type AgentPromptCatalog } from "./repositoryEnvironment";
+import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnvironmentProps } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
 import { QuickSetupWizard } from "./QuickSetupWizard";
@@ -543,8 +543,10 @@ function SelectControl(props: {
         const placement = fitOverlayToViewport(bounds.left, menu.offsetWidth, viewportWidth);
         menu.style.left = `${placement.left - bounds.left}px`;
       }
-      const spaceAbove = bounds.top;
-      const spaceBelow = window.innerHeight - bounds.bottom;
+      // 向导的页眉和页脚固定，变量来源菜单在正文可见范围内选择展开方向。
+      const body = trigger.closest(".quick-setup-body")?.getBoundingClientRect();
+      const spaceAbove = bounds.top - (body?.top ?? 0);
+      const spaceBelow = (body?.bottom ?? window.innerHeight) - bounds.bottom;
       setOpenUpward(spaceBelow < menu.offsetHeight + 8 && spaceAbove > spaceBelow);
     };
     updatePlacement();
@@ -1333,6 +1335,7 @@ function EnvironmentEditor(props: {
   prompt?: PromptEnvironment;
   candidates?: string[];
   secretNames?: ReadonlySet<string>;
+  managedCredential?: RepositoryEnvironmentProps["managedCredential"];
   onRemoveGroup?: () => void;
 }) {
   const protectedNames = props.protectedNames ?? new Set<string>();
@@ -1348,7 +1351,7 @@ function EnvironmentEditor(props: {
 
   // 公共变量和仓库内的独立变量可以重名，但同一个编辑区不能覆盖已有条目。
   function commitName(old: string, name: string, variable: EnvironmentVariable, focusValue: boolean): boolean {
-    if (Object.hasOwn(props.value, name)) return false;
+    if (Object.hasOwn(props.value, name) || props.managedCredential?.name === name) return false;
     if (focusValue) focusValueName.current = name;
     const secret = props.secretNames?.has(name);
     update(old, name, secret ? { ...variable, secret: true, expose_to_prompt: false } : variable);
@@ -1446,7 +1449,12 @@ function EnvironmentEditor(props: {
           </div>
         </div>
         {props.prompt?.error && <p role="status" className="inline-message error-text">未能识别 Prompt 变量，{props.prompt.error}</p>}
-        {entries.length === 0 && !adding && <div className="empty">还没有配置环境变量</div>}
+        {/* 向导中凭证只在第 2 步编辑，这里不接收或回填凭证原值。 */}
+        {props.managedCredential && <div className="setup-managed-credential">
+          <strong className="mono">{props.managedCredential.name}</strong>
+          <span>********</span><span>{props.managedCredential.source} · 在第 2 步修改</span>
+        </div>}
+        {entries.length === 0 && !adding && !props.managedCredential && <div className="empty">还没有配置环境变量</div>}
         <div className="env-list">
           {adding && props.candidates && <div className="env-row env-add-row">
             <EnvironmentNameInput name="" candidates={props.candidates}
@@ -4983,12 +4991,7 @@ function repositoryWorkspaceStatusLabel(status: RepositoryWorkspaceStatus["statu
 }
 
 // 仓库公共变量和指定 Agent 的覆盖项共用编辑器，模板识别结果不进入保存草稿。
-function RepositoryEnvironmentEditor(props: {
-  document: ConfigDocument;
-  repository: Repository;
-  saved?: Repository["agent_environment"];
-  onChange: (patch: Partial<Repository>) => void;
-}) {
+function RepositoryEnvironmentEditor(props: RepositoryEnvironmentProps) {
   const { document, repository } = props;
   const [catalog, setCatalog] = useState<AgentPromptCatalog>({ names: {}, errors: {}, reserved: [] });
   const [failed, setFailed] = useState(false);
@@ -4997,7 +5000,9 @@ function RepositoryEnvironmentEditor(props: {
   const available = Object.keys(document.agents).filter((name) => !Object.hasOwn(overrides, name));
   const protectedNames = providerCredentialNames(document);
   const token = document.providers[repository.provider]?.token_env;
-  const candidates = repositoryVariableNames(document, repository, catalog);
+  const candidates = repositoryVariableNames(document, repository, catalog)
+    .filter(name => name !== props.managedCredential?.name);
+  const promptErrors = Object.keys(catalog.errors).filter(name => Object.hasOwn(document.agents, name));
   const globals = document.environment.global;
   const secretNames = new Set<string>();
   // 手选覆盖 Secret 时继承保护标记，绝不将其他层的值带入新行。
@@ -5032,10 +5037,10 @@ function RepositoryEnvironmentEditor(props: {
     <EnvironmentEditor compact title="仓库公共环境变量"
       description={`同名变量覆盖 Agent 自身和全局配置，可输入变量名或从列表选择。${token ? `扫描和平台操作优先使用本仓库的 ${token}。` : ""}`}
       value={repository.environment ?? {}} protectedNames={protectedNames}
-      candidates={candidates} secretNames={secretNames}
+      candidates={candidates} secretNames={secretNames} managedCredential={props.managedCredential}
       onChange={(environment) => props.onChange({ environment })} />
-    {(failed || Object.keys(catalog.errors).length > 0) && <p role="status" className="section-note error-text">
-      {failed ? "暂时无法获取 Prompt 变量" : `以下 Agent 的 Prompt 解析失败：${Object.keys(catalog.errors).join("、")}`}，仍可手动输入变量名。
+    {(failed || promptErrors.length > 0) && <p role="status" className="section-note error-text">
+      {failed ? "暂时无法获取 Prompt 变量" : `以下 Agent 的 Prompt 解析失败：${promptErrors.join("、")}`}，仍可手动输入变量名。
     </p>}
     <section className="nested-section repository-agent-environments">
       <div className="section-title-row">
@@ -11223,7 +11228,8 @@ export default function App() {
           }}
         />
       )}
-      {setupDraft && <QuickSetupWizard {...setupDraft} updateNotice={updates.banner} onClose={() => setSetupDraft(null)} onSaved={(nextDocument, nextRevision) => {
+      {setupDraft && <QuickSetupWizard {...setupDraft} EnvironmentEditor={RepositoryEnvironmentEditor}
+        updateNotice={updates.banner} onClose={() => setSetupDraft(null)} onSaved={(nextDocument, nextRevision) => {
         acceptItemConfig(normalizeDocument(nextDocument), nextRevision);
         setSetupDraft(null);
         setNotice("仓库配置已完成，所选规则已生效；未额外立即执行 Agent。");

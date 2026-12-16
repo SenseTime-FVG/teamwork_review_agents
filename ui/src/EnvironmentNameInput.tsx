@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 // 变量名和来源共用对称的箭头，避免使用字符时箭头随字体基线偏移。
 export function EnvironmentChevron() {
@@ -23,6 +23,18 @@ export function EnvironmentNameInput(props: {
   const query = value === props.name ? "" : value.trim().toLowerCase();
   const options = props.candidates.filter((item) => item.toLowerCase().includes(query));
   const current = options[active];
+
+  // 向导只有正文可以滚动。展开或候选加载完成时露出菜单，同时保留输入框。
+  useLayoutEffect(() => {
+    const field = input.current;
+    const body = field?.closest(".quick-setup-body");
+    const menu = open && document.getElementById(listId);
+    if (!field || !body || !menu) return;
+    const bounds = body.getBoundingClientRect();
+    const overflow = menu.getBoundingClientRect().bottom - bounds.bottom + 6;
+    const room = field.getBoundingClientRect().top - bounds.top - 6;
+    if (overflow > 0 && room > 0) body.scrollTop += Math.min(overflow, room);
+  }, [open, listId, options.length]);
 
   useEffect(() => {
     if (open && current) document.getElementById(listId + "-" + current)?.scrollIntoView({ block: "nearest" });

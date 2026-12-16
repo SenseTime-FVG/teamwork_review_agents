@@ -14,7 +14,7 @@ import httpx
 from pydantic import BaseModel, Field, SecretStr
 
 from .config import AppConfig, RepositoryConfig, SkillPolicy, explicit_skill_ids
-from .environment import resolve_provider_token
+from .environment import MASK, resolve_provider_token
 from .git_auth import git_credential_context, safe_git_error_detail
 from .workspace import WorkspaceError, _run_git
 
@@ -39,6 +39,9 @@ class SetupRequest(BaseModel):
     new_skills: dict[str, str] = Field(default_factory=dict)
     # 新版向导在完成页明确列出待注册项，旧请求仍只注册选中的目录。
     register_new_skills: bool = False
+    # 未传表示沿用原配置，空字典表示清空所编辑的范围。保留 YAML 简写，统一由完整配置校验。
+    environment: dict[str, Any] | None = Field(default=None, repr=False)
+    agent_environment: dict[str, dict[str, Any]] | None = Field(default=None, repr=False)
 
 
 def normalized_connection(request: SetupRequest) -> tuple[str, str]:
@@ -117,6 +120,23 @@ def setup_agent_names(document: dict[str, Any], request: SetupRequest) -> set[st
     return names
 
 
+def _setup_variables(incoming: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
+    """只在同一仓库、同一作用域内还原原名 Secret，避免改名后保存掩码或泄露原值。"""
+
+    result = copy.deepcopy(incoming)
+    for name, entry in result.items():
+        if not isinstance(entry, dict) or entry.get("value") != MASK:
+            continue
+        original = saved.get(name)
+        if (
+            entry.get("secret") is not True or not isinstance(original, dict)
+            or original.get("secret") is not True or not original.get("value")
+        ):
+            raise ValueError(f"变量 {name} 无法沿用原 Secret，请重新填写变量值")
+        entry["value"] = original["value"]
+    return result
+
+
 def build_setup_document(
     current: dict[str, Any], request: SetupRequest, config_path: Path,
 ) -> tuple[dict[str, Any], str]:
@@ -180,6 +200,14 @@ def build_setup_document(
         repositories.append(repository)
     repository.update(project=project, clone_url=remote, display_name=request.display_name.strip() or project)
     token_name = providers[repository["provider"]]["token_env"]
+    if request.environment is not None:
+        # 第 2 步单独管理平台凭证。即使清空公共变量也保留已有凭证及其暴露设置。
+        if token_name in request.environment:
+            raise ValueError(f"请在第 2 步配置平台凭证 {token_name}")
+        saved = repository.get("environment", {})
+        variables = _setup_variables(request.environment, saved)
+        repository["environment"] = {name: value for name, value in saved.items() if name == token_name}
+        repository["environment"].update(variables)
     if request.token_source == "existing":
         if not existing:
             raise ValueError("新仓库需要填写 Token 或引用宿主机环境变量")
@@ -201,9 +229,19 @@ def build_setup_document(
         if set(selected) - {rule["name"] for rule in rules}:
             raise ValueError("所选规则已不存在，请重新打开向导")
         document[key] = [apply_rule_selection(rule, repository_id, previous_ids, rule["name"] in selected) for rule in rules]
+    agents = setup_agent_names(document, request)
+    if request.agent_environment is not None:
+        # 只替换当前规则可见的 Agent，其他独立配置不受勾选变化影响。
+        if set(request.agent_environment) - agents:
+            raise ValueError("只能为所选规则的 Agent 和子 Agent 配置独立环境变量")
+        previous = repository.get("agent_environment", {})
+        overrides = {name: values for name, values in previous.items() if name not in agents}
+        for name, values in request.agent_environment.items():
+            if values:
+                overrides[name] = _setup_variables(values, previous.get(name, {}))
+        repository["agent_environment"] = overrides
     # 新向导明确传仓库策略，即使仓库禁止所有，也可单独给某个 Agent 分配。
     if "allowed_skills" in request.model_fields_set or request.use_skills:
-        agents = setup_agent_names(document, request)
         if set(request.agent_skills) - agents:
             raise ValueError("Skill 只能分配给所选规则及其 sub-agent")
         if "allowed_skills" in request.model_fields_set:
@@ -242,10 +280,16 @@ def setup_summary(config: AppConfig, repository_id: str) -> dict[str, Any]:
     """预览只返回非秘密配置，不能返回候选文档或 Token 值。"""
 
     repository = config.repository_map()[repository_id]
+    token_name = config.providers[repository.provider].token_env
     return {
         "repository_id": repository_id, "workspace": str(repository.workspace),
         "provider": repository.provider, "project": repository.project,
-        "token_env": config.providers[repository.provider].token_env,
+        "token_env": token_name,
+        # 只返回实际合并后的名称，不传变量值或宿主机引用。平台凭证已有单独摘要。
+        "environment_names": [name for name in repository.environment if name != token_name],
+        "agent_environment_names": {
+            name: list(values) for name, values in repository.agent_environment.items() if values
+        },
         "rules": [
             {"name": rule.name, "kind": kind, "enabled": rule.enabled,
              "repositories": rule.repositories or [],

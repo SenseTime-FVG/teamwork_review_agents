@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { initialSetupRules, setupAgents, setupRuleDescription, setupRules } from "../src/quickSetup.ts";
-import type { ConfigDocument } from "../src/types.ts";
+import { initialSetupRules, setupAgents, setupProvider, setupRuleDescription, setupRules, setupVariables } from "../src/quickSetup.ts";
+import type { ConfigDocument, Repository } from "../src/types.ts";
 
 // 数据刻意使用非内置名称和跨类别同名规则，避免向导隐式绑定模板。
 const document = {
@@ -36,7 +36,39 @@ test("向导草稿不写本地存储，不调用即时执行 API，取消与返�
   assert.match(source, /\/api\/setup\/complete/);
   assert.match(source, /aria-label=\{showToken/);
   assert.match(source, /showModal\(\)/);
-  assert.match(source, /const steps = \["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "检查与完成"\]/);
+  assert.match(source, /const steps = \["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "配置环境变量", "检查与完成"\]/);
+});
+
+test("第 2 步和第 5 步共用平台凭据名，已有仓库优先使用原连接", () => {
+  const config = { ...document, providers: {
+    first: { kind: "github", base_url: "https://api.github.com", token_env: "FIRST_TOKEN" },
+    other: { kind: "github", base_url: "https://api.github.com", token_env: "OTHER_TOKEN" },
+  } };
+  const repo = { provider: "other" } as Repository;
+  assert.equal(setupProvider(config, repo, "github", "https://api.github.com").tokenName, "OTHER_TOKEN");
+  assert.equal(setupProvider(config, undefined, "github", "https://api.github.com/").tokenName, "FIRST_TOKEN");
+  assert.equal(setupProvider(config, undefined, "gitlab", "https://example.test/api/v4").tokenName, "GITLAB_TOKEN");
+});
+
+test("回填时排除托管凭证，跳过不提交，清空时显式传空对象", () => {
+  const repo = { environment: { TOKEN: { secret: true }, A: true }, agent_environment: { child: { X: 2 } } } as Repository;
+  const original = setupVariables(repo, {}, ["child"], "TOKEN");
+  assert.deepEqual(original.visible, { environment: { A: true }, agent_environment: { child: { X: 2 } } });
+  assert.deepEqual(original.request, {});
+  const empty = setupVariables(repo, { environment: {}, agent_environment: {} }, ["child"], "TOKEN");
+  assert.deepEqual(empty.request, { environment: {}, agent_environment: {} });
+  assert.deepEqual(repo.agent_environment, { child: { X: 2 } });
+});
+
+test("切换规则只提交可见的独立项，重新勾选可恢复刚才编辑的草稿", () => {
+  const draft = { agent_environment: { child: { X: "draft" }, root: {} } };
+  const scoped = setupVariables(undefined, draft, ["root"], "TOKEN");
+  assert.deepEqual(scoped.visible.agent_environment, { root: {} });
+  assert.deepEqual(scoped.request, { agent_environment: {} });
+  const updated = scoped.update({ agent_environment: { root: { X: "manual" } } });
+  const restored = setupVariables(undefined, updated, ["child", "root"], "TOKEN");
+  assert.deepEqual(restored.request.agent_environment, { root: { X: "manual" }, child: { X: "draft" } });
+  assert.deepEqual(scoped.update({ agent_environment: undefined }).agent_environment, { child: { X: "draft" } });
 });
 
 test("凭据候选仍可主动选用，仓库信息与密码管理器账号分属独立表单", () => {

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ComponentType, ReactNode } from "react";
 import { useUpdateGuard } from "./browserUpdates";
 import { api } from "./api";
 import type { AgentSkillPolicies, ConfigDocument, SkillPolicy } from "./types";
 import { RepositorySkillEditor } from "./SkillPolicyEditor";
 import { editSkillList, editSkillOverrides, policyLabel } from "./skillPolicy";
-import { initialSetupRules, setupAgents, setupRuleDescription, setupRules } from "./quickSetup";
+import { initialSetupRules, setupAgentEntries, setupAgents, setupProvider, setupRuleDescription, setupRules, setupVariables } from "./quickSetup";
+import type { RepositoryEnvironmentProps, RepositoryVariables } from "./repositoryEnvironment";
 import { SetupIntentInput } from "./SetupIntentInput";
 import { SetupExitConfirmation } from "./SetupExitConfirmation";
 import { SetupSkillDialog } from "./SetupSkillDialog";
@@ -16,15 +17,18 @@ type Summary = {
   rules: Array<{ name: string; kind: string; enabled: boolean; repositories: string[]; applies: boolean }>;
   allowed_skills: SkillPolicy;
   agent_skills: AgentSkillPolicies;
+  environment_names: string[];
+  agent_environment_names: Record<string, string[]>;
 };
 type Check = { name: string; ok: boolean; detail: string };
 type Props = {
   updateNotice?: ReactNode;
   document: ConfigDocument; revision: string;
+  EnvironmentEditor: ComponentType<RepositoryEnvironmentProps>;
   onClose: () => void;
   onSaved: (document: ConfigDocument, revision: string) => void;
 };
-const steps = ["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "检查与完成"];
+const steps = ["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "配置环境变量", "检查与完成"];
 
 // 配置草稿只在内存中，取消时保留已创建或导入的文件，不保存 Token 或改写共享 Agent。
 export function QuickSetupWizard(props: Props) {
@@ -48,6 +52,7 @@ export function QuickSetupWizard(props: Props) {
   const [assignments, setAssignments] = useState<AgentSkillPolicies>({});
   const [newSkills, setNewSkills] = useState<Record<string, string>>({});
   const [addingSkill, setAddingSkill] = useState(false);
+  const [variables, setVariables] = useState<RepositoryVariables>({});
   const [summary, setSummary] = useState<Summary | null>(null);
   const [checks, setChecks] = useState<Check[] | null>(null);
   const [acceptFailedCheck, setAcceptFailedCheck] = useState(false);
@@ -55,12 +60,15 @@ export function QuickSetupWizard(props: Props) {
   useUpdateGuard(true, busy);
   const [error, setError] = useState("");
   const agents = setupAgents(props.document, selected);
+  const selectedAgents = setupAgentEntries(props.document.agents, agents);
+  const repository = props.document.repositories.find(item => item.id === existing);
+  const { id: provider, tokenName } = setupProvider(props.document, repository, kind, baseUrl);
+  const environment = setupVariables(repository, variables, agents, tokenName);
   const skills = {
     ...props.document.skills,
     ...Object.fromEntries(Object.entries(newSkills).map(([id, path]) => [id, { path }])),
   };
   const pendingSkills = Object.entries(newSkills);
-  const tokenName = kind === "github" ? "GITHUB_TOKEN" : "GITLAB_TOKEN";
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -76,6 +84,8 @@ export function QuickSetupWizard(props: Props) {
   }
 
   function choosePlatform(value: string) {
+    if (value === platform) return;
+    setVariables({});
     setConnectionVersion((version) => version + 1); setShowToken(false);
     setPlatform(value); setExisting(""); setToken(""); setTokenSource("value");
     setRemote(""); setDisplayName(""); setSelected(initialSetupRules(rules)); setPolicy(null); setAssignments({}); setNewSkills({});
@@ -85,11 +95,13 @@ export function QuickSetupWizard(props: Props) {
   }
 
   function chooseRepository(id: string) {
+    setVariables({});
     setConnectionVersion((version) => version + 1); setShowToken(false);
     setExisting(id); setSelected(initialSetupRules(rules, id || undefined)); setToken("");
     const repository = props.document.repositories.find((item) => item.id === id);
     if (!repository) {
       setRemote(""); setDisplayName(""); setTokenSource("value"); setPolicy(null); setAssignments({}); setNewSkills({});
+      setSystemVariable(kind === "github" ? "GITHUB_TOKEN" : "GITLAB_TOKEN");
       return;
     }
     const provider = props.document.providers[repository.provider];
@@ -115,7 +127,8 @@ export function QuickSetupWizard(props: Props) {
       scheduled_rules: rules.filter(({ key, kind }) => selected.includes(key) && kind === "scheduled").map(({ rule }) => rule.name),
       // 明确添加到草稿的目录统一注册，不借助“全部”改变授权范围。
       allowed_skills: policy, new_skills: newSkills, register_new_skills: pendingSkills.length > 0,
-      agent_skills: Object.fromEntries(Object.entries(assignments).filter(([name]) => agents.includes(name))),
+      agent_skills: setupAgentEntries(assignments, agents),
+      ...environment.request,
     };
   }
 
@@ -123,7 +136,11 @@ export function QuickSetupWizard(props: Props) {
     setBusy(true); setError(""); setChecks(null); setAcceptFailedCheck(false);
     try {
       const result = await api<Summary>("/api/setup/preview", { method: "POST", body: JSON.stringify(requestBody()) });
-      setSummary(result); setStep(4);
+      // 静态页面可能先于服务端更新，避免旧服务忽略新字段后显示已保存。
+      if (!result.environment_names || !result.agent_environment_names) {
+        throw new Error("当前服务尚未支持向导环境变量，请在服务更新后重新检查配置。");
+      }
+      changeStep(5); setSummary(result);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "配置检查失败"); }
     finally { setBusy(false); }
   }
@@ -214,14 +231,34 @@ export function QuickSetupWizard(props: Props) {
           {!agents.length && <div className="empty-state">返回上一步选择规则后，可为 Agent 单独配置 Skill。</div>}
           {!Object.keys(skills).length && <div className="empty-state">尚无可选 Skill，点击“添加 Skill”即可新建、导入或引用已有目录。</div>}
           <RepositorySkillEditor
-            agents={Object.fromEntries(agents.map((name) => [name, props.document.agents[name]]))}
+            agents={selectedAgents}
             skills={skills} policy={policy} overrides={assignments}
             onPolicyChange={setPolicy} onOverridesChange={setAssignments}
           />
         </section>}
-        {step === 4 && summary && <section className="page-stack"><h3>确认配置</h3><dl className="quick-setup-summary"><dt>仓库</dt><dd>{summary.project}</dd><dt>仓库 ID</dt><dd>{summary.repository_id}</dd><dt>本地目录</dt><dd>{summary.workspace}</dd><dt>平台连接</dt><dd>{summary.provider}</dd><dt>凭证变量</dt><dd>{summary.token_env} · {tokenSource === "existing" ? "保留原配置" : "Secret 开 / 进程开 / Prompt 关"}</dd><dt>模型</dt><dd>沿用 Agent 当前配置；未指定时继承全局默认，不作修改。</dd><dt>仓库 Skill</dt><dd>{policyLabel(summary.allowed_skills)}</dd>
+        {step === 4 && <section className="setup-environment">
+          <h3>仓库环境变量 <span>可选</span></h3>
+          <p className="quick-setup-note">{agents.length
+            ? "可为所选规则的 Agent 和子 Agent 单独配置变量，其他 Agent 的独立配置保持不变。"
+            : "当前未选择关联 Agent 的规则，仍可配置仓库公共变量。"}无需修改时，直接点击“检查配置”。</p>
+          <props.EnvironmentEditor
+            document={{ ...props.document, agents: selectedAgents, providers: provider ? props.document.providers
+              : { ...props.document.providers, [provider]: { kind, token_env: tokenName } } }}
+            repository={{ provider, ...environment.visible }}
+            saved={repository?.agent_environment}
+            managedCredential={{ name: tokenName, source: tokenSource === "existing" ? "保留当前凭证"
+              : tokenSource === "system" ? "引用宿主机环境变量" : "固定值" }}
+            onChange={patch => setVariables(environment.update(patch))}
+          />
+        </section>}
+        {step === 5 && summary && <section className="page-stack"><h3>确认配置</h3><dl className="quick-setup-summary"><dt>仓库</dt><dd>{summary.project}</dd><dt>仓库 ID</dt><dd>{summary.repository_id}</dd><dt>本地目录</dt><dd>{summary.workspace}</dd><dt>平台连接</dt><dd>{summary.provider}</dd><dt>凭证变量</dt><dd>{summary.token_env} · {tokenSource === "existing" ? "保留原配置" : "Secret 开 / 进程开 / Prompt 关"}</dd>
+            <dt>公共变量</dt><dd>{summary.environment_names.join("、") || "无其他公共变量"}</dd>
+            <dt>Agent 独立变量</dt><dd>{Object.entries(summary.agent_environment_names).map(([name, names]) =>
+              <div key={name}>{name} · {names.join("、")}</div>
+            )}{!Object.keys(summary.agent_environment_names).length && "无"}</dd>
+            <dt>模型</dt><dd>沿用 Agent 当前配置，未指定时继承全局默认。</dd><dt>仓库 Skill</dt><dd>{policyLabel(summary.allowed_skills)}</dd>
             {!!pendingSkills.length && <><dt>将注册的 Skill</dt><dd>{pendingSkills.map(([id]) => id).join("、")}</dd></>}
-            <dt>独立配置</dt><dd>{Object.entries(summary.agent_skills).map(([name, value]) =>
+            <dt>Agent 独立 Skill</dt><dd>{Object.entries(summary.agent_skills).map(([name, value]) =>
               <div key={name}>{name} · {policyLabel(value)}</div>
             )}{!Object.keys(summary.agent_skills).length && "无"}</dd></dl>
           <h4>保存后的规则范围</h4>{summary.rules.map((rule) => <div className="quick-setup-rule" key={`${rule.kind}:${rule.name}`}><div><strong>{rule.name} · {rule.applies ? "本仓库启用" : "本仓库不启用"}</strong><small>{!rule.enabled ? "规则关闭，无适用仓库" : rule.repositories.length ? `白名单：${rule.repositories.map((id) => props.document.repositories.find((repo) => repo.id === id)?.display_name || id).join("、")}` : "全部仓库（包括未来新增仓库）"}</small></div></div>)}
@@ -233,7 +270,15 @@ export function QuickSetupWizard(props: Props) {
         </section>}
       </fieldset>
     </div>
-    <footer className="quick-setup-footer"><span>{step + 1} / {steps.length}{busy ? " · 处理中…" : " · 尚未保存"}</span><div className="button-group"><button type="button" className="button secondary" disabled={busy || step === 0} onClick={() => changeStep(step - 1)}>上一步</button>{step < 3 ? <button type="button" className="button primary" disabled={busy || (step === 0 && !baseUrl.trim()) || (step === 1 && !connectionReady)} onClick={() => changeStep(step + 1)}>下一步</button> : step === 3 ? <button type="button" className="button primary" disabled={busy} onClick={() => void preview()}>检查配置</button> : <button type="button" className="button primary" disabled={busy || !summary || Boolean(hasFailedCheck && !acceptFailedCheck)} onClick={() => void complete()}>完成配置</button>}</div></footer>
+    <footer className="quick-setup-footer">
+      <span>{step + 1} / {steps.length}{busy ? " · 处理中…" : " · 尚未保存"}</span>
+      <div className="button-group">
+        <button type="button" className="button secondary" disabled={busy || step === 0} onClick={() => changeStep(step - 1)}>上一步</button>
+        {step < 4 ? <button type="button" className="button primary" disabled={busy || (step === 0 && !baseUrl.trim()) || (step === 1 && !connectionReady)} onClick={() => changeStep(step + 1)}>下一步</button>
+          : step === 4 ? <button type="button" className="button primary" disabled={busy} onClick={() => void preview()}>检查配置</button>
+          : <button type="button" className="button primary" disabled={busy || !summary || Boolean(hasFailedCheck && !acceptFailedCheck)} onClick={() => void complete()}>完成配置</button>}
+      </div>
+    </footer>
   </dialog>
   {addingSkill && <SetupSkillDialog skills={skills} onClose={() => setAddingSkill(false)}
     onAdd={(id, path) => {
