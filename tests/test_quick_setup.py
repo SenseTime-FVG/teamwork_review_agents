@@ -169,8 +169,17 @@ def test_gitlab_system_token_and_scoped_skills(setup_manager, tmp_path, monkeypa
     assert effective_skill_ids(config.agents["review"], repository, "review") == []
     assert config.agents["child"].skills == []
     assert effective_skill_ids(config.agents["child"], config.repositories[0], "child") == []
-    instructions = _instructions(repository=repository, agent=config.agents["child"], agent_name="child", personality=None, skill_files={"test-skill": skill / "SKILL.md"})
-    assert "技能正文" in instructions
+    # 共享工作区时仅子 Agent 的清单包含该 Skill，双方都不预载正文。
+    for name in ("child", "review"):
+        instructions = _instructions(
+            repository=repository,
+            agent=config.agents[name],
+            agent_name=name,
+            personality=None,
+            skill_files={"test-skill": skill / "SKILL.md"},
+        )
+        assert ("测试技能" in instructions) == (name == "child")
+        assert "技能正文" not in instructions
     updated = setup_manager.save_agent(expected_revision=config.revision, name="renamed", original_name="child", agent={"prompt": "辅助"})
     assert "renamed" in updated.repository_map()[repository_id].agent_skills
     deleted = setup_manager.delete_agent(expected_revision=updated.revision, name="renamed")

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -873,17 +874,15 @@ def test_model_tool_environment_uses_empty_run_codex_home(
     assert environment["COMSPEC"] == "C:/Windows/System32/cmd.exe"
 
 
-def test_selected_skill_is_injected_into_model_instructions(
-    configured_app_factory,
-    tmp_path,
-) -> None:
-    """模型基座模式应完整注入选中 Skill，而不是依赖 Codex CLI 发现。"""
+@pytest.fixture
+def skill_files(tmp_path) -> dict[str, Path]:
+    """用不同的配置 ID 和 Skill 名称区分选择依据与模型看到的元数据。"""
 
-    config = configured_app_factory()
     docs_skill_file = tmp_path / "skills" / "docs" / "SKILL.md"
     docs_skill_file.parent.mkdir(parents=True)
     docs_skill_file.write_text(
-        "---\nname: docs\ndescription: 文档规则\n---\n\n必须先检查文档索引。\n",
+        "---\nname: docs-review\ndescription: |-\n  文档规则\n  检查链接\n"
+        "extra: 不公开的扩展字段\n---\n\n必须先检查文档索引。\n",
         encoding="utf-8",
     )
     security_skill_file = tmp_path / "skills" / "security" / "SKILL.md"
@@ -892,33 +891,123 @@ def test_selected_skill_is_injected_into_model_instructions(
         "---\nname: security\ndescription: 安全规则\n---\n\n必须执行安全检查。\n",
         encoding="utf-8",
     )
-    config.skills["docs"] = SkillConfig(path=docs_skill_file.parent)
-    config.skills["security"] = SkillConfig(path=security_skill_file.parent)
+    return {"docs": docs_skill_file, "security": security_skill_file}
+
+
+def test_model_skill_catalog_respects_repository_policy(
+    configured_app_factory,
+    skill_files,
+) -> None:
+    """模型只收到可用 Skill 的名称、描述和路径，仓库可以收窄或覆盖选择。"""
+
+    config = configured_app_factory()
     agent = config.agents["code-reviewer"].model_copy(
         update={"skills": ["docs", "security"]}
     )
-    repository = config.repositories[0].model_copy(
-        update={"allowed_skills": ["docs"]}
-    )
-    instructions = _instructions(
-        repository=repository,
-        agent=agent,
-        personality=None,
-        skill_files={"docs": docs_skill_file, "security": security_skill_file},
-    )
 
-    assert "已启用 Skill：docs" in instructions
-    assert "必须先检查文档索引" in instructions
-    assert "已启用 Skill：security" not in instructions
+    def instructions_for(**policy) -> str:
+        """在同一份投影上分别应用仓库策略。"""
+
+        return _instructions(
+            repository=config.repositories[0].model_copy(update=policy),
+            agent=agent,
+            agent_name="code-reviewer",
+            personality=None,
+            skill_files=skill_files,
+        )
+
+    instructions = instructions_for(allowed_skills=["docs"])
+    assert json.loads(instructions.splitlines()[-1]) == [
+        {
+            "name": "docs-review",
+            "description": "文档规则\n检查链接",
+            "path": str(skill_files["docs"]),
+        }
+    ]
+    assert "不公开的扩展字段" not in instructions
+    assert "必须先检查文档索引" not in instructions
+    assert "security" not in instructions
     assert "必须执行安全检查" not in instructions
+    override = instructions_for(agent_skills={"code-reviewer": ["security"]})
+    assert "安全规则" in override and "docs-review" not in override
+    assert "可用 Skill" not in instructions_for(allowed_skills=None)
+    assert "可用 Skill" not in instructions_for(agent_skills={"code-reviewer": []})
 
-    disabled_instructions = _instructions(
-        repository=repository.model_copy(update={"allowed_skills": None}),
-        agent=agent,
-        personality=None,
-        skill_files={"docs": docs_skill_file, "security": security_skill_file},
+
+@pytest.mark.asyncio
+async def test_model_reads_only_requested_skill_from_workspace(
+    configured_app_factory,
+    snapshot_factory,
+    skill_files,
+    monkeypatch,
+) -> None:
+    """用真实命令读取清单中的副本，只有选中项的正文进入下一轮工具结果。"""
+
+    config = configured_app_factory()
+    config.runtime.codex.model = "gpt-test"
+    for key, path in skill_files.items():
+        config.skills[key] = SkillConfig(path=path.parent)
+    agent = config.agents["code-reviewer"].model_copy(
+        update={"skills": list(skill_files), "sandbox": "danger-full-access"}
     )
-    assert "已启用 Skill" not in disabled_instructions
+    repository = config.repositories[0]
+    payloads: list[dict[str, Any]] = []
+    projected_path: Path | None = None
+
+    async def fake_create_response(self, payload, *, event_callback=None):
+        """模拟模型按名称选用文档 Skill，随后结束本轮任务。"""
+
+        nonlocal projected_path
+        payloads.append(payload)
+        if len(payloads) == 1:
+            lines = payload["instructions"].splitlines()
+            catalog = json.loads(next(line for line in lines if line.startswith("[{")))
+            path = next(item["path"] for item in catalog if item["name"] == "docs-review")
+            projected_path = Path(path)
+            if os.name == "nt":
+                escaped = path.replace("'", "''")
+                command = f"Get-Content -Raw -Encoding UTF8 -LiteralPath '{escaped}'"
+            else:
+                command = "cat " + shlex.quote(path)
+            call = {
+                "type": "function_call",
+                "call_id": "read_docs",
+                "name": "execute_command",
+                "arguments": json.dumps({"command": command}),
+            }
+            return {"id": "resp_1", "output": [call]}
+        message = {
+            "type": "message",
+            "content": [{"type": "output_text", "text": "已读取文档规则"}],
+        }
+        return {"id": "resp_2", "output": [message]}
+
+    monkeypatch.setattr(CodexResponsesClient, "create_response", fake_create_response)
+    result = await CodexModelRunner(config).run(
+        run_id="run-skills",
+        root_run_id="run-skills",
+        parent_run_id=None,
+        agent_name="code-reviewer",
+        agent=agent,
+        repository=repository,
+        context=_context(config, snapshot_factory),
+        prompt="检查本次文档变更",
+    )
+
+    assert result.status == "completed", result.error
+    assert len(payloads) == 2
+    assert "安全规则" in payloads[0]["instructions"]
+    assert "必须先检查文档索引" not in json.dumps(payloads[0], ensure_ascii=False)
+    assert "必须先检查文档索引" not in payloads[1]["instructions"]
+    output = next(
+        item for item in payloads[1]["input"] if item.get("type") == "function_call_output"
+    )
+    assert "必须先检查文档索引" in output["output"]
+    assert "必须执行安全检查" not in json.dumps(payloads, ensure_ascii=False)
+    assert projected_path is not None
+    assert projected_path.is_relative_to(repository.workspace.resolve() / ".agents" / "skills")
+    assert not projected_path.exists()
+    assert skill_files["docs"].is_file()
 
 
 @pytest.mark.asyncio
