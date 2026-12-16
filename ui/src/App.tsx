@@ -20,6 +20,7 @@ import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
+import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { updateSkillReferences } from "./skillPolicy";
@@ -283,6 +284,15 @@ const EMPTY_CODEX_OPTIONS: CodexRuntimeOptions = {
 
 const REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 
+// 省略调度字段和新建规则共用后台默认值，让展示、校验和保存使用同一个周期。
+const DEFAULT_SCHEDULE: ScheduledRule["schedule"] = {
+  kind: "interval",
+  interval_value: 1,
+  interval_unit: "hours",
+  cron: "0 * * * *",
+  timezone: "Asia/Shanghai",
+};
+
 function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
   const scannerInput = { ...(value.scanner ?? {}) };
   const legacyPageSize = Number(scannerInput.page_size ?? 50);
@@ -362,7 +372,12 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
     builtin_agents_version: value.builtin_agents_version ?? 0,
     skill_policy_version: 2,
     rules: value.rules ?? [],
-    scheduled_rules: value.scheduled_rules ?? [],
+    // 配置接口保留 YAML 的省略字段，仓库引用检查和规则详情沿用后台的默认范围与周期。
+    scheduled_rules: (value.scheduled_rules ?? []).map(rule => ({
+      ...rule,
+      repositories: rule.repositories ?? [],
+      schedule: { ...DEFAULT_SCHEDULE, ...rule.schedule },
+    })),
   };
 }
 
@@ -5427,11 +5442,11 @@ function RepositoriesView(props: {
   revision: string;
   onSaved: (document: ConfigDocument, revision: string) => void;
   onDirtyChange: (dirty: boolean) => void;
-  onDetailOpenChange: (open: boolean) => void;
   onError: (message: string) => void;
   onNotice: (message: string) => void;
   onOpenRun: (runId: string) => void;
 }) {
+  const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -5592,13 +5607,7 @@ function RepositoriesView(props: {
   useEffect(() => {
     props.onDirtyChange(dirty);
   }, [dirty, props.onDirtyChange]);
-  useEffect(() => {
-    props.onDetailOpenChange(creating || detailId !== null);
-  }, [creating, detailId, props.onDetailOpenChange]);
-  useEffect(() => () => {
-    props.onDirtyChange(false);
-    props.onDetailOpenChange(false);
-  }, [props.onDetailOpenChange, props.onDirtyChange]);
+  useEffect(() => () => props.onDirtyChange(false), [props.onDirtyChange]);
 
   function clearDraft() {
     setCreating(false);
@@ -5608,6 +5617,7 @@ function RepositoriesView(props: {
   }
 
   function openDetail(repositoryId: string) {
+    rememberListPosition();
     clearDraft();
     setCheckingManualPreflight(true);
     setActiveManualPreflightRunId(null);
@@ -5625,6 +5635,7 @@ function RepositoriesView(props: {
   }
 
   function beginCreate() {
+    rememberListPosition();
     const providerNames = Object.keys(props.document.providers);
     if (providerNames.length === 0) return;
     let index = props.document.repositories.length + 1;
@@ -5940,35 +5951,31 @@ function RepositoriesView(props: {
   const activeId = creating ? draftId : detailId ?? "";
   return (
     <div className="agent-detail-page repository-detail-page">
+      <DetailTopbar
+        kind="仓库" name={activeRepository ? repositoryLabel(activeRepository) : activeId}
+        creating={creating} editing={editing} saving={saving} canSave={dirty && !!draftId.trim() && !gitActive}
+        migrating={migratingRepository} editBlockedReason={gitActive ? "仓库正在执行 Git 操作" : undefined}
+        onBack={requestList} onEdit={beginEdit} onCancel={cancelEdit} onSave={saveRepository}
+      />
       <header className="agent-detail-header">
-        <button type="button" className="agent-detail-back" onClick={requestList}><span aria-hidden="true">←</span>返回仓库列表</button>
         <div className="agent-detail-heading">
           <div>
             <span className="eyebrow">REPOSITORY</span>
             <h2>{activeRepository ? repositoryLabel(activeRepository) : activeId}</h2>
             <p>配置版本 {shortRevision(props.revision)} · {creating ? "尚未保存的新仓库" : editing ? "当前修改仅保存在页面草稿" : "当前已保存配置"}</p>
           </div>
-          <span className={`agent-detail-mode ${editing ? "editing" : ""}`}>{creating ? "新建" : editing ? "编辑中" : "只读"}</span>
         </div>
-        <div className="button-group agent-detail-actions">
-          {editing ? (
-            <>
-              <button type="button" className="button secondary" disabled={saving} onClick={cancelEdit}>取消</button>
-              <button type="button" className="button primary" disabled={!dirty || !draftId.trim() || saving || gitActive} onClick={() => { void saveRepository(); }}>{saving ? migratingRepository ? "迁移中…" : "保存中…" : migratingRepository ? "保存并迁移" : "保存仓库"}</button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="button danger"
-                disabled={gitActive || referencingRuleNames.length > 0}
-                title={gitActive ? "仓库正在执行 Git 操作" : referencingRuleNames.length > 0 ? `仍被规则引用：${referencingRuleNames.join("、")}` : "删除仓库配置"}
-                onClick={() => setPendingAction({ kind: "delete" })}
-              >删除仓库</button>
-              <button type="button" className="button primary" disabled={gitActive} title={gitActive ? "仓库正在执行 Git 操作" : "编辑仓库"} onClick={beginEdit}>编辑仓库</button>
-            </>
-          )}
-        </div>
+        {!editing && (
+          <div className="button-group agent-detail-actions">
+            <button
+              type="button"
+              className="button danger"
+              disabled={gitActive || referencingRuleNames.length > 0}
+              title={gitActive ? "仓库正在执行 Git 操作" : referencingRuleNames.length > 0 ? `仍被规则引用：${referencingRuleNames.join("、")}` : "删除仓库配置"}
+              onClick={() => setPendingAction({ kind: "delete" })}
+            >删除仓库</button>
+          </div>
+        )}
       </header>
       {migratingRepository && originalRepository && draftRepository && (
         <div className="repository-reference-warning" role="status">
@@ -7146,6 +7153,7 @@ function AgentsView(props: {
   onError: (message: string) => void;
   onNotice: (message: string) => void;
 }) {
+  const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
   const [detailName, setDetailName] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -7193,6 +7201,7 @@ function AgentsView(props: {
   }
 
   function openDetail(name: string) {
+    rememberListPosition();
     clearDraft();
     setDetailName(name);
   }
@@ -7210,6 +7219,7 @@ function AgentsView(props: {
   }
 
   function beginCreate() {
+    rememberListPosition();
     let index = names.length + 1;
     let name = `agent-${index}`;
     while (props.document.agents[name]) name = `agent-${++index}`;
@@ -7396,8 +7406,12 @@ function AgentsView(props: {
   const activeName = editing ? draftName : detailName ?? "";
   return (
     <div className="agent-detail-page">
+      <DetailTopbar
+        kind="Agent" name={activeName}
+        creating={creating} editing={editing} saving={saving} canSave={dirty}
+        onBack={() => requestDetail(null)} onEdit={beginEdit} onCancel={cancelEdit} onSave={saveAgent}
+      />
       <header className="agent-detail-header">
-        <button type="button" className="agent-detail-back" onClick={() => requestDetail(null)}><span aria-hidden="true">←</span>返回 Agent 列表</button>
         <div className="agent-detail-heading">
           <div>
             <span className="eyebrow">{activeDocument.agents[activeName]?.builtin_kind === "ci_failure_diagnosis" ? "内置 · CI 失败诊断" : "CODEX AGENT"}</span>
@@ -7405,27 +7419,18 @@ function AgentsView(props: {
             <p>配置版本 {shortRevision(props.revision)} · {creating ? "尚未保存的新 Agent" : editing ? "当前修改仅保存在页面草稿" : "当前已保存配置"}</p>
             {activeDocument.agents[activeName]?.builtin_kind === "ci_failure_diagnosis" && <p>用于 CI 失败诊断时只读取日志和对应提交的源码，输出 Markdown 报告；不会运行命令、修改代码或调用其他 Agent。</p>}
           </div>
-          <span className={`agent-detail-mode ${editing ? "editing" : ""}`}>{creating ? "新建" : editing ? "编辑中" : "只读"}</span>
         </div>
-        <div className="button-group agent-detail-actions">
-          {editing ? (
-            <>
-              <button type="button" className="button secondary" disabled={saving} onClick={cancelEdit}>取消</button>
-              <button type="button" className="button primary" disabled={!dirty || saving} onClick={() => { void saveAgent(); }}>{saving ? "保存中…" : "保存 Agent"}</button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="button danger"
-                disabled={scheduledReferenceNames.length > 0}
-                title={scheduledReferenceNames.length > 0 ? `仍被定时规则引用：${scheduledReferenceNames.join("、")}` : "删除 Agent"}
-                onClick={() => setPendingAction({ kind: "delete" })}
-              >删除 Agent</button>
-              <button type="button" className="button primary" onClick={beginEdit}>编辑 Agent</button>
-            </>
-          )}
-        </div>
+        {!editing && (
+          <div className="button-group agent-detail-actions">
+            <button
+              type="button"
+              className="button danger"
+              disabled={scheduledReferenceNames.length > 0}
+              title={scheduledReferenceNames.length > 0 ? `仍被定时规则引用：${scheduledReferenceNames.join("、")}` : "删除 Agent"}
+              onClick={() => setPendingAction({ kind: "delete" })}
+            >删除 Agent</button>
+          </div>
+        )}
       </header>
       {scheduledReferenceNames.length > 0 && !creating && (
         <div className="repository-reference-warning">
@@ -7622,6 +7627,7 @@ function EventRulesView(props: {
   onError: (message: string) => void;
   onNotice: (message: string) => void;
 }) {
+  const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
   const [detailName, setDetailName] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -7676,6 +7682,7 @@ function EventRulesView(props: {
   }
 
   function openDetail(name: string) {
+    rememberListPosition();
     clearDraft();
     setDetailName(name);
   }
@@ -7693,6 +7700,7 @@ function EventRulesView(props: {
   }
 
   function beginCreate() {
+    rememberListPosition();
     const rule = createEmptyRule(props.document, props.events);
     const nextDocument = structuredClone(props.document);
     nextDocument.rules.push(rule);
@@ -7920,29 +7928,24 @@ function EventRulesView(props: {
   const activeName = editing ? draftName : detailName ?? "";
   return (
     <div className="agent-detail-page rule-detail-page">
+      <DetailTopbar
+        kind="规则" name={activeName}
+        creating={creating} editing={editing} saving={saving} canSave={dirty}
+        onBack={() => requestDetail(null)} onEdit={beginEdit} onCancel={cancelEdit} onSave={saveRule}
+      />
       <header className="agent-detail-header">
-        <button type="button" className="agent-detail-back" onClick={() => requestDetail(null)}><span aria-hidden="true">←</span>返回规则列表</button>
         <div className="agent-detail-heading">
           <div>
             <span className="eyebrow">TRIGGER RULE</span>
             <h2>{activeName}</h2>
             <p>配置版本 {shortRevision(props.revision)} · {creating ? "尚未保存的新规则" : editing ? "当前修改仅保存在页面草稿" : "当前已保存配置"}</p>
           </div>
-          <span className={`agent-detail-mode ${editing ? "editing" : ""}`}>{creating ? "新建" : editing ? "编辑中" : "只读"}</span>
         </div>
-        <div className="button-group agent-detail-actions">
-          {editing ? (
-            <>
-              <button type="button" className="button secondary" disabled={saving} onClick={cancelEdit}>取消</button>
-              <button type="button" className="button primary" disabled={!dirty || saving} onClick={() => { void saveRule(); }}>{saving ? "保存中…" : "保存规则"}</button>
-            </>
-          ) : (
-            <>
-              <button type="button" className="button danger" onClick={() => setPendingAction({ kind: "delete" })}>删除规则</button>
-              <button type="button" className="button primary" onClick={beginEdit}>编辑规则</button>
-            </>
-          )}
-        </div>
+        {!editing && (
+          <div className="button-group agent-detail-actions">
+            <button type="button" className="button danger" onClick={() => setPendingAction({ kind: "delete" })}>删除规则</button>
+          </div>
+        )}
       </header>
       <fieldset className="config-editor-surface agent-detail-surface" disabled={!editing || saving}>
         <RulesEditor
@@ -7977,13 +7980,7 @@ function createEmptyScheduledRule(document: ConfigDocument): ScheduledRule {
     agents: Object.keys(document.agents).slice(0, 1),
     repositories: [],
     inherit_workspace: false,
-    schedule: {
-      kind: "interval",
-      interval_value: 1,
-      interval_unit: "hours",
-      cron: "0 * * * *",
-      timezone: "Asia/Shanghai",
-    },
+    schedule: { ...DEFAULT_SCHEDULE },
     enabled: true,
   };
 }
@@ -8006,6 +8003,7 @@ function ScheduledRulesView(props: {
   onError: (message: string) => void;
   onNotice: (message: string) => void;
 }) {
+  const rememberListPosition = useListPosition();
   const [query, setQuery] = useState("");
   const [detailName, setDetailName] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -8056,6 +8054,7 @@ function ScheduledRulesView(props: {
   }
 
   function openDetail(name: string) {
+    rememberListPosition();
     clearDraft();
     setDetailName(name);
   }
@@ -8073,6 +8072,7 @@ function ScheduledRulesView(props: {
   }
 
   function beginCreate() {
+    rememberListPosition();
     const rule = createEmptyScheduledRule(props.document);
     setDetailName(null);
     setCreating(true);
@@ -8308,29 +8308,24 @@ function ScheduledRulesView(props: {
   );
   return (
     <div className="agent-detail-page rule-detail-page">
+      <DetailTopbar
+        kind="定时规则" name={activeName}
+        creating={creating} editing={editing} saving={saving} canSave={dirty && valid}
+        onBack={() => requestDetail(null)} onEdit={beginEdit} onCancel={cancelEdit} onSave={saveRule}
+      />
       <header className="agent-detail-header">
-        <button type="button" className="agent-detail-back" onClick={() => requestDetail(null)}><span aria-hidden="true">←</span>返回定时规则列表</button>
         <div className="agent-detail-heading">
           <div>
             <span className="eyebrow">SCHEDULED RULE</span>
             <h2>{activeName}</h2>
             <p>配置版本 {shortRevision(props.revision)} · {creating ? "尚未保存的新规则" : editing ? "当前修改仅保存在页面草稿" : "当前已保存配置"}</p>
           </div>
-          <span className={`agent-detail-mode ${editing ? "editing" : ""}`}>{creating ? "新建" : editing ? "编辑中" : "只读"}</span>
         </div>
-        <div className="button-group agent-detail-actions">
-          {editing ? (
-            <>
-              <button type="button" className="button secondary" disabled={saving} onClick={cancelEdit}>取消</button>
-              <button type="button" className="button primary" disabled={!dirty || !valid || saving} onClick={() => { void saveRule(); }}>{saving ? "保存中…" : "保存规则"}</button>
-            </>
-          ) : (
-            <>
-              <button type="button" className="button danger" onClick={() => setPendingAction({ kind: "delete" })}>删除规则</button>
-              <button type="button" className="button primary" onClick={beginEdit}>编辑规则</button>
-            </>
-          )}
-        </div>
+        {!editing && (
+          <div className="button-group agent-detail-actions">
+            <button type="button" className="button danger" onClick={() => setPendingAction({ kind: "delete" })}>删除规则</button>
+          </div>
+        )}
       </header>
       <fieldset className="config-editor-surface agent-detail-surface" disabled={!editing || saving}>
         <section className="section-card scheduled-rule-editor">
@@ -10246,7 +10241,7 @@ export default function App() {
   );
   const executionFilterRef = useRef<ExecutionFilter>(DEFAULT_EXECUTION_FILTER);
   const operationalRequestSequence = useRef(0);
-  const mainRef = useRef<HTMLElement>(null);
+  const detail = useDetailNavigation(tab);
   const [emittingKey, setEmittingKey] = useState("");
   const [triggeringKeys, setTriggeringKeys] = useState<string[]>([]);
   const [replayingEventIds, setReplayingEventIds] = useState<string[]>([]);
@@ -10290,7 +10285,6 @@ export default function App() {
   const [pendingRuleExitTab, setPendingRuleExitTab] = useState<Tab | null>(null);
   const [repositoryDetailDirty, setRepositoryDetailDirty] = useState(false);
   const [connectionEditing, setConnectionEditing] = useState(false);
-  const [repositoryDetailOpen, setRepositoryDetailOpen] = useState(false);
   const [pendingRepositoryExitTab, setPendingRepositoryExitTab] = useState<Tab | null>(null);
   const [requestedRunId, setRequestedRunId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -10385,7 +10379,6 @@ export default function App() {
       setAgentDetailDirty(false);
       setRuleDetailDirty(false);
       setRepositoryDetailDirty(false);
-      setRepositoryDetailOpen(false);
       if (config.error) setError(config.error);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "加载失败");
@@ -10423,7 +10416,11 @@ export default function App() {
   }
 
   function selectTab(nextTab: Tab) {
-    if (nextTab === tab) return;
+    // 重复点击当前菜单等同于点击顶部返回，未保存的修改仍走详情页确认。
+    if (nextTab === tab) {
+      detail.backButton?.click();
+      return;
+    }
     if (tab === "agents" && agentDetailDirty) {
       setPendingAgentExitTab(nextTab);
       return;
@@ -10928,15 +10925,6 @@ export default function App() {
     || tab === "skills"
   );
 
-  useLayoutEffect(() => {
-    globalThis.document.scrollingElement?.scrollTo({
-      top: 0,
-      left: 0,
-      behavior: "auto",
-    });
-    mainRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
-  }, [tab]);
-
   return (
     <RepositoryNamesContext.Provider value={Object.fromEntries((document?.repositories ?? []).map((item) => [item.id, repositoryLabel(item)]))}>
     <div className="app-shell">
@@ -10945,25 +10933,28 @@ export default function App() {
         <nav>{tabs.map((item) => <button key={item.id} className={tab === item.id ? "active" : ""} onClick={() => selectTab(item.id)}><span>{item.mark}</span>{item.label}</button>)}</nav>
         <div className="sidebar-footer"><span className={`service-dot ${runtimeHealth(status).hasError ? "error" : status.paused ? "paused" : status.running_cycle || status.dispatching_events ? "busy" : ""}`} /><div><strong>{runtimeHealth(status).sidebarLabel}</strong><small>rev {shortRevision(revision || status.config_revision)}</small></div></div>
       </aside>
-      <main className="main" ref={mainRef}>
-        <header className="topbar">
-          <div className="topbar-heading">
-            <span className="eyebrow">MR / PR AUTOMATION</span>
-            <div className="topbar-title-row">
-              <h1>{tabs.find((item) => item.id === tab)?.label}</h1>
-              {tab === "overview" && (
-                <SelectControl
-                  className="overview-scope-selector"
-                  ariaLabel="运行概览仓库"
-                  value={overviewRepositoryId}
-                  disabled={loading || confirmingOverviewAction}
-                  onChange={changeOverviewRepository}
-                  options={repositoryScopeOptions}
-                  fitContent
-                />
-              )}
+      <main className="main" ref={detail.mainRef}>
+        <header className={detail.backButton ? "topbar has-detail" : "topbar"}>
+          <div className="detail-heading-slot" ref={detail.setHeading} />
+          {!detail.backButton && (
+            <div className="topbar-heading">
+              <span className="eyebrow">MR / PR AUTOMATION</span>
+              <div className="topbar-title-row">
+                <h1>{tabs.find((item) => item.id === tab)?.label}</h1>
+                {tab === "overview" && (
+                  <SelectControl
+                    className="overview-scope-selector"
+                    ariaLabel="运行概览仓库"
+                    value={overviewRepositoryId}
+                    disabled={loading || confirmingOverviewAction}
+                    onChange={changeOverviewRepository}
+                    options={repositoryScopeOptions}
+                    fitContent
+                  />
+                )}
+              </div>
             </div>
-          </div>
+          )}
           <div className="top-actions">
             <label className="token-field"><span>管理 Token</span><input type="password" value={token} placeholder="本机模式可留空" onChange={(event) => setToken(event.target.value)} onBlur={() => { persistToken(token); if (!editing) void load(); }} /></label>
             {tab === "overview" && (
@@ -10976,7 +10967,8 @@ export default function App() {
                 onClick={() => { void refreshOverviewLists(); }}
               >{changeRequestRefresh.busy || eventRefresh.busy ? "刷新中…" : "刷新"}</button>
             )}
-            {tab !== "model-providers" && (configurableTab || editing) && (
+            <div className="detail-actions-slot" ref={detail.setActions} />
+            {!detail.backButton && tab !== "model-providers" && (configurableTab || editing) && (
               editing ? (
                 <div className="button-group edit-actions">
                   <button className="button secondary" disabled={saving} onClick={cancelEditing}>取消</button>
@@ -10993,8 +10985,8 @@ export default function App() {
           {notice && <div className="alert success">{notice}</div>}
           {loading && <div className="loading-screen"><span className="spinner" />正在连接后台服务…</div>}
           {!loading && document && (
-            <>
-              {(tab === "overview" || (tab === "repositories" && !repositoryDetailOpen)) && (
+            <DetailNavigation.Provider value={detail.slots}>
+              {(tab === "overview" || (tab === "repositories" && !detail.backButton)) && (
                 <section className="section-card quick-setup-entry">
                   <div><strong>{document.repositories.length ? "快速接入仓库" : "欢迎使用，先连接第一个仓库"}</strong><p>选择平台、填写 Token、启用所需规则；模型沿用已有配置。</p></div>
                   <button type="button" className="button primary" disabled={editing || repositoryDetailDirty || connectionEditing} title={editing || repositoryDetailDirty || connectionEditing ? "请先保存或取消当前配置编辑" : undefined} onClick={() => setSetupDraft({ document: structuredClone(document), revision })}>一键配置</button>
@@ -11076,7 +11068,7 @@ export default function App() {
                   }}
                 />
               )}
-              <div hidden={tab !== "repositories" || repositoryDetailOpen}>
+              <div hidden={tab !== "repositories" || detail.backButton !== null}>
                 <RepositoryConnectionsEditor
                   document={document}
                   revision={revision}
@@ -11109,7 +11101,6 @@ export default function App() {
                   revision={revision}
                   onSaved={acceptItemConfig}
                   onDirtyChange={setRepositoryDetailDirty}
-                  onDetailOpenChange={setRepositoryDetailOpen}
                   onError={setError}
                   onNotice={(message) => {
                     setNotice(message);
@@ -11148,7 +11139,7 @@ export default function App() {
                   onRefresh={() => { void refreshOperationalData(); }}
                 />
               )}
-            </>
+            </DetailNavigation.Provider>
           )}
         </div>
       </main>
@@ -11237,7 +11228,6 @@ export default function App() {
         onConfirm={() => {
           if (!pendingRepositoryExitTab) return;
           setRepositoryDetailDirty(false);
-          setRepositoryDetailOpen(false);
           setTab(pendingRepositoryExitTab);
           setPendingRepositoryExitTab(null);
         }}
