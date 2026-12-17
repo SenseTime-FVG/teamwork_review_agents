@@ -31,6 +31,7 @@ import { EnvironmentNameInput } from "./EnvironmentNameInput";
 import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnvironmentProps } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
+import { preflightDefaults, type RepositoryPreflightProps } from "./repositoryPreflight";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
@@ -5082,6 +5083,181 @@ function RepositoryEnvironmentEditor(props: RepositoryEnvironmentProps) {
   </div>;
 }
 
+// 输入时保留回车产生的空行，命令数组只接收非空参数，离开输入框后显示实际参数。
+function PreflightArguments(props: { command: string[]; onChange: (command: string[]) => void }) {
+  const [draft, setDraft] = useState<string>();
+  return (
+    <label className="field repository-preflight-args">
+      <span>参数（每行一个）</span>
+      <textarea
+        className="mono"
+        rows={Math.min(8, Math.max(3, props.command.length))}
+        value={draft ?? props.command.slice(1).join("\n")}
+        placeholder={"ci/preflight.sh\n--verbose"}
+        onChange={event => {
+          const text = event.target.value;
+          setDraft(text);
+          props.onChange([props.command[0] ?? "", ...text.split("\n").filter(Boolean)]);
+        }}
+        onBlur={() => setDraft(undefined)}
+      />
+      <small>每一行作为一个独立参数。例如执行程序填 bash，第一行填 ci/preflight.sh。</small>
+    </label>
+  );
+}
+
+// 仓库详情与一键配置共用同一套本地 CI 选项、命令编辑与排序逻辑。
+function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
+  const preflight = preflightDefaults(props.value);
+
+  function updatePreflight(patch: Partial<RepositoryPreflight>) {
+    props.onChange({ ...preflight, ...patch });
+  }
+
+  function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
+    const steps = [...preflight.steps];
+    steps[index] = { ...steps[index], ...patch };
+    updatePreflight({ steps });
+  }
+
+  function movePreflightStep(index: number, offset: number) {
+    const target = index + offset;
+    if (target < 0 || target >= preflight.steps.length) return;
+    const steps = [...preflight.steps];
+    [steps[index], steps[target]] = [steps[target], steps[index]];
+    updatePreflight({ steps });
+  }
+
+  function togglePreflight(enabled: boolean) {
+    updatePreflight({
+      enabled,
+      steps: enabled && preflight.steps.length === 0
+        ? [{ name: "repository-ci", command: ["bash", "ci/preflight.sh"] }]
+        : preflight.steps,
+    });
+  }
+
+  return (
+    <section className="repository-preflight-section">
+      <div className="repository-preflight-head">
+        <div>
+          <strong>本地 CI 门禁</strong>
+          <p>声明此仓库可执行的本地 CI，支持 GitHub 和 GitLab。只有明确选择“执行仓库 CI”的触发规则才会使用；未配置时对应 Agent 仍会直接运行。</p>
+        </div>
+        <div className="repository-preflight-head-actions">
+          {props.action}
+          <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
+            <Toggle label={preflight.enabled ? "已启用" : "未启用"} checked={preflight.enabled} onChange={togglePreflight} />
+          </fieldset>
+        </div>
+      </div>
+      {preflight.enabled && props.ruleHint}
+      {preflight.enabled && (
+        <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
+          <div className="repository-preflight-content">
+            <div className="form-grid three">
+              <Field
+                label={`${props.platform} 状态名称`}
+                value={preflight.status_context}
+                onChange={(status_context) => updatePreflight({ status_context })}
+                help={props.platform === "GitLab"
+                  ? "GitLab 中显示为同名外部作业；如需阻止合并，请配置合并请求的流水线门禁"
+                  : "建议同时配置为仓库 Ruleset 的 required status check"}
+              />
+              <Field
+                label="CI 总超时（秒）"
+                type="number"
+                value={preflight.timeout_seconds}
+                onChange={(value) => updatePreflight({ timeout_seconds: Number(value) })}
+              />
+              <Field
+                label="最大日志字节数"
+                type="number"
+                value={preflight.max_output_bytes}
+                onChange={(value) => updatePreflight({ max_output_bytes: Number(value) })}
+              />
+            </div>
+            <div className="repository-preflight-cache-option">
+              <Toggle
+                label={preflight.cache_enabled ? "仓库级依赖缓存已启用" : "仓库级依赖缓存已停用"}
+                checked={preflight.cache_enabled}
+                onChange={(cache_enabled) => updatePreflight({ cache_enabled })}
+              />
+              <p>同一仓库的不同分支和 MR / PR 共享下载缓存；每次 CI 的工作区与安装结果仍保持隔离。覆盖 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer 和常见浏览器缓存。</p>
+            </div>
+            <div className="repository-preflight-cache-option">
+              <Toggle
+                label={`失败时发布 ${props.platform === "GitLab" ? "MR" : "PR"} 评论`}
+                checked={preflight.publish_failure_comment}
+                onChange={(publish_failure_comment) => updatePreflight({ publish_failure_comment })}
+              />
+              <p>仅自动 MR / PR CI 失败、超时或异常时创建或更新同一条评论；后续通过后删除。成功结果和手动仓库 CI 不发布评论。</p>
+            </div>
+            <div className="repository-preflight-cache-option">
+              <Toggle label="CI 失败时生成诊断报告" checked={preflight.failure_diagnosis_enabled}
+                onChange={(failure_diagnosis_enabled) => updatePreflight({ failure_diagnosis_enabled })} />
+              <p>自动 CI 失败、超时或最终异常后分析日志与对应提交，生成可复制的 Markdown 报告。开启失败评论时，会同步补充报告。</p>
+              {preflight.failure_diagnosis_enabled && <>
+                <SelectField label="诊断 Agent" value={preflight.failure_diagnosis_agent}
+                  onChange={(failure_diagnosis_agent) => updatePreflight({ failure_diagnosis_agent })}
+                  options={[
+                    ...(!props.agents[preflight.failure_diagnosis_agent] ? [{ value: preflight.failure_diagnosis_agent, label: `${preflight.failure_diagnosis_agent || "未指定"}（不存在，将跳过）` }] : []),
+                    ...Object.entries(props.agents).map(([name, agent]) => ({ value: name, label: agent.builtin_kind === "ci_failure_diagnosis" ? `${name}（内置 CI 诊断）` : name })),
+                  ]}
+                  help="模型、effort 和提示词在 Agent 页配置。诊断只读日志和源码；指定 Agent 被删除后自动跳过。" />
+                {!props.agents[preflight.failure_diagnosis_agent] && <p className="error-text">指定的 Agent 不存在或已删除，当前仓库将跳过失败诊断。</p>}
+              </>}
+            </div>
+            <div className="repository-preflight-steps-head">
+              <div><strong>CI 命令步骤</strong><p>按顺序直接执行参数数组，不隐式经过 shell；复杂流程建议调用仓库内脚本。</p></div>
+              <button
+                type="button"
+                className="button secondary compact"
+                onClick={() => updatePreflight({
+                  steps: [...preflight.steps, { name: `step-${preflight.steps.length + 1}`, command: ["bash", "ci/preflight.sh"] }],
+                })}
+              >+ 添加步骤</button>
+            </div>
+            <div className="repository-preflight-steps">
+              {preflight.steps.map((step, index) => (
+                <article className="repository-preflight-step" key={index}>
+                  <div className="repository-preflight-step-title">
+                    <strong>步骤 {index + 1}</strong>
+                    <div className="button-group">
+                      <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
+                      <button type="button" className="icon-button" disabled={index === preflight.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
+                      <button type="button" className="icon-button danger" title="删除步骤" onClick={() => updatePreflight({ steps: preflight.steps.filter((_, itemIndex) => itemIndex !== index) })}>×</button>
+                    </div>
+                  </div>
+                  <div className="form-grid three">
+                    <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />
+                    <Field
+                      label="执行程序"
+                      value={step.command[0] ?? ""}
+                      placeholder="bash"
+                      onChange={(program) => updatePreflightStep(index, { command: [program, ...step.command.slice(1)] })}
+                      help="例如 bash、python、npm"
+                    />
+                    <Field
+                      label="单步超时（秒，可选）"
+                      type="number"
+                      value={step.timeout_seconds ?? ""}
+                      onChange={(value) => updatePreflightStep(index, { timeout_seconds: value ? Number(value) : undefined })}
+                    />
+                  </div>
+                  <PreflightArguments command={step.command}
+                    onChange={command => updatePreflightStep(index, { command })} />
+                </article>
+              ))}
+              {preflight.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
+            </div>
+          </div>
+        </fieldset>
+      )}
+    </section>
+  );
+}
+
 function RepositoryDetailEditor(props: {
   revision: string;
   document: ConfigDocument;
@@ -5103,20 +5279,6 @@ function RepositoryDetailEditor(props: {
   if (!repository) return <div className="empty tall">仓库配置不存在</div>;
   const preflightPlatform = props.document.providers[repository.provider]?.kind === "gitlab" ? "GitLab" : "GitHub";
 
-  const preflight: Required<Omit<RepositoryPreflight, "steps">> & {
-    steps: RepositoryPreflightStep[];
-  } = {
-    enabled: repository.preflight?.enabled ?? false,
-    cache_enabled: repository.preflight?.cache_enabled ?? true,
-    publish_failure_comment: repository.preflight?.publish_failure_comment ?? false,
-    // 默认开启诊断，保留明确关闭的配置，切换 CI 开关时不覆盖该选择。
-    failure_diagnosis_enabled: repository.preflight?.failure_diagnosis_enabled ?? true,
-    failure_diagnosis_agent: repository.preflight?.failure_diagnosis_agent ?? "ci-failure-diagnoser",
-    status_context: repository.preflight?.status_context ?? "teamwork/local-ci",
-    timeout_seconds: repository.preflight?.timeout_seconds ?? 1800,
-    max_output_bytes: repository.preflight?.max_output_bytes ?? 1_000_000,
-    steps: repository.preflight?.steps ?? [],
-  };
   const agentWorkspace: Required<Omit<RepositoryAgentWorkspace, "prepare_steps">> & {
     prepare_steps: RepositoryAgentWorkspacePrepareStep[];
   } = {
@@ -5153,10 +5315,6 @@ function RepositoryDetailEditor(props: {
     props.onIdChange(repositoryId);
   }
 
-  function updatePreflight(patch: Partial<RepositoryPreflight>) {
-    update({ preflight: { ...preflight, ...patch } });
-  }
-
   function updateAgentWorkspace(patch: Partial<RepositoryAgentWorkspace>) {
     update({ agent_workspace: { ...agentWorkspace, ...patch } });
   }
@@ -5176,29 +5334,6 @@ function RepositoryDetailEditor(props: {
     const prepare_steps = [...agentWorkspace.prepare_steps];
     [prepare_steps[index], prepare_steps[target]] = [prepare_steps[target], prepare_steps[index]];
     updateAgentWorkspace({ prepare_steps });
-  }
-
-  function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
-    const steps = [...preflight.steps];
-    steps[index] = { ...steps[index], ...patch };
-    updatePreflight({ steps });
-  }
-
-  function movePreflightStep(index: number, offset: number) {
-    const target = index + offset;
-    if (target < 0 || target >= preflight.steps.length) return;
-    const steps = [...preflight.steps];
-    [steps[index], steps[target]] = [steps[target], steps[index]];
-    updatePreflight({ steps });
-  }
-
-  function togglePreflight(enabled: boolean) {
-    updatePreflight({
-      enabled,
-      steps: enabled && preflight.steps.length === 0
-        ? [{ name: "repository-ci", command: ["bash", "ci/preflight.sh"] }]
-        : preflight.steps,
-    });
   }
 
   return (
@@ -5409,133 +5544,9 @@ function RepositoryDetailEditor(props: {
             </div>
           </fieldset>
         </section>
-        <section className="repository-preflight-section">
-          <div className="repository-preflight-head">
-            <div>
-              <strong>本地 CI 门禁</strong>
-              <p>声明此仓库可执行的本地 CI，支持 GitHub 和 GitLab。只有明确选择“执行仓库 CI”的触发规则才会使用；未配置时对应 Agent 仍会直接运行。</p>
-            </div>
-            <div className="repository-preflight-head-actions">
-              {props.preflightAction}
-              <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
-                <Toggle label={preflight.enabled ? "已启用" : "未启用"} checked={preflight.enabled} onChange={togglePreflight} />
-              </fieldset>
-            </div>
-          </div>
-          {preflight.enabled && (
-            <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
-              <div className="repository-preflight-content">
-                <div className="form-grid three">
-                  <Field
-                    label={`${preflightPlatform} 状态名称`}
-                    value={preflight.status_context}
-                    onChange={(status_context) => updatePreflight({ status_context })}
-                    help={preflightPlatform === "GitLab"
-                      ? "GitLab 中显示为同名外部作业；如需阻止合并，请配置合并请求的流水线门禁"
-                      : "建议同时配置为仓库 Ruleset 的 required status check"}
-                  />
-                  <Field
-                    label="CI 总超时（秒）"
-                    type="number"
-                    value={preflight.timeout_seconds}
-                    onChange={(value) => updatePreflight({ timeout_seconds: Number(value) })}
-                  />
-                  <Field
-                    label="最大日志字节数"
-                    type="number"
-                    value={preflight.max_output_bytes}
-                    onChange={(value) => updatePreflight({ max_output_bytes: Number(value) })}
-                  />
-                </div>
-                <div className="repository-preflight-cache-option">
-                  <Toggle
-                    label={preflight.cache_enabled ? "仓库级依赖缓存已启用" : "仓库级依赖缓存已停用"}
-                    checked={preflight.cache_enabled}
-                    onChange={(cache_enabled) => updatePreflight({ cache_enabled })}
-                  />
-                  <p>同一仓库的不同分支和 MR / PR 共享下载缓存；每次 CI 的工作区与安装结果仍保持隔离。覆盖 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer 和常见浏览器缓存。</p>
-                </div>
-                <div className="repository-preflight-cache-option">
-                  <Toggle
-                    label={`失败时发布 ${preflightPlatform === "GitLab" ? "MR" : "PR"} 评论`}
-                    checked={preflight.publish_failure_comment}
-                    onChange={(publish_failure_comment) => updatePreflight({ publish_failure_comment })}
-                  />
-                  <p>仅自动 MR / PR CI 失败、超时或异常时创建或更新同一条评论；后续通过后删除。成功结果和手动仓库 CI 不发布评论。</p>
-                </div>
-                <div className="repository-preflight-cache-option">
-                  <Toggle label="CI 失败时生成诊断报告" checked={preflight.failure_diagnosis_enabled}
-                    onChange={(failure_diagnosis_enabled) => updatePreflight({ failure_diagnosis_enabled })} />
-                  <p>自动 CI 失败、超时或最终异常后分析日志与对应提交，生成可复制的 Markdown 报告。开启失败评论时，会同步补充报告。</p>
-                  {preflight.failure_diagnosis_enabled && <>
-                    <SelectField label="诊断 Agent" value={preflight.failure_diagnosis_agent}
-                      onChange={(failure_diagnosis_agent) => updatePreflight({ failure_diagnosis_agent })}
-                      options={[
-                        ...(!props.document.agents[preflight.failure_diagnosis_agent] ? [{ value: preflight.failure_diagnosis_agent, label: `${preflight.failure_diagnosis_agent || "未指定"}（不存在，将跳过）` }] : []),
-                        ...Object.entries(props.document.agents).map(([name, agent]) => ({ value: name, label: agent.builtin_kind === "ci_failure_diagnosis" ? `${name}（内置 CI 诊断）` : name })),
-                      ]}
-                      help="模型、effort 和提示词在 Agent 页配置。诊断只读日志和源码；指定 Agent 被删除后自动跳过。" />
-                    {!props.document.agents[preflight.failure_diagnosis_agent] && <p className="error-text">指定的 Agent 不存在或已删除，当前仓库将跳过失败诊断。</p>}
-                  </>}
-                </div>
-                <div className="repository-preflight-steps-head">
-                  <div><strong>CI 命令步骤</strong><p>按顺序直接执行参数数组，不隐式经过 shell；复杂流程建议调用仓库内脚本。</p></div>
-                  <button
-                    type="button"
-                    className="button secondary compact"
-                    onClick={() => updatePreflight({
-                      steps: [...preflight.steps, { name: `step-${preflight.steps.length + 1}`, command: ["bash", "ci/preflight.sh"] }],
-                    })}
-                  >+ 添加步骤</button>
-                </div>
-                <div className="repository-preflight-steps">
-                  {preflight.steps.map((step, index) => (
-                    <article className="repository-preflight-step" key={index}>
-                    <div className="repository-preflight-step-title">
-                      <strong>步骤 {index + 1}</strong>
-                      <div className="button-group">
-                        <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
-                        <button type="button" className="icon-button" disabled={index === preflight.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
-                        <button type="button" className="icon-button danger" title="删除步骤" onClick={() => updatePreflight({ steps: preflight.steps.filter((_, itemIndex) => itemIndex !== index) })}>×</button>
-                      </div>
-                    </div>
-                    <div className="form-grid three">
-                      <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />
-                      <Field
-                        label="执行程序"
-                        value={step.command[0] ?? ""}
-                        placeholder="bash"
-                        onChange={(program) => updatePreflightStep(index, { command: [program, ...step.command.slice(1)] })}
-                        help="例如 bash、python、npm"
-                      />
-                      <Field
-                        label="单步超时（秒，可选）"
-                        type="number"
-                        value={step.timeout_seconds ?? ""}
-                        onChange={(value) => updatePreflightStep(index, { timeout_seconds: value ? Number(value) : undefined })}
-                      />
-                    </div>
-                    <label className="field repository-preflight-args">
-                      <span>参数（每行一个）</span>
-                      <textarea
-                        className="mono"
-                        rows={Math.min(8, Math.max(3, step.command.length))}
-                        value={step.command.slice(1).join("\n")}
-                        placeholder={"ci/preflight.sh\n--verbose"}
-                        onChange={(event) => updatePreflightStep(index, {
-                          command: [step.command[0] ?? "", ...event.target.value.split("\n").filter((value) => value !== "")],
-                        })}
-                      />
-                      <small>每一行作为一个独立参数；例如 bash + ci/preflight.sh 等价于执行仓库脚本。</small>
-                    </label>
-                    </article>
-                  ))}
-                  {preflight.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
-                </div>
-              </div>
-            </fieldset>
-          )}
-        </section>
+        <RepositoryPreflightEditor platform={preflightPlatform} agents={props.document.agents}
+          value={repository.preflight} disabled={props.disabled} action={props.preflightAction}
+          onChange={(preflight) => update({ preflight })} />
         <fieldset className="config-editor-surface repository-detail-config-group" disabled={props.disabled}>
           <RepositoryEnvironmentEditor key={props.revision} document={props.document} repository={repository}
             saved={props.savedAgentEnvironment} onChange={update} />
@@ -11241,6 +11252,7 @@ export default function App() {
         />
       )}
       {setupDraft && <QuickSetupWizard {...setupDraft} EnvironmentEditor={RepositoryEnvironmentEditor}
+        PreflightEditor={RepositoryPreflightEditor}
         updateNotice={updates.banner} onClose={() => setSetupDraft(null)} onSaved={(nextDocument, nextRevision) => {
         acceptItemConfig(normalizeDocument(nextDocument), nextRevision);
         setSetupDraft(null);

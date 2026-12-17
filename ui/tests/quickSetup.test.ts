@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { initialSetupRules, setupAgents, setupProvider, setupRuleDescription, setupRules, setupVariables } from "../src/quickSetup.ts";
+import { initialSetupRules, setupAgents, setupPreflight, setupProvider, setupRuleDescription, setupRules, setupVariables } from "../src/quickSetup.ts";
+import { preflightDefaults, preflightError } from "../src/repositoryPreflight.ts";
 import type { ConfigDocument, Repository } from "../src/types.ts";
 
 // 数据刻意使用非内置名称和跨类别同名规则，避免向导隐式绑定模板。
@@ -36,7 +37,7 @@ test("向导草稿不写本地存储，不调用即时执行 API，取消与返�
   assert.match(source, /\/api\/setup\/complete/);
   assert.match(source, /aria-label=\{showToken/);
   assert.match(source, /showModal\(\)/);
-  assert.match(source, /const steps = \["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "配置环境变量", "检查与完成"\]/);
+  assert.match(source, /const steps = \["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "配置环境变量", "本地 CI 门禁", "检查与完成"\]/);
 });
 
 test("第 2 步和第 5 步共用平台凭据名，已有仓库优先使用原连接", () => {
@@ -108,4 +109,40 @@ test("退出使用独立深色确认框，安全焦点和 Esc 均返回配置", 
   assert.match(dialog, /event.shiftKey/);
   assert.match(dialog, /继续配置/);
   assert.match(dialog, /放弃并退出/);
+});
+
+
+test("门禁只匹配勾选的事件规则，保留原本关闭但本次勾选的规则", () => {
+  // 定时规则可能与事件规则同名，不得把它当作 CI 触发器。
+  const config = { ...document, rules: document.rules.map(rule => ({ ...rule, run_preflight: rule.name !== "limited" })) };
+  assert.deepEqual(setupPreflight(config, ["scheduled:future-rule", "event:limited"]).rules, []);
+  assert.deepEqual(setupPreflight(config, ["event:future-rule", "event:off"]).rules, ["future-rule", "off"]);
+  assert.match(setupRuleDescription(setupRules(config)[0]), /执行仓库 CI/);
+  assert.equal(config.rules[2].enabled, false);
+});
+
+test("新仓库默认关闭，跳过不覆盖，主动关闭只提交开关，启用保留命令和显式选项", () => {
+  const saved = { enabled: true, cache_enabled: false, failure_diagnosis_enabled: false,
+    steps: [{ name: "checks", command: ["make", "test"] }] };
+  const draft = preflightDefaults(saved);
+  assert.equal(preflightDefaults().enabled, false);
+  assert.equal(setupPreflight(document, []).request, undefined);
+  assert.equal(preflightError(draft), undefined);
+  assert.equal(draft.failure_diagnosis_enabled, false);
+  assert.equal(draft.cache_enabled, false);
+  assert.deepEqual(setupPreflight(document, [], draft).request, draft);
+  assert.deepEqual(setupPreflight(document, [], { ...draft, enabled: false }).request, { enabled: false });
+  assert.equal(saved.enabled, true);
+});
+
+test("第 6 步指出无效字段及命令序号，关闭时不校验隐藏的草稿", () => {
+  const ci = preflightDefaults({ enabled: true });
+  assert.match(preflightError(ci)!, /至少需要一个/);
+  assert.match(preflightError({ ...ci, timeout_seconds: 0 })!, /总超时/);
+  assert.match(preflightError({ ...ci, max_output_bytes: 1.5 })!, /字节数/);
+  assert.match(preflightError({ ...ci, status_context: " " })!, /状态名称/);
+  const step = { name: "test", command: ["npm", "test"] };
+  assert.match(preflightError({ ...ci, steps: [step, { ...step, command: [" "] }] })!, /步骤 2 的执行程序/);
+  assert.match(preflightError({ ...ci, steps: [{ ...step, timeout_seconds: -1 }] })!, /步骤 1 的超时/);
+  assert.equal(preflightError({ ...ci, enabled: false, timeout_seconds: 0 }), undefined);
 });

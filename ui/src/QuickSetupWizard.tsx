@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
 import { useUpdateGuard } from "./browserUpdates";
 import { api } from "./api";
-import type { AgentSkillPolicies, ConfigDocument, SkillPolicy } from "./types";
+import type { AgentSkillPolicies, ConfigDocument, RepositoryPreflight, SkillPolicy } from "./types";
 import { RepositorySkillEditor } from "./SkillPolicyEditor";
 import { editSkillList, editSkillOverrides, policyLabel } from "./skillPolicy";
-import { initialSetupRules, setupAgentEntries, setupAgents, setupProvider, setupRuleDescription, setupRules, setupVariables } from "./quickSetup";
+import { initialSetupRules, setupAgentEntries, setupAgents, setupPreflight, setupProvider, setupRuleDescription, setupRules, setupVariables } from "./quickSetup";
 import type { RepositoryEnvironmentProps, RepositoryVariables } from "./repositoryEnvironment";
+import { preflightError, type RepositoryPreflightProps } from "./repositoryPreflight";
 import { SetupIntentInput } from "./SetupIntentInput";
 import { SetupExitConfirmation } from "./SetupExitConfirmation";
 import { SetupSkillDialog } from "./SetupSkillDialog";
@@ -17,6 +18,7 @@ type Summary = {
   rules: Array<{ name: string; kind: string; enabled: boolean; repositories: string[]; applies: boolean }>;
   allowed_skills: SkillPolicy;
   agent_skills: AgentSkillPolicies;
+  preflight: { enabled: boolean; step_count: number; timeout_seconds: number; rules: string[] };
   environment_names: string[];
   agent_environment_names: Record<string, string[]>;
 };
@@ -25,10 +27,11 @@ type Props = {
   updateNotice?: ReactNode;
   document: ConfigDocument; revision: string;
   EnvironmentEditor: ComponentType<RepositoryEnvironmentProps>;
+  PreflightEditor: ComponentType<RepositoryPreflightProps>;
   onClose: () => void;
   onSaved: (document: ConfigDocument, revision: string) => void;
 };
-const steps = ["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "配置环境变量", "检查与完成"];
+const steps = ["选择平台", "仓库与凭证", "选择规则", "配置 Skill", "配置环境变量", "本地 CI 门禁", "检查与完成"];
 
 // 配置草稿只在内存中，取消时保留已创建或导入的文件，不保存 Token 或改写共享 Agent。
 export function QuickSetupWizard(props: Props) {
@@ -53,6 +56,8 @@ export function QuickSetupWizard(props: Props) {
   const [newSkills, setNewSkills] = useState<Record<string, string>>({});
   const [addingSkill, setAddingSkill] = useState(false);
   const [variables, setVariables] = useState<RepositoryVariables>({});
+  // 没有编辑时直接回填已有仓库的门禁，前后翻页只保留当前目标的草稿。
+  const [preflight, setPreflight] = useState<Required<RepositoryPreflight>>();
   const [summary, setSummary] = useState<Summary | null>(null);
   const [checks, setChecks] = useState<Check[] | null>(null);
   const [acceptFailedCheck, setAcceptFailedCheck] = useState(false);
@@ -64,6 +69,7 @@ export function QuickSetupWizard(props: Props) {
   const repository = props.document.repositories.find(item => item.id === existing);
   const { id: provider, tokenName } = setupProvider(props.document, repository, kind, baseUrl);
   const environment = setupVariables(repository, variables, agents, tokenName);
+  const ci = setupPreflight(props.document, selected, preflight);
   const skills = {
     ...props.document.skills,
     ...Object.fromEntries(Object.entries(newSkills).map(([id, path]) => [id, { path }])),
@@ -86,6 +92,7 @@ export function QuickSetupWizard(props: Props) {
   function choosePlatform(value: string) {
     if (value === platform) return;
     setVariables({});
+    setPreflight(undefined);
     setConnectionVersion((version) => version + 1); setShowToken(false);
     setPlatform(value); setExisting(""); setToken(""); setTokenSource("value");
     setRemote(""); setDisplayName(""); setSelected(initialSetupRules(rules)); setPolicy(null); setAssignments({}); setNewSkills({});
@@ -96,6 +103,7 @@ export function QuickSetupWizard(props: Props) {
 
   function chooseRepository(id: string) {
     setVariables({});
+    setPreflight(undefined);
     setConnectionVersion((version) => version + 1); setShowToken(false);
     setExisting(id); setSelected(initialSetupRules(rules, id || undefined)); setToken("");
     const repository = props.document.repositories.find((item) => item.id === id);
@@ -129,10 +137,15 @@ export function QuickSetupWizard(props: Props) {
       allowed_skills: policy, new_skills: newSkills, register_new_skills: pendingSkills.length > 0,
       agent_skills: setupAgentEntries(assignments, agents),
       ...environment.request,
+      preflight: ci.request,
     };
   }
 
   async function preview() {
+    // 长表单底部点击检查时也要看见错误提示。
+    dialog.current?.querySelector(".quick-setup-body")?.scrollTo({ top: 0 });
+    const invalid = preflightError(preflight);
+    if (invalid) { setError(invalid); return; }
     setBusy(true); setError(""); setChecks(null); setAcceptFailedCheck(false);
     try {
       const result = await api<Summary>("/api/setup/preview", { method: "POST", body: JSON.stringify(requestBody()) });
@@ -140,7 +153,10 @@ export function QuickSetupWizard(props: Props) {
       if (!result.environment_names || !result.agent_environment_names) {
         throw new Error("当前服务尚未支持向导环境变量，请在服务更新后重新检查配置。");
       }
-      changeStep(5); setSummary(result);
+      if (!result.preflight) {
+        throw new Error("当前服务尚未支持向导本地 CI 门禁，请在服务更新后重新检查配置。");
+      }
+      changeStep(6); setSummary(result);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "配置检查失败"); }
     finally { setBusy(false); }
   }
@@ -240,7 +256,7 @@ export function QuickSetupWizard(props: Props) {
           <h3>仓库环境变量 <span>可选</span></h3>
           <p className="quick-setup-note">{agents.length
             ? "可为所选规则的 Agent 和子 Agent 单独配置变量，其他 Agent 的独立配置保持不变。"
-            : "当前未选择关联 Agent 的规则，仍可配置仓库公共变量。"}无需修改时，直接点击“检查配置”。</p>
+            : "当前未选择关联 Agent 的规则，仍可配置仓库公共变量。"}无需修改时，直接点击“下一步”。</p>
           <props.EnvironmentEditor
             document={{ ...props.document, agents: selectedAgents, providers: provider ? props.document.providers
               : { ...props.document.providers, [provider]: { kind, token_env: tokenName } } }}
@@ -251,11 +267,29 @@ export function QuickSetupWizard(props: Props) {
             onChange={patch => setVariables(environment.update(patch))}
           />
         </section>}
-        {step === 5 && summary && <section className="page-stack"><h3>确认配置</h3><dl className="quick-setup-summary"><dt>仓库</dt><dd>{summary.project}</dd><dt>仓库 ID</dt><dd>{summary.repository_id}</dd><dt>本地目录</dt><dd>{summary.workspace}</dd><dt>平台连接</dt><dd>{summary.provider}</dd><dt>凭证变量</dt><dd>{summary.token_env} · {tokenSource === "existing" ? "保留原配置" : "Secret 开 / 进程开 / Prompt 关"}</dd>
+        {step === 5 && <section className="setup-preflight">
+          <props.PreflightEditor
+            platform={kind === "gitlab" ? "GitLab" : "GitHub"} agents={props.document.agents}
+            value={preflight ?? repository?.preflight} onChange={value => { setPreflight(value); setError(""); }}
+            ruleHint={<div className={`setup-preflight-rules${ci.rules.length ? "" : " warning"}`} role="status">
+              <span>{ci.rules.length
+                ? `已选择执行仓库 CI 的事件规则（${ci.rules.length}） · ${ci.rules.join("、")}`
+                : "所选规则均未开启「执行仓库 CI」，保存后不会自动运行门禁。可返回第 3 步选择其他事件规则，或稍后在「触发规则」中设置。"}</span>
+              <button type="button" className="button secondary compact" onClick={() => changeStep(2)}>返回选择规则</button>
+            </div>}
+          />
+          <p className="quick-setup-note">此步可选。检查配置和连接时均不会执行 CI 命令。</p>
+        </section>}
+        {step === 6 && summary && <section className="page-stack"><h3>确认配置</h3><dl className="quick-setup-summary"><dt>仓库</dt><dd>{summary.project}</dd><dt>仓库 ID</dt><dd>{summary.repository_id}</dd><dt>本地目录</dt><dd>{summary.workspace}</dd><dt>平台连接</dt><dd>{summary.provider}</dd><dt>凭证变量</dt><dd>{summary.token_env} · {tokenSource === "existing" ? "保留原配置" : "Secret 开 / 进程开 / Prompt 关"}</dd>
             <dt>公共变量</dt><dd>{summary.environment_names.join("、") || "无其他公共变量"}</dd>
             <dt>Agent 独立变量</dt><dd>{Object.entries(summary.agent_environment_names).map(([name, names]) =>
               <div key={name}>{name} · {names.join("、")}</div>
             )}{!Object.keys(summary.agent_environment_names).length && "无"}</dd>
+            <dt>本地 CI 门禁</dt><dd>{summary.preflight.enabled ? <>
+              已启用 · {summary.preflight.step_count} 个步骤 · 总超时 {summary.preflight.timeout_seconds} 秒
+              <small>{summary.preflight.rules.length ? `执行仓库 CI 的事件规则 · ${summary.preflight.rules.join("、")}`
+                : "所选规则均未开启「执行仓库 CI」，不会自动运行门禁。"}</small>
+            </> : "未启用"}</dd>
             <dt>模型</dt><dd>沿用 Agent 当前配置，未指定时继承全局默认。</dd><dt>仓库 Skill</dt><dd>{policyLabel(summary.allowed_skills)}</dd>
             {!!pendingSkills.length && <><dt>将注册的 Skill</dt><dd>{pendingSkills.map(([id]) => id).join("、")}</dd></>}
             <dt>Agent 独立 Skill</dt><dd>{Object.entries(summary.agent_skills).map(([name, value]) =>
@@ -266,7 +300,7 @@ export function QuickSetupWizard(props: Props) {
           {!checks && <p className="quick-setup-note">连接尚未检测。检测只读取仓库和远端引用，不克隆、不发评论；不会测试推送或合并权限，也不启动模型。</p>}
           {checks?.map((check) => <div key={check.name} className={`alert ${check.ok ? "success" : "error"}`}>{check.name}：{check.detail}</div>)}
           {hasFailedCheck && <label className="quick-setup-rule"><input type="checkbox" checked={acceptFailedCheck} onChange={(event) => setAcceptFailedCheck(event.target.checked)} /><span>我了解连接检查未全部通过，仍按所选规则保存，稍后修复运行环境。</span></label>}
-          <p className="quick-setup-note">完成后按上面的勾选结果生效，后台可能在下一次扫描或定时周期启动任务。本次保存不额外立即执行 Agent；首次扫描行为沿用已有设置。</p>
+          <p className="quick-setup-note">完成后按上面的勾选结果生效，后台可能在下一次扫描或定时周期启动任务。本次保存不会额外启动 CI 或 Agent。首次扫描沿用已有设置。</p>
         </section>}
       </fieldset>
     </div>
@@ -274,8 +308,8 @@ export function QuickSetupWizard(props: Props) {
       <span>{step + 1} / {steps.length}{busy ? " · 处理中…" : " · 尚未保存"}</span>
       <div className="button-group">
         <button type="button" className="button secondary" disabled={busy || step === 0} onClick={() => changeStep(step - 1)}>上一步</button>
-        {step < 4 ? <button type="button" className="button primary" disabled={busy || (step === 0 && !baseUrl.trim()) || (step === 1 && !connectionReady)} onClick={() => changeStep(step + 1)}>下一步</button>
-          : step === 4 ? <button type="button" className="button primary" disabled={busy} onClick={() => void preview()}>检查配置</button>
+        {step < 5 ? <button type="button" className="button primary" disabled={busy || (step === 0 && !baseUrl.trim()) || (step === 1 && !connectionReady)} onClick={() => changeStep(step + 1)}>下一步</button>
+          : step === 5 ? <button type="button" className="button primary" disabled={busy} onClick={() => void preview()}>检查配置</button>
           : <button type="button" className="button primary" disabled={busy || !summary || Boolean(hasFailedCheck && !acceptFailedCheck)} onClick={() => void complete()}>完成配置</button>}
       </div>
     </footer>

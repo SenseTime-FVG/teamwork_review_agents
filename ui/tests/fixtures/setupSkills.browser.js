@@ -33,6 +33,8 @@ async (page) => {
       writes.push(draft);
       if (path.endsWith("complete")) return route.fulfill({ json: replies["/api/config"] });
       return route.fulfill({ json: {
+        preflight: { enabled: !!draft.preflight?.enabled, step_count: draft.preflight?.steps?.length ?? 0,
+          timeout_seconds: draft.preflight?.timeout_seconds ?? 1800, rules: [] },
         rules: [], allowed_skills: draft.allowed_skills, agent_skills: draft.agent_skills,
         environment_names: Object.keys(draft.environment ?? {}),
         agent_environment_names: Object.fromEntries(Object.entries(draft.agent_environment ?? {})
@@ -91,14 +93,18 @@ async (page) => {
   await child.getByText("仅允许所选", { exact: true }).click();
   for (const id of ["server", "new-id"]) await child.getByText(id, { exact: true }).click();
   await button(wizard, "移除待注册 Skill server").click();
-  // 跳过可选的环境变量步骤，保留前一步配置的 Skill。
+  // 跳过可选的环境变量和 CI 步骤，保留前一步配置的 Skill。
+  await button(wizard, "下一步").click();
   await button(wizard, "下一步").click();
   await button(wizard, "检查配置").click();
   await button(wizard, "完成配置").waitFor();
   check(writes.length === 1, "预览前不应提交配置");
   check(!("environment" in writes[0]) && !("agent_environment" in writes[0]), "跳过不应提交空覆盖");
 
-  // 从第 6 步返回再填写，检查凭证、公共变量与子 Agent 的独立项随 Skill 一并保存。
+  check(!("preflight" in writes[0]), "跳过门禁不应提交默认值");
+
+  // 从第 7 步返回到环境变量，检查草稿和 CI 一并保存。
+  await button(wizard, "上一步").click();
   await button(wizard, "上一步").click();
   const shared = wizard.locator(".repository-environment section").first();
   const group = wizard.locator(".repository-agent-environments");
@@ -115,14 +121,35 @@ async (page) => {
   await button(wizard, "上一步").click();
   await button(wizard, "下一步").click();
   check(await group.getByLabel("CHILD_ONLY 的变量值").inputValue() === "child-setting", "返回后应保留独立变量");
+  await button(wizard, "下一步").click();
+  const ci = wizard.locator(".setup-preflight");
+  await ci.getByRole("switch").click();
+  await ci.getByText(/所选规则均未开启/).waitFor();
+  await ci.getByLabel(/^CI 总超时/).fill("480");
+  await button(ci, "+ 添加步骤").click();
+  await ci.getByLabel(/^步骤名称/).last().fill("unit-tests");
+  // 模拟逐字键入，检查回车在下一个参数输入前不会丢失。
+  const args = ci.locator(".repository-preflight-args textarea").last();
+  await args.fill("ci/test.sh");
+  await args.press("End");
+  await args.press("Enter");
+  await args.pressSequentially("--verbose");
+  await ci.getByTitle("上移").last().click();
+  await button(wizard, "上一步").click();
+  await button(wizard, "下一步").click();
+  check(await ci.getByLabel(/^步骤名称/).first().inputValue() === "unit-tests", "返回后应保留命令顺序");
   await button(wizard, "检查配置").click();
   const summary = await wizard.locator(".quick-setup-summary").innerText();
+  check(summary.includes("2 个步骤") && summary.includes("480 秒") && !summary.includes("ci/preflight.sh"),
+    "第 7 步应显示门禁摘要并省略命令参数");
   check(summary.includes("REVIEW_SKILLS") && summary.includes("CHILD_ONLY") && !summary.includes("child-setting"),
     "摘要只应列变量名");
   await button(wizard, "完成配置").click();
   await wizard.waitFor({ state: "detached" });
   check(writes.length === 3 && JSON.stringify(writes[1]) === JSON.stringify(writes[2]), "最后一次预览和完成的配置应一致");
   const draft = writes[2];
+  check(draft.preflight.enabled && draft.preflight.steps[0].name === "unit-tests", "门禁草稿未一并提交");
+  check(draft.preflight.steps[0].command.join("|") === "bash|ci/test.sh|--verbose", "每一行应单独保存为一个参数");
   check(draft.environment.REVIEW_SKILLS.value === "my-review" && draft.agent_environment.child.CHILD_ONLY.value === "child-setting"
     && !("INHERIT" in draft.agent_environment.child), "公共变量、独立项或空行继承异常");
   check(draft.register_new_skills && draft.new_skills["new-id"] === "./skills/my-review" && !draft.new_skills.server, "注册列表错误");
