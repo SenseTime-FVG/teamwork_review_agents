@@ -1,4 +1,4 @@
-import type { ConfigDocument, Repository, Rule, ScheduledRule } from "./types";
+import type { ConfigDocument, Repository, RepositoryPreflight, Rule, ScheduledRule } from "./types";
 import type { RepositoryVariables } from "./repositoryEnvironment";
 
 export type SetupRule = { key: string; kind: "event" | "scheduled"; rule: Rule | ScheduledRule };
@@ -72,9 +72,20 @@ export function setupVariables(
   return { visible, request, update };
 }
 
+// 只看选中的事件规则。原本关闭的规则在第 3 步勾选后将对当前仓库开启。
+export function setupPreflight(document: ConfigDocument, selected: string[], draft?: Required<RepositoryPreflight>) {
+  const rules = document.rules.filter(rule => rule.run_preflight && selected.includes(`event:${rule.name}`));
+  // 未编辑时不提交，关闭时仅保存开关，避免隐藏的草稿覆盖已保存的命令。
+  const request = draft === undefined ? undefined : draft.enabled ? draft : { enabled: false };
+  return { rules: rules.map(rule => rule.name), request };
+}
+
 // 保留完整触发信息，定时规则无需用户重新输入周期。
 export function setupRuleDescription(item: SetupRule): string {
-  if (item.kind === "event") return (item.rule as Rule).events.join("、");
+  if (item.kind === "event") {
+    const rule = item.rule as Rule;
+    return rule.events.join("、") + (rule.run_preflight ? " · 执行仓库 CI" : "");
+  }
   const schedule = (item.rule as ScheduledRule).schedule;
   if (schedule.kind === "cron") return `${schedule.cron} · ${schedule.timezone ?? "Asia/Shanghai"}`;
   return `每 ${schedule.interval_value ?? 1} ${{ minutes: "分钟", hours: "小时", days: "天" }[schedule.interval_unit ?? "hours"]}`;

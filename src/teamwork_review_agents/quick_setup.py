@@ -13,7 +13,7 @@ from urllib.parse import quote, urlparse
 import httpx
 from pydantic import BaseModel, Field, SecretStr
 
-from .config import AppConfig, RepositoryConfig, SkillPolicy, explicit_skill_ids
+from .config import AppConfig, PreflightConfig, RepositoryConfig, SkillPolicy, explicit_skill_ids
 from .environment import MASK, resolve_provider_token
 from .git_auth import git_credential_context, safe_git_error_detail
 from .workspace import WorkspaceError, _run_git
@@ -42,6 +42,8 @@ class SetupRequest(BaseModel):
     # 未传表示沿用原配置，空字典表示清空所编辑的范围。保留 YAML 简写，统一由完整配置校验。
     environment: dict[str, Any] | None = Field(default=None, repr=False)
     agent_environment: dict[str, dict[str, Any]] | None = Field(default=None, repr=False)
+    # 第 6 步未编辑时省略。命令和参数不进入请求摘要。
+    preflight: PreflightConfig | None = Field(default=None, repr=False)
 
 
 def normalized_connection(request: SetupRequest) -> tuple[str, str]:
@@ -199,6 +201,9 @@ def build_setup_document(
         repository = {"id": repository_id, "provider": provider_id, "workspace": workspace, "enabled": True}
         repositories.append(repository)
     repository.update(project=project, clone_url=remote, display_name=request.display_name.strip() or project)
+    if request.preflight is not None:
+        # 只更新当前仓库。单独关闭门禁时保留原命令和诊断设置，便于再次启用。
+        repository.setdefault("preflight", {}).update(request.preflight.model_dump(exclude_unset=True))
     token_name = providers[repository["provider"]]["token_env"]
     if request.environment is not None:
         # 第 2 步单独管理平台凭证。即使清空公共变量也保留已有凭证及其暴露设置。
@@ -289,6 +294,16 @@ def setup_summary(config: AppConfig, repository_id: str) -> dict[str, Any]:
         "environment_names": [name for name in repository.environment if name != token_name],
         "agent_environment_names": {
             name: list(values) for name, values in repository.agent_environment.items() if values
+        },
+        # 摘要依据合并后的事件规则生成，不回显命令、参数和日志内容。
+        "preflight": {
+            "enabled": repository.preflight.enabled,
+            "step_count": len(repository.preflight.steps),
+            "timeout_seconds": repository.preflight.timeout_seconds,
+            "rules": [
+                rule.name for rule in config.rules
+                if rule.enabled and rule.run_preflight and (not rule.repositories or repository_id in rule.repositories)
+            ],
         },
         "rules": [
             {"name": rule.name, "kind": kind, "enabled": rule.enabled,

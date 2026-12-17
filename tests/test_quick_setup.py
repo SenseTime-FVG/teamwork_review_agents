@@ -470,3 +470,88 @@ def test_check_api_returns_sanitized_git_detail_without_saving(setup_manager, mo
     assert "cannot exec askpass.sh" in checks[1]["detail"]
     assert "setup-test-secret" not in response.text
     assert setup_manager.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind, base_url, remote", [
+    ("github", "https://api.github.com", "https://github.com/owner/new"),
+    ("gitlab", "https://git.example.com/api/v4", "https://git.example.com/group/team/new"),
+])
+def test_setup_preflight_preview_and_save(setup_manager, kind, base_url, remote):
+    """第 6 步与环境变量一起提交，预览不写入，摘要不包含命令参数。"""
+
+    manager = setup_manager
+    document = manager.document(mask_secrets=False)
+    document["rules"][1]["run_preflight"] = True
+    manager.save(document)
+    before = manager.path.read_bytes()
+    client = TestClient(create_app(manager.path, start_scheduler=False))
+    ci = {
+        "enabled": True, "status_context": "teamwork/test", "timeout_seconds": 450,
+        "max_output_bytes": 12345, "cache_enabled": False, "publish_failure_comment": True,
+        "failure_diagnosis_enabled": True, "failure_diagnosis_agent": "child",
+        "steps": [
+            {"name": "build", "command": ["bash", "ci/private-script.sh"], "timeout_seconds": 20},
+            {"name": "test", "command": ["npm", "test"]},
+        ],
+    }
+    payload = draft(
+        manager, kind=kind, base_url=base_url, remote=remote, event_rules=["all", "some"],
+        scheduled_rules=["all"], environment={"CI_MODE": "test"},
+    ).model_dump(mode="json")
+    payload.update(preflight=ci, token="setup-test-secret")
+    preview = client.post("/api/setup/preview", json=payload)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["preflight"] == {
+        "enabled": True, "timeout_seconds": 450, "step_count": 2, "rules": ["some"],
+    }
+    assert "private-script" not in preview.text and payload["token"] not in preview.text
+    assert manager.path.read_bytes() == before
+    saved = client.post("/api/setup/complete", json=payload)
+    assert saved.status_code == 200, saved.text
+    config = ConfigManager(manager.path).config
+    repository = config.repository_map()[preview.json()["repository_id"]]
+    assert repository.preflight.model_dump(exclude_none=True) == ci
+    assert repository.environment["CI_MODE"].value == "test"
+    assert [rule.run_preflight for rule in config.rules] == [False, True, False]
+    assert not config.repository_map()["old-a"].preflight.enabled
+    assert not config.repository_map()["old-b"].preflight.enabled
+
+
+def test_setup_preflight_skip_edit_and_disable(setup_manager):
+    """已有仓库跳过保持原值，允许没有关联规则的门禁，关闭后保留命令。"""
+
+    manager = setup_manager
+    config, key = manager.prepare_setup(draft(manager), persist=True)
+    assert not config.repository_map()[key].preflight.enabled
+    target = dict(existing_repository_id=key, token_source="existing", scheduled_rules=["all"])
+    ci = {
+        "enabled": True, "steps": [{"name": "checks", "command": ["make", "test"]}],
+        "failure_diagnosis_enabled": False, "timeout_seconds": 60,
+    }
+    config, _ = manager.prepare_setup(draft(manager, **target, preflight=ci), persist=True)
+    original = config.repository_map()[key].preflight
+    assert original.enabled and not original.failure_diagnosis_enabled
+    assert quick_setup.setup_summary(config, key)["preflight"]["rules"] == []
+    config, _ = manager.prepare_setup(draft(manager, **target), persist=True)
+    assert config.repository_map()[key].preflight == original
+    config, _ = manager.prepare_setup(draft(manager, **target, preflight={"enabled": False}), persist=True)
+    assert config.repository_map()[key].preflight == original.model_copy(update={"enabled": False})
+
+
+@pytest.mark.parametrize("bad", [
+    {"enabled": True, "steps": []},
+    {"enabled": True, "steps": [{"name": "empty", "command": [" ", "private-arg"]}]},
+    {"enabled": True, "steps": [{"name": "test", "command": ["make"]}], "timeout_seconds": 0},
+])
+def test_invalid_setup_preflight_rejected_before_probe_or_save(setup_manager, bad):
+    """三种入口都应在读取连接或保存之前拒绝无效命令，避免回显字段。"""
+
+    client = TestClient(create_app(setup_manager.path, start_scheduler=False))
+    payload = draft(setup_manager).model_dump(mode="json")
+    payload.update(preflight=bad, token="setup-test-secret")
+    original = setup_manager.path.read_bytes()
+    for endpoint in ("preview", "check", "complete"):
+        response = client.post(f"/api/setup/{endpoint}", json=payload)
+        assert response.status_code == 422
+        assert "private-arg" not in response.text and payload["token"] not in response.text
+    assert setup_manager.path.read_bytes() == original

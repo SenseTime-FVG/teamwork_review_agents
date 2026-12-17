@@ -35,6 +35,14 @@
 .setup-managed-credential { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 10px 12px; margin-bottom: 9px; border: 1px solid #253d30; border-radius: 8px; background: #10271b40; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .setup-managed-credential strong { color: var(--accent); }
 .setup-managed-credential span:last-child { margin-left: auto; }
+/* 第 6 步复用仓库门禁表单，规则提示保持在命令列表上方。 */
+.setup-preflight .repository-preflight-section { margin: 0 0 12px; }
+.setup-preflight .repository-preflight-head strong { font-size: 16px; }
+.setup-preflight .repository-preflight-head p, .setup-preflight .repository-preflight-cache-option p,
+.setup-preflight .repository-preflight-steps-head p { font-size: 12px; color: var(--muted); }
+.setup-preflight-rules { margin-top: 14px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 10px 12px; background: #10251c; color: var(--accent); border-radius: 8px; font-size: 12px; line-height: 1.65; }
+.setup-preflight-rules span { flex: 1 1 280px; overflow-wrap: anywhere; }
+.setup-preflight-rules.warning { background: #2b2113; color: #edc886; }
 /* 添加入口紧邻策略标题，已添加的目录和移除操作单独排列。 */
 .setup-skill-heading, .setup-skill-folder { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; }
 .setup-skill-heading .button.secondary { padding: 7px 12px; color: var(--accent); border-color: #315948; background: #10251c; }
@@ -76,19 +84,23 @@
 .quick-setup-exit-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 24px; }
 .quick-setup-exit-actions .button { min-width: 110px; }
 .quick-setup-exit :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
-/* 中小屏分成两行，避免六个步骤挤压中文标题。 */
-@media (max-width: 760px) {
-  .quick-setup-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+/* 七步在中屏自动折行，手机保留完整的当前步骤名称。 */
+@media (max-width: 860px) {
+  .quick-setup-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (max-width: 650px) {
   .setup-skill-modes button { flex-basis: auto; font-size: 12px; }
   .setup-add-skill .quick-setup-footer { flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
   .quick-setup-header, .quick-setup-footer, .quick-setup-body { padding: 16px; }
   .quick-setup-steps { gap: 6px; padding: 10px; }
-  .quick-setup-steps li { gap: 4px; font-size: 10px; }
+  .quick-setup-steps li { gap: 4px; font-size: 11px; }
   .quick-setup-steps li span { width: 20px; height: 20px; }
   .setup-managed-credential span:last-child { flex-basis: 100%; }
   .quick-setup-platforms, .quick-setup-body .form-grid { grid-template-columns: 1fr; }
   .quick-setup-choice { padding: 16px; }
   .quick-setup-entry { align-items: flex-start; flex-direction: column; }
+}
+@media (max-width: 490px) {
+  /* 手机用上下两行排列序号和标题，避免第七步单独占一排。 */
+  .quick-setup-steps li { flex-direction: column; text-align: center; font-size: 10px; }
 }
