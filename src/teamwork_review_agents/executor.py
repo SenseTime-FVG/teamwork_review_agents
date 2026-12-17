@@ -82,6 +82,10 @@ from .workspace_cleanup import cleanup_terminal_run_workspaces
 from .workspace_python import apply_workspace_python_environment
 
 
+class RunDeferredForUpdate(Exception):
+    """根任务尚未开始，移交新版继续执行，不能记为业务失败。"""
+
+
 class AgentExecutionError(RuntimeError):
     """表示 Agent 配置、限额、资源或 Codex 执行失败。"""
 
@@ -204,6 +208,8 @@ class AgentExecutor:
         )
         self.repositories = config.repository_map()
         self._shutdown_requested = threading.Event()
+        # 仅由常驻调度器绑定。已开始的父任务仍可正常创建和等待子任务。
+        self.update_pending: Callable[[], bool] = lambda: False
 
     def _runner_for_provider(
         self,
@@ -354,11 +360,14 @@ class AgentExecutor:
         *,
         agent_name: str,
         depth: int,
+        defer_on_update: bool = False,
     ) -> bool:
         """等待全局根任务额度和同名 Agent 额度。"""
 
         agent_limit = self.config.agents[agent_name].max_concurrent_runs
         while not self._cancel_requested(run_id):
+            if defer_on_update and self.update_pending():
+                raise RunDeferredForUpdate
             acquired, reason = await asyncio.to_thread(
                 self.store.try_acquire_agent_run_capacity,
                 run_id,
@@ -709,13 +718,23 @@ class AgentExecutor:
             else self.run_workspace_path(configured_repository, reservation.run_id)
         )
         keys.append(workspace_usage_lock_key(usage_workspace))
+        # 门禁诊断属于正在收尾的 CI。只有可从事件或定时上下文恢复的根运行能移交。
+        defer_on_update = depth == 0 and preflight_run_id is None
+
+        def check_queue() -> bool:
+            """在等待写锁、缓存锁与 Git 锁时允许交还任务，进入准备阶段后不再调用。"""
+
+            if defer_on_update and self.update_pending():
+                raise RunDeferredForUpdate
+            return self._cancel_requested(reservation.run_id)
+
         lease = ResourceLease(
             self.store,
             keys,
             reservation.root_run_id,
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
-            cancel_check=lambda: self._cancel_requested(reservation.run_id),
+            cancel_check=check_queue,
         )
 
         async def persist_log(
@@ -762,6 +781,7 @@ class AgentExecutor:
                 reservation.run_id,
                 agent_name=agent_name,
                 depth=depth,
+                defer_on_update=defer_on_update,
             )
             if not acquired:
                 raise WorkspaceCancelled("运行在等待并发额度时中断")
@@ -778,7 +798,7 @@ class AgentExecutor:
                 repository_cache_root(self.config, configured_repository)
                 if configured_repository.agent_workspace.cache_enabled and preflight_run_id is None else None,
                 timeout_seconds=self.config.runtime.lock_timeout_seconds,
-                cancel_check=lambda: self._cancel_requested(reservation.run_id),
+                cancel_check=check_queue,
             ):
                 if preflight_run_id is None and isinstance(runner, (CodexRunner, CodexModelRunner)):
                     readiness_environment = resolve_environment(
@@ -858,9 +878,11 @@ class AgentExecutor:
                         reservation.run_id,
                         ttl_seconds=self.config.runtime.lock_ttl_seconds,
                         timeout_seconds=self.config.runtime.lock_timeout_seconds,
-                        cancel_check=lambda: self._cancel_requested(reservation.run_id),
+                        cancel_check=check_queue,
                     )
                     async with git_admin_lease:
+                        # 加锁线程返回前可能刚好进入更新等待期。
+                        check_queue()
                         preparing = await asyncio.to_thread(
                             self.store.mark_agent_run_preparing,
                             reservation.run_id,
@@ -1269,6 +1291,11 @@ class AgentExecutor:
                 if lease.lost:
                     result.status = "failed"
                     result.error = "运行期间写资源租约丢失，结果不再视为可信"
+        except RunDeferredForUpdate:
+            # 所有租约已在上下文退出时释放，标记队列后跳过终态写入与重试计数。
+            if await asyncio.to_thread(self.store.defer_queued_run, reservation.run_id):
+                raise
+            raise AgentExecutionError("运行已取消，无法移交") from None
         except asyncio.CancelledError as exc:
             # 排队和准备阶段也必须留下终态，再继续向父级传播取消，不能转为普通工具错误。
             interruption = exc

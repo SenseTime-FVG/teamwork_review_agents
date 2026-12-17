@@ -632,6 +632,11 @@ class CodexLoginManager:
         session.server = None
         return session.snapshot()
 
+    def has_active_operations(self) -> bool:
+        """更新等待浏览器登录回调，避免中途丢失会话。"""
+
+        return any(session.status == "pending" for session in self._sessions.values())
+
     async def close(self) -> None:
         """服务退出时取消全部未完成登录。"""
 

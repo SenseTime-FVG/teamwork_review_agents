@@ -61,3 +61,18 @@ test("旧版状态兼容正常、暂停及扫描中的展示", () => {
   assert.equal(runtimeHealth({ ...healthy, paused: true }).title, "扫描已暂停");
   assert.equal(runtimeHealth({ ...healthy, running_cycle: true }).title, "正在扫描");
 });
+
+test("后端更新与普通扫描状态分离，预检失败仍显示当前服务可用", () => {
+  // 全局等待数量不使用仓库筛选后的 Agent 个数。
+  const waiting = runtimeHealth({ ...healthy, backend_update: { state: "waiting", pending: 3 } });
+  assert.equal(waiting.sidebarTone, "paused");
+  assert.equal(waiting.sidebarNote, "等待 3 个任务完成");
+  const restarting = runtimeHealth({ ...healthy, backend_update: { state: "restarting" } });
+  assert.equal(restarting.sidebarLabel, "正在自动重启");
+  assert.equal(restarting.sidebarTone, "busy");
+  const failed = runtimeHealth({ ...healthy, backend_update: { state: "failed" } });
+  assert.equal(failed.hasError, false);
+  assert.equal(failed.sidebarTone, "error");
+  assert.equal(failed.sidebarNote, "当前服务继续运行");
+  assert.equal(runtimeHealth({ ...healthy, backend_update: { state: "disabled" } }).sidebarLabel, "后台在线");
+});

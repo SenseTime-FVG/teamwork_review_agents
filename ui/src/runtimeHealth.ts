@@ -8,6 +8,18 @@ export type RuntimeAlert = {
   recovering?: boolean;
 };
 
+// 更新状态单独展示，预检失败时旧版本仍在继续执行审核。
+function updateIndicator(update: RuntimeStatus["backend_update"]) {
+  switch (update?.state) {
+    case "detected": return { label: "检测到后端更新", note: "等待文件写入完成", tone: "paused" };
+    case "checking": return { label: "正在检查后端更新", note: "校验代码与配置", tone: "busy" };
+    case "waiting": return { label: "检测到后端更新", note: `等待 ${update.pending ?? 0} 个任务完成`, tone: "paused" };
+    case "restarting": return { label: "正在自动重启", note: "稍后自动恢复连接", tone: "busy" };
+    case "failed": return { label: "更新检查失败", note: "当前服务继续运行", tone: "error" };
+    default: return null;
+  }
+}
+
 // 后台故障优先于扫描中和暂停，避免进程在线掩盖实际任务已经停止。
 export function runtimeHealth(status: RuntimeStatus) {
   const alerts: RuntimeAlert[] = [];
@@ -36,6 +48,7 @@ export function runtimeHealth(status: RuntimeStatus) {
     messages.add(message);
     alerts.push({ key, message: `${label}：${message}` });
   }
+  const update = updateIndicator(status.backend_update);
   const hasError = alerts.length > 0;
   const title = hasError ? "后台运行异常" : status.paused ? "扫描已暂停" : status.running_cycle ? "正在扫描" : status.dispatching_events ? "Agent 调度进行中" : "服务运行正常";
   const scanner = status.background_tasks?.scanner;
@@ -44,7 +57,9 @@ export function runtimeHealth(status: RuntimeStatus) {
     alerts,
     hasError,
     title,
-    sidebarLabel: hasError ? "后台异常" : status.paused ? "已暂停" : "后台在线",
+    sidebarLabel: update?.label ?? (hasError ? "后台异常" : status.paused ? "已暂停" : "后台在线"),
+    sidebarNote: update?.note,
+    sidebarTone: hasError ? "error" : update?.tone ?? (status.paused ? "paused" : status.running_cycle || status.dispatching_events ? "busy" : ""),
     scanLabel: scanFailed ? "异常" : status.running_cycle ? "进行中" : "已结束",
   };
 }

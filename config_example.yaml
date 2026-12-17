@@ -200,6 +200,8 @@ web:
   # public_url: https://review.example.com
   # 检测 config.yaml 手工变化的周期秒数。
   config_poll_seconds: 2
+  # 本机后端 Python 文件变化且校验通过后，等待活动任务结束再重启。
+  backend_auto_update: true
   # 运行日志在 SQLite 中保留的天数。
   log_retention_days: 30
   # 可选：填写“保存管理员 Token 的宿主机环境变量名”，不是 Token 本身。

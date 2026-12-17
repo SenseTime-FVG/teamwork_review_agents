@@ -787,6 +787,7 @@ class StateStore:
                     END,
                     finished_at = ?
                 WHERE status IN ('queued', 'preparing', 'running')
+                  AND NOT (status = 'queued' AND COALESCE(queue_reason, '') = 'backend_update')
                 """,
                 (now,),
             )
@@ -1740,7 +1741,7 @@ class StateStore:
                 ),
             )
 
-    def release_event_after_service_shutdown(self, event_id: str) -> bool:
+    def release_event_after_service_shutdown(self, event_id: str, *, updating: bool = False) -> bool:
         """服务停止时退回事件，并抵消本轮领取增加的尝试次数。"""
 
         with self.connect() as connection:
@@ -1749,13 +1750,13 @@ class StateStore:
                 UPDATE event_inbox
                 SET status = 'pending',
                     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-                    error = '服务停止中断，事件已重新入队',
+                    error = ?,
                     error_code = NULL, retryable = 1,
                     queue_reason = NULL, unmatched_reason = NULL, updated_at = ?
                 WHERE event_id = ?
                   AND status IN ('processing', 'triggered', 'failed')
                 """,
-                (time.time(), event_id),
+                (None if updating else "服务停止中断，事件已重新入队", time.time(), event_id),
             )
         return cursor.rowcount == 1
 
@@ -2801,7 +2802,7 @@ class StateStore:
             row = connection.execute(
                 """
                 SELECT run_id, root_run_id, parent_run_id, status, attempts,
-                       cancel_source, retryable
+                       cancel_source, retryable, queue_reason
                 FROM agent_runs WHERE idempotency_key = ?
                 """,
                 (idempotency_key,),
@@ -2848,6 +2849,8 @@ class StateStore:
                 connection.commit()
                 return RunReservation(proposed_run_id, root, parent_run_id, 1)
 
+            # 自动更新仅交还未开始的根任务，重新领取时沿用运行 ID 和本轮次数。
+            deferred = row["status"] == "queued" and row["queue_reason"] == "backend_update"
             service_interrupted = (
                 row["status"] == "cancelled"
                 and row["cancel_source"] == CANCEL_SOURCE_SERVICE_SHUTDOWN
@@ -2857,12 +2860,12 @@ class StateStore:
                 and row["retryable"]
                 and row["attempts"] < max_attempts
             )
-            if not service_interrupted and not retryable_failure:
+            if not (deferred or service_interrupted or retryable_failure):
                 connection.rollback()
                 return None
             attempts = (
                 int(row["attempts"])
-                if service_interrupted
+                if service_interrupted or deferred
                 else int(row["attempts"]) + 1
             )
             connection.execute(
@@ -3037,6 +3040,38 @@ class StateStore:
             )
             connection.commit()
         return cursor.rowcount == 1, None
+
+    def defer_queued_run(self, run_id: str) -> bool:
+        """只移交尚未准备工作区的根任务，管理员取消始终优先。"""
+
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """UPDATE agent_runs SET queue_reason = 'backend_update', concurrency_acquired = 0
+                   WHERE run_id = ? AND parent_run_id IS NULL AND status = 'queued'
+                     AND cancel_requested = 0""", (run_id,),
+            )
+            return cursor.rowcount == 1
+
+    def deferred_schedules(self) -> list[dict[str, str]]:
+        """只取已到期且尚未启动的定时任务，不重放整个周期。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT run_id, agent_name, trigger_context, idempotency_key FROM agent_runs
+                   WHERE trigger_source = 'schedule' AND status = 'queued'
+                     AND queue_reason = 'backend_update' ORDER BY started_at"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_active_count(self) -> int:
+        """统计全局未结束的 Agent，包含跨进程子任务，排除安全交还的排队记录。"""
+
+        with self.connect() as connection:
+            return connection.execute(
+                """SELECT COUNT(*) FROM agent_runs
+                   WHERE status IN ('preparing', 'running')
+                      OR (status = 'queued' AND COALESCE(queue_reason, '') <> 'backend_update')"""
+            ).fetchone()[0]
 
     def set_agent_run_queue_reason(
         self,

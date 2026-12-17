@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from .config import AppConfig, RepositoryConfig, RuleConfig, ScheduledRuleConfig
 from .environment import resolve_provider_token
@@ -19,7 +19,7 @@ from .events import (
     detect_first_seen_events,
     detect_target_branch_event,
 )
-from .executor import AgentExecutor
+from .executor import AgentExecutor, RunDeferredForUpdate
 from .disk_space import is_disk_full_error, preflight_disk_paths, probe_disk_space
 from .models import (
     AgentResult,
@@ -198,13 +198,19 @@ def plan_rule_invocations(
 class Orchestrator:
     """单服务编排器；跨进程一致性由 SQLite 负责。"""
 
-    def __init__(self, config: AppConfig, *, recover_interrupted: bool = True) -> None:
+    def __init__(
+        self, config: AppConfig, *, recover_interrupted: bool = True,
+        update_pending: Callable[[], bool] | None = None,
+    ) -> None:
         self.config = config
         self.store = StateStore(config.database.path)
         self.store.initialize()
         if recover_interrupted:
             self.store.recover_interrupted_work()
         self.executor = AgentExecutor(config, self.store)
+        # 旧配置的编排器也必须看到同一服务的更新状态。
+        self.update_pending = update_pending or (lambda: False)
+        self.executor.update_pending = self.update_pending
         self.preflight = PreflightExecutor(config, self.store)
         self._shutdown_requested = False
         self._disk_errors_migrated = False
@@ -718,6 +724,8 @@ class Orchestrator:
             results,
             strict=True,
         ):
+            if isinstance(result, RunDeferredForUpdate):
+                continue
             if isinstance(result, BaseException):
                 summary.errors.append(
                     f"定时规则 {rule.name} 执行 {repository_id} / "
@@ -851,6 +859,10 @@ class Orchestrator:
             )
 
         for batch_events in ordered_batches:
+            # 未领取的批次留在收件箱，已领取的批次继续结算各自的运行。
+            if self.update_pending():
+                return None
+            deferred_event_ids: set[str] = set()
             service_interrupted = False
             retry_deferred = False
             claimed_events: list[ChangeEvent] = []
@@ -1116,6 +1128,9 @@ class Orchestrator:
                             event.id for event in invocation.events
                         )
                         continue
+                    if isinstance(result, RunDeferredForUpdate):
+                        deferred_event_ids.update(event.id for event in invocation.events)
+                        continue
                     if isinstance(result, BaseException):
                         error = str(result)
                         failure_retryable = bool(getattr(result, "retryable", True))
@@ -1144,6 +1159,11 @@ class Orchestrator:
                     continue
                 if event.id in disk_wait_event_ids:
                     # CI 执行器已原子挂起事件，不能再覆盖为成功或普通失败。
+                    continue
+                if event.id in deferred_event_ids and event.id not in administrator_cancelled_event_ids:
+                    await asyncio.to_thread(
+                        self.store.release_event_after_service_shutdown, event.id, updating=True,
+                    )
                     continue
                 if event.id in service_interrupted_event_ids:
                     await asyncio.to_thread(
@@ -1261,6 +1281,9 @@ class Orchestrator:
         retry_after: dict[tuple[str, int], float] = {}
         loop = asyncio.get_running_loop()
         while not self._shutdown_requested:
+            # 等待在途批次正常结束，不能调用会取消整棵任务树的 request_shutdown。
+            if self.update_pending():
+                stop_scheduling = True
             await self._check_disk_waits()
             resources = []
             if not stop_scheduling:
@@ -1274,6 +1297,9 @@ class Orchestrator:
                     retry_after.pop(resource, None)
             now = loop.time()
             for resource in resources:
+                if self.update_pending():
+                    stop_scheduling = True
+                    break
                 if resource in active:
                     waiting_events = await asyncio.to_thread(
                         self.store.pending_events_for_resource,
