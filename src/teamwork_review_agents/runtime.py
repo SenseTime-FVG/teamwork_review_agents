@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from typing import Any
 
 from .config import ScheduledRuleConfig
+from .executor import RunDeferredForUpdate
+from .models import ScheduledRunContext
 from .curl_runtime import CurlRuntimeManager
 from .repository_migration import has_pending_repository_migration
 from .config_manager import ConfigManager
@@ -36,7 +38,12 @@ class BackgroundRuntime:
         self.store.recover_interrupted_work()
         self.workspace_cleanup = WorkspaceCleanupManager(lambda: manager.config, self.store)
         self.preflight_logs = PreflightLogWorker(lambda: manager.config, self.store)
-        self.workspace_cleanup.maintenance_check = lambda: self.repository_migrating
+        self.draining = False
+        self.update_handoff = False
+        self.restarting = False
+        self.backend_update: dict[str, Any] = {"state": "idle"}
+        self._resume_deferred = True
+        self.workspace_cleanup.maintenance_check = lambda: self.repository_migrating or self.draining
         self._stop_event = asyncio.Event()
         self._scan_wake_event = asyncio.Event()
         self._dispatch_event = asyncio.Event()
@@ -50,10 +57,7 @@ class BackgroundRuntime:
         self._status_read_error: str | None = None
         self._scheduled_occurrence_tasks: set[asyncio.Task[None]] = set()
         self._schedule_deadlines: dict[str, tuple[str, float]] = {}
-        self._orchestrator = Orchestrator(
-            manager.config,
-            recover_interrupted=False,
-        )
+        self._orchestrator = self._new_orchestrator()
         self._active_orchestrators: set[Orchestrator] = set()
         self._revision = manager.config.revision
         self.repository_migrating = False
@@ -74,6 +78,55 @@ class BackgroundRuntime:
         self.last_schedule_finished_at: float | None = None
         self.last_schedule_summary: dict[str, Any] | None = None
         self.last_schedule_error: str | None = None
+
+    def _new_orchestrator(self) -> Orchestrator:
+        """不同配置快照、定时周期共用服务的分发开关。"""
+
+        return Orchestrator(
+            self.manager.config, recover_interrupted=False, update_pending=lambda: self.draining,
+        )
+
+    def set_draining(self, value: bool) -> None:
+        """暂停领取与用户的暂停扫描相互独立，撤销更新后唤醒待办。"""
+
+        if self.draining == value:
+            return
+        self.draining = value
+        if not value:
+            self.restarting = False
+            self._resume_deferred = True
+            self._dispatch_event.set()
+            self.notify_config_changed()
+
+    def pending_operations(self, active_runs: int = 0) -> int:
+        """活动批次还需写入终态，不能仅凭模型退出就重启。"""
+
+        # 调度批次和内部 Agent 可能重叠，扫描、仓库维护等独立操作另计。
+        batches = int(self.dispatching_events) + sum(
+            not task.done() for task in self._scheduled_occurrence_tasks
+        )
+        return max(active_runs, batches) + sum((
+            self.running_cycle, self.repository_migrating, self.workspace_cleanup.running,
+            self.preflight_logs.running, self.curl_runtime.snapshot()["status"] == "preparing",
+        ))
+
+    def save_update_state(self) -> None:
+        """保留用户的暂停选择和定时周期到期点，避免长任务等待期间漏掉周期。"""
+
+        self.store.set_service_state("backend_update", {
+            "paused": self.paused, "deadlines": self._schedule_deadlines,
+        })
+
+    def restore_update_state(self) -> None:
+        """仅自动交接读取上一个实例的计划，手动启动仍使用原有语义。"""
+
+        state = self.store.get_service_state("backend_update") or {}
+        self.paused = bool(state.get("paused"))
+        self._schedule_deadlines = {
+            name: (signature, deadline)
+            for name, (signature, deadline) in state.get("deadlines", {}).items()
+        }
+        self._dispatch_event.set()
 
     async def start(self) -> None:
         """启动扫描、Agent 调度与独立维护循环。"""
@@ -114,7 +167,8 @@ class BackgroundRuntime:
             self._orchestrator,
             *self._active_orchestrators,
         }
-        if orchestrators:
+        # 自动交接已经等到在途工作完成，不能把保留的排队运行标记为取消。
+        if orchestrators and not self.update_handoff:
             await asyncio.gather(
                 *(orchestrator.request_shutdown() for orchestrator in orchestrators)
             )
@@ -299,10 +353,7 @@ class BackgroundRuntime:
         config = self.manager.config
         if config.revision != self._revision:
             self.curl_runtime.start()
-            self._orchestrator = Orchestrator(
-                config,
-                recover_interrupted=False,
-            )
+            self._orchestrator = self._new_orchestrator()
             self._revision = config.revision
             self.workspace_cleanup.notify_config_changed()
 
@@ -388,6 +439,7 @@ class BackgroundRuntime:
             "last_schedule_summary": self.last_schedule_summary,
             "last_schedule_error": self.last_schedule_error,
             "status_error": self.status_error or read_error,
+            "backend_update": self.backend_update,
             "stats_available": read_error is None,
             "background_tasks": background_tasks,
             "scheduled_rules": [
@@ -411,6 +463,8 @@ class BackgroundRuntime:
         """执行一次扫描并持久化事件，不等待 Agent 执行。"""
 
         await self._repository_ready.wait()
+        if self.draining:
+            return
         self.running_cycle = True
         self.last_started_at = time.time()
         try:
@@ -444,6 +498,8 @@ class BackgroundRuntime:
         if self._stop_event.is_set():
             return
         await self._repository_ready.wait()
+        if self.draining:
+            return
         self.dispatching_events = True
         self.last_dispatch_started_at = time.time()
         try:
@@ -479,7 +535,7 @@ class BackgroundRuntime:
         """附件在独立循环发布，故障由同一监督机制显示到 Dashboard。"""
 
         await self.preflight_logs.run(
-            self._stop_event, lambda: self.repository_migrating,
+            self._stop_event, lambda: self.repository_migrating or self.draining,
             lambda: self._clear_worker_failure("ci_logs"),
         )
 
@@ -492,7 +548,7 @@ class BackgroundRuntime:
             self._reload_config()
             if self._stop_event.is_set():
                 break
-            if self.paused:
+            if self.paused or self.draining:
                 self._persist_status()
                 try:
                     await asyncio.wait_for(
@@ -578,6 +634,37 @@ class BackgroundRuntime:
         self._scheduled_occurrence_tasks.add(task)
         task.add_done_callback(self._scheduled_occurrence_tasks.discard)
 
+    async def _resume_schedule(self, row: dict[str, str]) -> None:
+        """只接续本次更新移交的定时根运行，不重复触发已完成的同周期任务。"""
+
+        orchestrator = self._new_orchestrator()
+        self._active_orchestrators.add(orchestrator)
+        try:
+            context = ScheduledRunContext.model_validate_json(row["trigger_context"])
+            rule = next((item for item in orchestrator.config.scheduled_rules if item.name == context.rule_name), None)
+            repository = orchestrator.config.repository_map().get(context.repository_id)
+            if (
+                not rule or not rule.enabled or row["agent_name"] not in rule.agents
+                or not repository or not repository.enabled
+                or (rule.repositories and context.repository_id not in rule.repositories)
+            ):
+                await asyncio.to_thread(self.store.request_cancel_run, row["run_id"])
+                return
+            await self.curl_runtime.wait()
+            if self._stop_event.is_set():
+                return
+            await orchestrator.executor.execute(
+                agent_name=row["agent_name"], schedule=context, rule_name=rule.name,
+                inherit_workspace=rule.inherit_workspace, idempotency_key=row["idempotency_key"],
+            )
+        except RunDeferredForUpdate:
+            # 刚恢复时又有下一次更新，由下一版继续接手。
+            pass
+        except Exception as exc:
+            self.last_schedule_error = self._failure_message(exc)
+        finally:
+            self._active_orchestrators.discard(orchestrator)
+
     async def _schedule_loop(self) -> None:
         """计算固定间隔与 Cron 到期点，并为每个周期独立创建任务。"""
 
@@ -586,8 +673,14 @@ class BackgroundRuntime:
             self._reload_config()
             if self._stop_event.is_set():
                 break
-            if self.paused:
-                self._schedule_deadlines.clear()
+            if self._resume_deferred and not self.draining:
+                # 已领取的定时运行与手动事件一样，即使暂停扫描仍需接续。
+                for row in self.store.deferred_schedules():
+                    self._track_scheduled_occurrence(asyncio.create_task(self._resume_schedule(row)))
+                self._resume_deferred = False
+            if self.paused or self.draining:
+                if self.paused:
+                    self._schedule_deadlines.clear()
                 try:
                     await asyncio.wait_for(
                         self._schedule_wake_event.wait(),
@@ -621,10 +714,7 @@ class BackgroundRuntime:
                 while deadline <= now and not self._stop_event.is_set():
                     # 每个周期持有独立编排器与配置快照，避免上一周期或热加载
                     # 改变下一周期的执行上下文；并发额度和写锁仍由 SQLite 统一约束。
-                    orchestrator = Orchestrator(
-                        self.manager.config,
-                        recover_interrupted=False,
-                    )
+                    orchestrator = self._new_orchestrator()
                     task = asyncio.create_task(
                         self._run_scheduled_occurrence(
                             orchestrator,

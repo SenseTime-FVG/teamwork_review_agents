@@ -352,6 +352,8 @@ class WebConfig(BaseModel):
     admin_token_env: str | None = None
     public_url: str | None = None
     config_poll_seconds: PositiveInt = 2
+    # 仅常驻进程检测已部署的后端源码，单次扫描不启动监听。
+    backend_auto_update: bool = True
     log_retention_days: PositiveInt = 30
 
     @field_validator("public_url")

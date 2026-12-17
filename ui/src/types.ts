@@ -458,6 +458,12 @@ export type RuntimeStatus = {
   // 保存版本可能比调度器已应用的 config_revision 领先一个周期。
   saved_config_revision?: string;
   ui_version?: string | null;
+  // 空闲交接从全局状态读取，不跟随仓库筛选。
+  backend_update?: {
+    state: "idle" | "disabled" | "detected" | "checking" | "waiting" | "restarting" | "failed";
+    pending?: number;
+    error?: string | null;
+  };
   repository_id?: string | null;
   repository_last_scan_completed_at?: string | null;
   paused: boolean;

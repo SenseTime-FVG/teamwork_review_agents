@@ -367,6 +367,18 @@ def create_app(
     app.state.model_provider_credentials = model_provider_credentials
     active_api_writes = 0
 
+    def pending_operations(active_runs: int = 0) -> int:
+        """在同一事件循环内检查写请求与从请求中独立出去的长任务。"""
+
+        return runtime.pending_operations(active_runs) + active_api_writes + sum(
+            owner.has_active_operations() for owner in (
+                repository_initialization_manager, agent_workspace_warmup_manager,
+                manual_preflight_manager, login_manager,
+            )
+        )
+
+    app.state.pending_operations = pending_operations
+
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
         """配置管理员 Token 后保护全部管理 API。"""
@@ -386,6 +398,14 @@ def create_app(
                     return JSONResponse({"detail": "管理员认证失败"}, status_code=401)
         writing = is_api and request.method not in {"GET", "HEAD", "OPTIONS"}
         if writing:
+            # 等待期仍可改配置、取消任务和入队。即将切换时封闭写入口。
+            if runtime.restarting:
+                return JSONResponse(status_code=503, content={"detail": "后台正在自动重启，请稍后重试"})
+            if runtime.draining and request.url.path.endswith((
+                "/workspace/initialize", "/workspace/warmup/start", "/preflight/start",
+                "/codex/login", "/runtime/curl/prepare",
+            )):
+                return JSONResponse(status_code=409, content={"detail": "后台正在等待更新，请稍后启动新任务"})
             active_api_writes += 1
         try:
             return await call_next(request)
@@ -1752,7 +1772,7 @@ def create_app(
             cursor = after_id
             idle_after_terminal = 0
             heartbeat_ticks = 0
-            while True:
+            while not runtime.restarting:
                 logs = await asyncio.to_thread(
                     manager.store.list_preflight_logs,
                     run_id,
@@ -1850,7 +1870,7 @@ def create_app(
             cursor = after_id
             idle_after_terminal = 0
             heartbeat_ticks = 0
-            while True:
+            while not runtime.restarting:
                 logs = await asyncio.to_thread(
                     manager.store.list_run_logs,
                     run_id,

@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
+import os
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -13,6 +15,7 @@ from typing import Any, Callable
 
 import uvicorn
 
+from .backend_update import BackendUpdater, PACKAGE, fresh_python, source_version
 from .config import load_config, validate_runtime_files
 from .orchestrator import Orchestrator
 from .process_manager import (
@@ -28,6 +31,8 @@ from .webapp import create_app
 
 
 DEFAULT_CONFIG_PATH = Path("config.yaml")
+# 仅供同一进程内的服务循环向持锁入口交接，不能作为普通退出码返回。
+_UPDATE_READY = 75
 
 
 def _configure_standard_streams(*streams: Any) -> None:
@@ -69,6 +74,7 @@ def add_server_arguments(
     parser.add_argument("--port", type=int, help="覆盖配置中的监听端口")
     if include_managed_child:
         parser.add_argument("--managed-child", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--after-update", action="store_true", help=argparse.SUPPRESS)
 
 
 def _positive_timeout(value: str) -> float:
@@ -152,6 +158,7 @@ async def _serve(
     port_override: int | None,
     *,
     stop_check: Callable[[], bool] | None = None,
+    after_update: bool = False,
 ) -> int:
     config_path = resolve_config_path(config_path)
     config = load_config(config_path)
@@ -169,6 +176,8 @@ async def _serve(
         print("配置错误：监听非本机地址时必须配置 web.admin_token_env")
         return 2
     app = create_app(config_path)
+    if after_update:
+        app.state.runtime.restore_update_state()
     server = uvicorn.Server(
         uvicorn.Config(app, host=host, port=port, log_level="info")
     )
@@ -187,6 +196,8 @@ async def _serve(
 
     address_reporter = asyncio.create_task(report_access_when_ready(), name="teamwork-service-address-reporter")
     watcher: asyncio.Task[None] | None = None
+    update_task: asyncio.Task[None] | None = None
+    update_ready = False
     if stop_check is not None:
 
         async def watch_stop_request() -> None:
@@ -202,9 +213,37 @@ async def _serve(
             watch_stop_request(),
             name="teamwork-service-stop-watcher",
         )
+
+        async def watch_updates() -> None:
+            """常驻服务持有单实例租约后才启动监听，显式停止优先。"""
+
+            nonlocal update_ready
+            runtime = app.state.runtime
+            try:
+                baseline = await asyncio.to_thread(source_version, PACKAGE)
+            except OSError:
+                # 启动时恰逢原子部署，恢复读取后先完整校验磁盘版本。
+                baseline = ""
+            logging.getLogger("uvicorn.error").info(
+                "后端自动更新%s，当前源码版本 %s",
+                "已开启" if runtime.manager.config.web.backend_auto_update else "已关闭",
+                baseline[:10] or "待读取",
+            )
+            updater = BackendUpdater(runtime, app.state.pending_operations, host, port, baseline)
+            await updater.watch()
+            if not server.should_exit and not stop_check():
+                update_ready = True
+                app.state.runtime.update_handoff = True
+                server.should_exit = True
+
+        update_task = asyncio.create_task(watch_updates(), name="teamwork-backend-update")
     try:
         await server.serve()
     finally:
+        if update_task is not None:
+            update_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await update_task
         address_reporter.cancel()
         with suppress(asyncio.CancelledError):
             await address_reporter
@@ -212,7 +251,7 @@ async def _serve(
             watcher.cancel()
             with suppress(asyncio.CancelledError):
                 await watcher
-    return 0
+    return _UPDATE_READY if update_ready else 0
 
 
 def _server_settings(
@@ -246,6 +285,7 @@ def _run_server(
     port_override: int | None,
     *,
     detached: bool,
+    after_update: bool = False,
 ) -> int:
     """申请单实例锁并在当前进程运行服务。"""
 
@@ -264,14 +304,31 @@ def _run_server(
         return 3
     with lease:
         try:
-            return asyncio.run(
+            result = asyncio.run(
                 _serve(
                     resolved,
                     host,
                     port,
                     stop_check=lease.stop_requested,
+                    after_update=after_update,
                 )
             )
+            if result != _UPDATE_READY or lease.stop_requested():
+                return 0 if result == _UPDATE_READY else result
+            # Uvicorn 已关闭监听和日志流。沿用原解释器、配置与实际端口，不递归调用 restart。
+            command = [
+                *fresh_python(), "-m", "teamwork_review_agents", "run", "-c", str(resolved),
+                "--host", host, "--port", str(port), "--after-update",
+            ]
+            if detached:
+                command.append("--managed-child")
+            sys.stdout.flush()
+            sys.stderr.flush()
+            # POSIX 的锁描述符在 exec 时自动关闭。Windows 需要先交还文件锁。
+            if os.name == "nt":
+                lease.release()
+            os.execv(sys.executable, command)
+            raise RuntimeError("服务进程替换失败")
         except KeyboardInterrupt:
             # 终端 Ctrl+C 与服务管理命令发出的停止请求都视为正常停机。
             return 0
@@ -307,6 +364,7 @@ def main() -> None:
                 args.host,
                 args.port,
                 detached=bool(args.managed_child),
+                after_update=args.after_update,
             )
         )
     if args.command == "start":

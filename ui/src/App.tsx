@@ -367,6 +367,7 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
       host: "127.0.0.1",
       port: 8080,
       config_poll_seconds: 2,
+      backend_auto_update: true,
       log_retention_days: 30,
       ...(value.web ?? {}),
     },
@@ -2644,6 +2645,10 @@ function GlobalEnvironment(props: {
           <Field label="端口" type="number" value={Number(props.document.web.port)} onChange={(value) => patchSection("web", "port", Number(value))} />
           <Field label="对外访问地址（可选）" value={String(props.document.web.public_url ?? "")} onChange={(value) => patchSection("web", "public_url", value.trim() || null)} placeholder="https://review.example.com" help="用于 GitHub / GitLab 本地 CI 的详情链接，不含 Token。留空按监听配置推导；通配监听仅在局域网地址唯一时生成。反向代理、多网卡或命令行覆盖端口时请填写实际访问地址。" />
           <Field label="管理员 Token 环境变量" value={String(props.document.web.admin_token_env ?? "")} onChange={(value) => patchSection("web", "admin_token_env", value || undefined)} help="非本机监听时必填" />
+        </div>
+        <div className="toggle-grid">
+          <Toggle label="后端自动更新" checked={props.document.web.backend_auto_update !== false} onChange={(value) => patchSection("web", "backend_auto_update", value)} />
+          <small>每 5 秒检测本机 Python 代码。文件稳定 10 秒且检查通过后，等待当前任务完成再自动重启，排队任务由新版接续。</small>
         </div>
         <div className="toggle-grid">
           <Toggle label="首次建立快照时额外记录 discovered" checked={Boolean(props.document.scanner.emit_initial_events)} onChange={(value) => patchSection("scanner", "emit_initial_events", value)} />
@@ -8492,6 +8497,7 @@ function StatusPill({ value }: { value: string }) {
 function queueReasonLabel(reason?: string | null): string | null {
   if (!reason) return null;
   const labels: Record<string, string> = {
+    backend_update: "等待后端更新完成",
     global_concurrency: "等待全局并发槽",
     runtime_concurrency: "等待运行时 Agent 并发槽",
     agent_concurrency: "等待此 Agent 并发槽",
@@ -10976,6 +10982,7 @@ export default function App() {
     { id: "rules", label: "触发规则", mark: "07" },
     { id: "runs", label: "运行与日志", mark: "08" },
   ], []);
+  const health = runtimeHealth(status);
   const configurableTab = (
     tab === "environment"
     || tab === "skills"
@@ -10988,7 +10995,14 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark">TR</div><div><strong>Teamwork</strong><span>Review Agents</span></div></div>
         <nav>{tabs.map((item) => <button key={item.id} className={tab === item.id ? "active" : ""} onClick={() => selectTab(item.id)}><span>{item.mark}</span>{item.label}</button>)}</nav>
-        <div className="sidebar-footer"><span className={`service-dot ${runtimeHealth(status).hasError ? "error" : status.paused ? "paused" : status.running_cycle || status.dispatching_events ? "busy" : ""}`} /><div><strong>{runtimeHealth(status).sidebarLabel}</strong><small>rev {shortRevision(revision || status.config_revision)}</small></div></div>
+        <div className="sidebar-footer" role="status" title={status.backend_update?.error || health.sidebarNote || health.title}>
+          <span className={`service-dot ${health.sidebarTone}`} />
+          <div>
+            <strong>{health.sidebarLabel}</strong>
+            {health.sidebarNote && <small>{health.sidebarNote}</small>}
+            <small>rev {shortRevision(revision || status.config_revision)}</small>
+          </div>
+        </div>
       </aside>
       <main className="main" ref={detail.mainRef}>
         <header className={detail.backButton ? "topbar has-detail" : "topbar"}>
