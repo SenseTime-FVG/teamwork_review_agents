@@ -6,7 +6,7 @@
 
 | 文档 | 用途 | 关联代码/模块 | 更新触发条件 |
 | --- | --- | --- | --- |
-| [后端自动更新](design-backend-auto-update.md) | 服务预检、空闲交接与队列恢复 | 常驻服务、调度、执行和侧栏 | 后端更新策略变化，见[实施计划](implementation-plan-backend-auto-update.md) |
+| [后端自动更新](design-backend-auto-update.md) | Git 提交检测、源码检查、空闲交接与队列恢复 | 常驻服务、调度、执行和侧栏 | 后端更新策略变化，见[实施计划](implementation-plan-backend-auto-update.md) |
 | [浏览器自动更新](design-browser-updates.md) | 页面更新、跨浏览器同步与草稿保护 | 构建、管理 API 与前端 | 版本或冲突处理变化，见[实施方案](implementation-plan-browser-updates.md) |
 | [`README.md`](../README.md) | 项目入口、安装、核心能力和常用配置 | CLI、运行时、管理界面 | 首次使用流程、公开命令、主要能力或安全边界变化 |
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 本地开发、验证和贡献约定 | 开发依赖、测试、前端构建 | 开发命令、验证要求或目录职责变化 |

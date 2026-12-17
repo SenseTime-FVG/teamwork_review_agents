@@ -460,7 +460,7 @@ export type RuntimeStatus = {
   ui_version?: string | null;
   // 空闲交接从全局状态读取，不跟随仓库筛选。
   backend_update?: {
-    state: "idle" | "disabled" | "detected" | "checking" | "waiting" | "restarting" | "failed";
+    state: "idle" | "disabled" | "detected" | "dirty" | "unavailable" | "checking" | "waiting" | "restarting" | "failed";
     pending?: number;
     error?: string | null;
   };

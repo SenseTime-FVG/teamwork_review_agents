@@ -222,10 +222,10 @@ async def _serve(
             try:
                 baseline = await asyncio.to_thread(source_version, PACKAGE)
             except OSError:
-                # 启动时恰逢原子部署，恢复读取后先完整校验磁盘版本。
+                # 无 Git 时保持当前服务，恢复读取后再建立提交基准。
                 baseline = ""
             logging.getLogger("uvicorn.error").info(
-                "后端自动更新%s，当前源码版本 %s",
+                "后端自动更新%s，当前 Git 源码版本 %s",
                 "已开启" if runtime.manager.config.web.backend_auto_update else "已关闭",
                 baseline[:10] or "待读取",
             )
