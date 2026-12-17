@@ -12,6 +12,9 @@ export type RuntimeAlert = {
 function updateIndicator(update: RuntimeStatus["backend_update"]) {
   switch (update?.state) {
     case "detected": return { label: "检测到后端更新", note: "等待文件写入完成", tone: "paused" };
+    // 等待本地源码就绪期间，旧版仍正常扫描和调度。
+    case "dirty": return { label: "后端更新待处理", note: "有未提交的 Python 改动", tone: "paused" };
+    case "unavailable": return { label: "自动更新不可用", note: "无法读取 Git 源码版本", tone: "paused" };
     case "checking": return { label: "正在检查后端更新", note: "校验代码与配置", tone: "busy" };
     case "waiting": return { label: "检测到后端更新", note: `等待 ${update.pending ?? 0} 个任务完成`, tone: "paused" };
     case "restarting": return { label: "正在自动重启", note: "稍后自动恢复连接", tone: "busy" };

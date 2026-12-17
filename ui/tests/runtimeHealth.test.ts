@@ -76,3 +76,15 @@ test("后端更新与普通扫描状态分离，预检失败仍显示当前服�
   assert.equal(failed.sidebarNote, "当前服务继续运行");
   assert.equal(runtimeHealth({ ...healthy, backend_update: { state: "disabled" } }).sidebarLabel, "后台在线");
 });
+
+test("源码待提交或 Git 不可用时，侧栏解释更新原因并保留运行状态", () => {
+  // 更新条件未满足不会导致扫描或调度失败。
+  const dirty = runtimeHealth({ ...healthy, backend_update: { state: "dirty" } });
+  assert.equal(dirty.sidebarLabel, "后端更新待处理");
+  assert.equal(dirty.sidebarNote, "有未提交的 Python 改动");
+  assert.equal(dirty.hasError, false);
+  const unavailable = runtimeHealth({ ...healthy, backend_update: { state: "unavailable" } });
+  assert.equal(unavailable.sidebarLabel, "自动更新不可用");
+  assert.equal(unavailable.sidebarNote, "无法读取 Git 源码版本");
+  assert.equal(unavailable.title, "服务运行正常");
+});

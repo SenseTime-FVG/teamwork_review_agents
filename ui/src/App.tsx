@@ -2648,7 +2648,7 @@ function GlobalEnvironment(props: {
         </div>
         <div className="toggle-grid">
           <Toggle label="后端自动更新" checked={props.document.web.backend_auto_update !== false} onChange={(value) => patchSection("web", "backend_auto_update", value)} />
-          <small>每 5 秒检测本机 Python 代码。文件稳定 10 秒且检查通过后，等待当前任务完成再自动重启，排队任务由新版接续。</small>
+          <small>每 5 秒检查本地 Git 提交。提交或拉取新版后端代码后，确认没有未提交的 Python 改动，校验通过并等当前任务结束后自动重启。</small>
         </div>
         <div className="toggle-grid">
           <Toggle label="首次建立快照时额外记录 discovered" checked={Boolean(props.document.scanner.emit_initial_events)} onChange={(value) => patchSection("scanner", "emit_initial_events", value)} />

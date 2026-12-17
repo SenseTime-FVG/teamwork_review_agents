@@ -25,27 +25,73 @@ from teamwork_review_agents.webapp import create_app
 from test_process_manager import _unused_port, _write_config
 
 
-def test_version_tracks_python_only(tmp_path):
-    """同秒等长写入、改名、新增和删除均可靠识别。"""
+def _git(root: Path, *args: str) -> None:
+    """测试仅操作临时仓库，提交身份和签名选项不写入用户配置。"""
 
-    source = tmp_path / "runner.py"
-    source.write_text("x=1")
-    first = update.source_version(tmp_path)
-    (tmp_path / "web").mkdir()
-    (tmp_path / "web" / "a.py").touch()
+    # 从 Git 钩子中运行测试时，也不能让临时提交写入调用者的仓库。
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    subprocess.run(
+        [
+            "git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "-c", "commit.gpgSign=false", "-c", "core.hooksPath=disabled-hooks", *args,
+        ],
+        cwd=root, env=env, check=True, capture_output=True,
+    )
+
+
+def _commit(root: Path, *paths: str) -> None:
+    """只提交测试指定的路径，避免混入临时数据库和配置。"""
+
+    _git(root, "add", "-A", "--", *paths)
+    _git(root, "commit", "-qm", "测试提交")
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    """模拟服务包位于 Git 仓库子目录，其他目录的改动不影响判定。"""
+
+    _git(tmp_path, "init", "-q")
+    package = tmp_path / "src" / "service"
+    package.mkdir(parents=True)
+    path = package / "backend.py"
+    path.write_text("x=1")
+    _commit(package, ".")
+    monkeypatch.setattr(update, "PACKAGE", package)
+    return path
+
+
+def test_version_tracks_committed_package_python_only(tmp_path, source):
+    """只有提交后的服务包 Python 文件增删、改名和内容变化才改变版本。"""
+
+    package = source.parent
+    first = update.source_version(package)
+    (package / "web").mkdir()
+    (package / "web" / "a.py").touch()
     (tmp_path / "config.yaml").touch()
-    source.touch()
-    assert update.source_version(tmp_path) == first
+    (tmp_path / "test.py").touch()
+    (tmp_path / "README.md").touch()
+    assert update.source_is_clean(package)
+    _commit(tmp_path, "src", "config.yaml", "test.py", "README.md")
+    assert update.source_version(package) == first
     source.write_text("x=2")
-    second = update.source_version(tmp_path)
-    assert first != second
-    other = tmp_path / "new.py"
+    assert update.source_version(package) == first
+    assert not update.source_is_clean(package)
+    _git(package, "add", ".")
+    assert update.source_version(package) == first
+    assert not update.source_is_clean(package)
+    _commit(package, ".")
+    second = update.source_version(package)
+    assert second != first and update.source_is_clean(package)
+    other = package / "new.py"
     source.rename(other)
-    assert update.source_version(tmp_path) != second
+    _commit(package, ".")
+    assert update.source_version(package) != second
     source.write_text("x=1")
-    assert update.source_version(tmp_path) != first
+    _commit(package, ".")
+    assert update.source_version(package) != first
     other.unlink()
-    assert update.source_version(tmp_path) == first
+    _commit(package, ".")
+    assert update.source_version(package) == first
 
 
 @pytest.fixture
@@ -55,13 +101,52 @@ def runtime(tmp_path):
     return BackgroundRuntime(ConfigManager(_write_config(tmp_path, 8899)))
 
 
-async def test_coalesce_wait_revalidate_and_handoff(runtime, monkeypatch, tmp_path):
-    """等待长任务期间多次变更只交接最终通过检查的版本。"""
+def _watcher(runtime, baseline):
+    """使用真实调度计数，隔离外部服务调用。"""
 
-    source = tmp_path / "backend.py"
-    source.write_text("x=1")
-    monkeypatch.setattr(update, "PACKAGE", tmp_path)
-    watcher = update.BackendUpdater(runtime, runtime.pending_operations, "localhost", 8899, "old")
+    return update.BackendUpdater(runtime, runtime.pending_operations, "localhost", 8899, baseline)
+
+
+async def test_edit_and_stage_never_start_update(runtime, source, monkeypatch):
+    """即便长时间停笔或完成暂存，提交前也不进入预检和等待。"""
+
+    watcher = _watcher(runtime, update.source_version(source.parent))
+
+    async def unexpected(*_):
+        pytest.fail("没有新的后端提交，不应检查工作区中的代码")
+
+    monkeypatch.setattr(update, "check_candidate", unexpected)
+    source.write_text("unfinished(")
+    for _ in range(3):
+        assert not await watcher.tick()
+    _git(source.parent, "add", ".")
+    (source.parent / "new.py").touch()
+    for _ in range(3):
+        assert not await watcher.tick()
+    assert runtime.backend_update["state"] == "idle"
+    assert not runtime.draining and not runtime.restarting
+
+
+@pytest.mark.parametrize("change", ["staged", "modified", "deleted", "untracked", "ignored"])
+async def test_pending_commit_requires_clean_sources(runtime, source, monkeypatch, change):
+    """已有提交也不能带入下一次的未完成改动，清理后无须再提交。"""
+
+    package = source.parent
+    watcher = _watcher(runtime, update.source_version(package))
+    source.write_text("x=2")
+    _commit(package, ".")
+    if change in {"untracked", "ignored"}:
+        extra = package / "nested" / "tmp.py"
+        extra.parent.mkdir()
+        extra.touch()
+        if change == "ignored":
+            (package / ".gitignore").write_text("nested/\n")
+    elif change == "deleted":
+        source.unlink()
+    else:
+        source.write_text("x=3")
+        if change == "staged":
+            _git(package, "add", ".")
     checked = []
 
     async def check(*_):
@@ -69,39 +154,139 @@ async def test_coalesce_wait_revalidate_and_handoff(runtime, monkeypatch, tmp_pa
 
     monkeypatch.setattr(update, "check_candidate", check)
     assert not await watcher.tick()
-    assert not await watcher.tick()
+    assert runtime.backend_update["state"] == "dirty"
     assert not checked and not runtime.draining
+    if change in {"untracked", "ignored"}:
+        extra.unlink()
+    else:
+        _git(package, "restore", "--staged", "--worktree", ".")
+    assert not await watcher.tick()
+    assert runtime.restarting and checked == ["x=2"]
+
+
+async def test_pull_followed_by_docs_commit_still_updates(runtime, source, tmp_path, monkeypatch):
+    """从本地测试仓库拉取后端更新，后续文档提交及前端编辑都不会掩盖新版。"""
+
+    watcher = _watcher(runtime, update.source_version(source.parent))
+    upstream = tmp_path / "upstream"
+    _git(tmp_path, "clone", "-q", "--no-local", ".", "upstream")
+    (upstream / source.relative_to(tmp_path)).write_text("x=2")
+    _commit(upstream, "src")
+    (upstream / "README.md").touch()
+    _commit(upstream, "README.md")
+    _git(tmp_path, "pull", "-q", "--ff-only", str(upstream), "HEAD")
+    (source.parent / "web").mkdir()
+    (source.parent / "web" / "asset.js").touch()
+    (tmp_path / "test.py").touch()
+    checked = []
+
+    async def check(*_):
+        checked.append(source.read_text())
+
+    monkeypatch.setattr(update, "check_candidate", check)
+    assert not await watcher.tick()
+    assert runtime.restarting
+    assert await watcher.tick()
+    assert checked == ["x=2", "x=2"]
+
+
+async def test_edit_before_handoff_reopens_dispatch(runtime, source, monkeypatch):
+    """最终复检已通过，但查询在途任务时发生编辑，也必须放弃切换。"""
+
+    watcher = _watcher(runtime, update.source_version(source.parent))
+    source.write_text("x=2")
+    _commit(source.parent, ".")
+
+    async def check(*_):
+        return None
+
+    def edit_during_query():
+        source.write_text("x=3")
+        return 0
+
+    monkeypatch.setattr(update, "check_candidate", check)
+    assert not await watcher.tick()
+    assert runtime.restarting
+    monkeypatch.setattr(runtime.store, "update_active_count", edit_during_query)
+    assert not await watcher.tick()
+    assert runtime.backend_update["state"] == "dirty"
+    assert not runtime.draining and not runtime.restarting
+
+
+def test_untracked_install_inside_git_directory_is_unavailable(tmp_path, source):
+    """虚拟环境位于 Git 仓库内时，不能把外层仓库的提交当成服务版本。"""
+
+    installed = tmp_path / ".venv" / "site-packages" / "service"
+    installed.mkdir(parents=True)
+    (installed / source.name).write_text(source.read_text())
+    with pytest.raises(update.GitUnavailable):
+        update.source_version(installed)
+
+
+async def test_git_unavailable_does_not_fall_back_to_files(runtime, source, tmp_path, monkeypatch):
+    """无法读取提交时恢复调度，首次获取版本仅用于建立基线。"""
+
+    watcher = _watcher(runtime, "")
+    (tmp_path / ".git").rename(tmp_path / ".saved-git")
+    assert not await watcher.tick()
+    assert runtime.backend_update["state"] == "unavailable"
+    (tmp_path / ".saved-git").rename(tmp_path / ".git")
+    assert not await watcher.tick()
+    assert watcher.baseline == update.source_version(source.parent)
+    assert runtime.backend_update["state"] == "idle"
+
+    async def check(*_):
+        return None
+
+    monkeypatch.setattr(update, "check_candidate", check)
+    source.write_text("x=2")
+    _commit(source.parent, ".")
+    assert not await watcher.tick()
+    assert runtime.restarting
+    monkeypatch.setenv("PATH", "")
+    assert not await watcher.tick()
+    assert runtime.backend_update["state"] == "unavailable"
+    assert not runtime.draining and not runtime.restarting
+
+
+async def test_coalesce_wait_revalidate_and_handoff(runtime, monkeypatch, source):
+    """等待中继续编辑会解除暂停，只交接最终通过检查的版本。"""
+
+    watcher = _watcher(runtime, update.source_version(source.parent))
+    checked = []
+
+    async def check(*_):
+        checked.append(source.read_text())
+
+    monkeypatch.setattr(update, "check_candidate", check)
     runtime.running_cycle = True
-    watcher.changed_at -= 10
+    source.write_text("x=2")
+    _commit(source.parent, ".")
     assert not await watcher.tick()
     assert runtime.backend_update == {"state": "waiting", "pending": 1}
     assert runtime.draining and not runtime.paused
-    source.write_text("x=2")
-    assert not await watcher.tick()
     source.write_text("x=3")
     assert not await watcher.tick()
+    assert not runtime.draining and runtime.backend_update["state"] == "dirty"
+    _commit(source.parent, ".")
     runtime.running_cycle = False
     runtime.pause()
-    watcher.changed_at -= 10
     assert not await watcher.tick()
     assert runtime.restarting
-    assert checked == ["x=1", "x=3"]
+    assert checked == ["x=2", "x=3"]
     assert await watcher.tick()
-    assert checked == ["x=1", "x=3", "x=3"]
+    assert checked == ["x=2", "x=3", "x=3"]
     other = BackgroundRuntime(runtime.manager)
     other.restore_update_state()
     assert other.paused and other._dispatch_event.is_set() and not other.draining
 
 
 @pytest.mark.parametrize("reason", ["disabled", "reverted", "failed", "changed_in_check"])
-async def test_resume_on_invalid_or_cancelled_update(runtime, monkeypatch, tmp_path, reason):
+async def test_resume_on_invalid_or_cancelled_update(runtime, monkeypatch, source, reason):
     """阻塞期间撤回、校验失败及关闭开关均保持旧进程可用。"""
 
-    source = tmp_path / "backend.py"
-    source.write_text("x=1")
-    monkeypatch.setattr(update, "PACKAGE", tmp_path)
-    monkeypatch.setattr(update, "STABLE_SECONDS", 0)
-    watcher = update.BackendUpdater(runtime, lambda _: 1, "localhost", 8899, update.source_version(tmp_path))
+    runtime.running_cycle = True
+    watcher = _watcher(runtime, update.source_version(source.parent))
 
     async def check(*_):
         if source.read_text() == "x=3":
@@ -112,18 +297,21 @@ async def test_resume_on_invalid_or_cancelled_update(runtime, monkeypatch, tmp_p
 
     monkeypatch.setattr(update, "check_candidate", check)
     source.write_text("x=2")
-    assert not await watcher.tick()
+    _commit(source.parent, ".")
     assert not await watcher.tick()
     assert runtime.draining
     if reason == "disabled":
         runtime.manager.config.web.backend_auto_update = False
     else:
         source.write_text("x=1" if reason == "reverted" else "x=3")
+        _commit(source.parent, ".")
     for _ in range(3):
         assert not await watcher.tick()
     assert not runtime.draining and not runtime.restarting
     assert runtime._dispatch_event.is_set()
-    assert runtime.backend_update["state"] == {"disabled": "disabled", "failed": "failed"}.get(reason, "idle")
+    assert runtime.backend_update["state"] == {
+        "disabled": "disabled", "failed": "failed", "changed_in_check": "dirty", "reverted": "idle",
+    }[reason]
 
 
 async def test_active_or_queued_event_survives_update(configured_app_factory, snapshot_factory, monkeypatch):
@@ -219,19 +407,18 @@ async def test_child_allowed_and_scheduled_root_resumed(configured_app_factory, 
     assert calls[0]["schedule"].scheduled_at.timestamp() == 100
 
 
-async def test_last_check_failure_reopens_dispatch(runtime, tmp_path, monkeypatch):
+async def test_last_check_failure_reopens_dispatch(runtime, source, monkeypatch):
     """空闲后依赖失效时解除写保护和暂停状态，保留旧进程。"""
 
-    monkeypatch.setattr(update, "PACKAGE", tmp_path)
-    monkeypatch.setattr(update, "STABLE_SECONDS", 0)
     checks = iter([None, "运行文件缺失"])
 
     async def check(*_):
         return next(checks)
 
     monkeypatch.setattr(update, "check_candidate", check)
-    watcher = update.BackendUpdater(runtime, runtime.pending_operations, "localhost", 8888, "old")
-    assert not await watcher.tick()
+    watcher = _watcher(runtime, update.source_version(source.parent))
+    source.write_text("x=2")
+    _commit(source.parent, ".")
     assert not await watcher.tick()
     assert runtime.restarting
     assert not await watcher.tick()
@@ -283,9 +470,11 @@ def test_real_service_survives_bad_update_then_execs(tmp_path):
     # 仅缩短临时包内的观测间隔。服务与预检进程均导入这个副本。
     watcher = package / "backend_update.py"
     watcher.write_text(
-        watcher.read_text(encoding="utf-8").replace("POLL_SECONDS = 5", "POLL_SECONDS = 0.15")
-        .replace("STABLE_SECONDS = 10", "STABLE_SECONDS = 0.3"), encoding="utf-8",
+        watcher.read_text(encoding="utf-8").replace("POLL_SECONDS = 5", "POLL_SECONDS = 0.15"),
+        encoding="utf-8",
     )
+    _git(tmp_path, "init", "-q")
+    _commit(package, ".")
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(path="status", method="GET"):
@@ -321,10 +510,15 @@ def test_real_service_survives_bad_update_then_execs(tmp_path):
         source = package / "webapp.py"
         initial = source.read_text(encoding="utf-8")
         source.write_text(initial + "\ndef broken(\n", encoding="utf-8")
+        # 未提交的语法错误经过多轮轮询仍不进入预检。
+        time.sleep(0.8)
+        assert request()["backend_update"]["state"] == "idle"
+        _commit(package, ".")
         until(lambda: request()["backend_update"]["state"] == "failed")
         assert request()["paused"]
         assert request("health")["version"] == original_version
         source.write_text(initial.replace(f'version="{original_version}"', 'version="updated"'), encoding="utf-8")
+        _commit(package, ".")
         until(lambda: request("health")["version"] == "updated")
         assert request("health")["pid"] == process.pid
         assert request()["paused"] and request()["backend_update"]["state"] == "idle"

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger("uvicorn.error")
 PACKAGE = Path(__file__).resolve().parent
 POLL_SECONDS = 5
-STABLE_SECONDS = 10
+GIT_TIMEOUT = 5
 CHECK_TIMEOUT = 60
 
 
@@ -42,14 +42,55 @@ def python_files(root: Path) -> list[Path]:
     return sorted(files)
 
 
+class GitUnavailable(OSError):
+    """无法可靠读取安装目录的 Git 状态时保留当前服务。"""
+
+
+def _git(root: Path, *args: str) -> bytes:
+    """只读本地安装仓库，避免继承其他工作区的 Git 定位参数和写入索引。"""
+
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"):
+        env.pop(name, None)
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=root, env=env, timeout=GIT_TIMEOUT,
+            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            **hidden_process_options(),
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitUnavailable("无法读取服务包的 Git 状态") from exc
+
+
 def source_version(root: Path) -> str:
-    """内容相同的部署不触发更新，同秒等长修改、增删与改名都能识别。"""
+    """按 HEAD 中的 Python 路径和内容标识版本，忽略提交说明和文件权限变化。"""
 
     digest = hashlib.sha256()
-    for path in python_files(root):
-        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    found = False
+    for entry in _git(root, "ls-tree", "-r", "-z", "HEAD", "--", ".").split(b"\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        if not path.endswith(b".py") or any(
+            part.startswith(b".") or part in {b"web", b"__pycache__"} for part in path.split(b"/")
+        ):
+            continue
+        found = True
+        digest.update(path + b"\0" + metadata.split()[-1] + b"\0")
+    if not found:
+        # 安装包可能恰好位于另一个 Git 仓库的虚拟环境中。
+        raise GitUnavailable("服务包没有受 Git 管理的 Python 源码")
     return digest.hexdigest()
+
+
+def source_is_clean(root: Path) -> bool:
+    """同时检查暂存区、工作区和新增模块，含被忽略但仍可能参与导入的 Python 文件。"""
+
+    return not _git(
+        root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+        "--ignored=traditional", "--", "*.py", ":(exclude,glob)**/web/**",
+        ":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/.*/**", ":(exclude,glob)**/.*.py",
+    )
 
 
 def fresh_python() -> list[str]:
@@ -109,7 +150,7 @@ async def check_candidate(config: Path, host: str, port: int, database: Path) ->
 
 
 class BackendUpdater:
-    """单一监听协程串行处理检测与重启，等待期间的连续保存合并到最新版。"""
+    """单一监听协程串行处理检测与重启，等待期间的连续提交合并到最新版。"""
 
     def __init__(
         self, runtime: BackgroundRuntime, pending_operations: Callable[[int], int],
@@ -120,8 +161,6 @@ class BackendUpdater:
         self.host = host
         self.port = port
         self.baseline = baseline
-        self.candidate = ""
-        self.changed_at = 0.0
         self.validated: tuple[str, int] | None = None
         self.failed: tuple[str, int] | None = None
         self.retry_at = 0.0
@@ -131,17 +170,51 @@ class BackendUpdater:
 
         self.runtime.set_draining(False)
         self.validated = None
+        if state != "failed":
+            self.failed = None
         self.runtime.backend_update = {"state": state, "error": error}
         if error:
             LOGGER.warning("后端自动更新：%s，继续运行当前版本", error)
 
-    async def fingerprint(self) -> tuple[str, int]:
-        """校验期间配置变化时也须重验，单独保存配置不触发重启。"""
+    async def fingerprint(self) -> tuple[str, int] | None:
+        """仅交接已提交且工作区干净的版本，任何阻塞条件都要及时恢复旧服务。"""
 
-        def read() -> tuple[str, int]:
-            return source_version(PACKAGE), self.runtime.manager.path.stat().st_mtime_ns
+        def read() -> tuple[str, int] | None:
+            version = source_version(PACKAGE)
+            # 没有后端提交时不必检查工作区，也不因日常编辑打扰用户。
+            if self.baseline and version != self.baseline and not source_is_clean(PACKAGE):
+                return None
+            return version, self.runtime.manager.path.stat().st_mtime_ns
 
-        return await asyncio.to_thread(read)
+        try:
+            key = await asyncio.to_thread(read)
+        except GitUnavailable:
+            self.reset("unavailable")
+            return None
+        if not self.runtime.manager.config.web.backend_auto_update:
+            self.reset("disabled")
+            return None
+        if key is None:
+            self.reset("dirty")
+            return None
+        if not self.baseline:
+            # 启动时 Git 暂不可用，首次恢复只能建立基准，无法确认此前是否有新提交。
+            self.baseline = key[0]
+        if key[0] == self.baseline:
+            self.reset("idle")
+            return None
+        return key
+
+    async def still_current(self, key: tuple[str, int]) -> bool:
+        """等待异步操作后复核源码和配置，版本变化时丢弃旧结果。"""
+
+        current = await self.fingerprint()
+        if current is None:
+            return False
+        if current != key:
+            self.reset("idle")
+            return False
+        return True
 
     async def validate(self, key: tuple[str, int]) -> bool:
         """只接受检查前后源码和配置一致的结果，初检与切换前复检共用。"""
@@ -149,15 +222,7 @@ class BackendUpdater:
         runtime = self.runtime
         manager = runtime.manager
         error = await check_candidate(manager.path, self.host, self.port, manager.config.database.path)
-        if not manager.config.web.backend_auto_update:
-            self.reset("disabled")
-            return False
-        if key != await self.fingerprint():
-            # 校验期间有新修改，旧结果作废，重新等待稳定期。
-            self.candidate = ""
-            self.validated = None
-            runtime.restarting = False
-            runtime.backend_update = {"state": "detected"}
+        if not await self.still_current(key):
             return False
         if error or manager.last_error:
             self.failed = key
@@ -172,30 +237,15 @@ class BackendUpdater:
         runtime = self.runtime
         manager = runtime.manager
         if not manager.config.web.backend_auto_update:
-            self.candidate = ""
-            self.failed = None
             self.reset("disabled")
             return False
         key = await self.fingerprint()
-        version = key[0]
-        now = time.monotonic()
-        if version == self.baseline:
-            self.candidate = ""
-            self.failed = None
-            self.reset("idle")
+        if key is None or runtime.repository_migrating:
             return False
-        if version != self.candidate:
-            self.candidate = version
-            self.changed_at = now
-            self.failed = self.validated = None
-            runtime.restarting = False
-            runtime.backend_update = {"state": "detected"}
-            return False
-        if now - self.changed_at < STABLE_SECONDS or runtime.repository_migrating:
-            return False
-        if self.failed == key and now < self.retry_at:
+        if self.failed == key and time.monotonic() < self.retry_at:
             return False
         if key != self.validated:
+            # 后续提交需要重新检查，期间维持已有的等待状态，允许管理操作。
             runtime.restarting = False
             runtime.backend_update = {"state": "checking"}
             if not await self.validate(key):
@@ -209,6 +259,9 @@ class BackendUpdater:
             return False
         # 先看持久化的活动运行，再在事件循环里核实在途 API 与后台任务。
         active = await asyncio.to_thread(runtime.store.update_active_count)
+        # 查询活动任务期间也可能有人开始编辑，最终切换前再核对一次。
+        if runtime.restarting and not await self.still_current(key):
+            return False
         pending = self.pending_operations(active)
         if pending:
             runtime.restarting = False
@@ -220,7 +273,7 @@ class BackendUpdater:
             runtime.backend_update = {"state": "restarting"}
             return False
         runtime.save_update_state()
-        LOGGER.info("后台任务已结束，正在自动更新后端至 %s", version[:10])
+        LOGGER.info("后台任务已结束，正在自动更新后端至 %s", key[0][:10])
         return True
 
     async def watch(self) -> None:
