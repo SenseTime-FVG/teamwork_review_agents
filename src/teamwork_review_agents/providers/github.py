@@ -77,6 +77,35 @@ class GitHubProvider(BaseProvider):
         )
         return CommitStatusTarget(project=repository.project, sha=sha, ref=ref)
 
+    async def put_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, name: str, body: str, head_sha: str,
+    ) -> str:
+        """每卷使用固定名称，响应丢失后再次 PUT 仍更新同一份报告。"""
+
+        api = urlsplit(self.config.base_url)
+        if api.scheme not in {"http", "https"} or not api.hostname or api.username is not None:
+            raise ProviderError("GitHub API 地址不能用于构造报告链接")
+        path = f"repos/{repository.project}/pulls/{number}/artifacts/{quote(name, safe='')}"
+        try:
+            response = await self.client.put(
+                path, headers={"X-GitHub-Api-Version": "2026-03-10"},
+                json={"type": "embedded_html", "body": body, "commit_oid": head_sha},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            # 响应可能包含整份日志，不向队列或评论透传正文。
+            raise ProviderError(f"GitHub PR Artifact 上传失败，HTTP {exc.response.status_code}") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderError(f"GitHub PR Artifact 上传异常，{type(exc).__name__}") from exc
+
+        # 网页使用 PR 内的正整数编号，不接受来自响应的任意跳转地址。
+        artifact_number = payload.get("number") if isinstance(payload, dict) else None
+        if type(artifact_number) is not int or artifact_number < 1:
+            raise ProviderError("GitHub PR Artifact 未返回有效编号")
+        origin = "https://github.com" if api.netloc == "api.github.com" else f"{api.scheme}://{api.netloc}"
+        return f"{origin}/{quote(repository.project, safe='/')}/pull/{number}/artifacts/{artifact_number}"
+
     async def create_change_request_comment(
         self,
         repository: RepositoryConfig,

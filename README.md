@@ -540,7 +540,7 @@ try {
 
 ![本地 CI 的配置、触发与状态回写流程](docs/assets/local-ci-review-agent-flow.png)
 
-本地 CI 的完整日志在代码托管平台查看：GitHub 默认在同一条 PR 评论中折叠展示失败摘要、诊断及完整日志，仅超出长度上限时增加日志续页；GitLab 使用项目日志附件。CI 先回写终态，完整日志随后由后台补充；平台入口不要求管理员后台权限。
+GitHub 本地 CI 通过时只回写状态，清理活动失败评论。失败或超时后，后台将脱敏的完整运行日志上传到 PR 的 Artifacts 页，每卷 HTML 最多 15 MiB。开启失败评论时，同一条评论直接显示末尾输出，随后补充各卷链接、折叠的开启说明和可选诊断。GitLab 仍使用项目日志附件。详见[日志与访问方式](docs/preflight-ci.md#完整日志与访问方式)。
 
 配置分为以下三部分：
 
@@ -626,7 +626,7 @@ uv build
 
 GitHub 可在 Ruleset 中添加与 `status_context` 同名的 Required Status Check。GitLab 优先将[同名外部作业](https://docs.gitlab.com/ci/ci_cd_for_external_repos/external_commit_statuses/)写入 MR 当前展示、且 SHA 与本次源提交一致的 MR 流水线；不存在匹配项时才回退到源项目的分支流水线，不会把旧结果写到新提交或拟合并提交上。每次本地 CI 固定并持久化所选流水线的项目、引用和 ID，依次回写 `pending → running → success/failed`，取消时回写 `canceled`；终态补发也不会切换流水线或重跑已完成的命令。GitHub 继续把运行阶段映射为原生 `pending`。
 
-本地 CI 的各阶段状态会附带 Teamwork 运行详情链接，打开后直接展示该次 CI 的结果与实时日志，不依赖当前列表分页，仍需原有管理员认证；链接不含 Token。可在“全局配置与环境 → 后台与扫描设置”配置 `web.public_url`（例如 `https://review.example.com`）。留空时使用配置中的监听地址和端口；`0.0.0.0` / `::` 仅在对应网卡地址唯一时自动生成，多网卡或无法发现地址时不发布猜测链接，但不影响 CI 状态。反向代理、容器或通过命令行覆盖监听地址/端口时应显式配置实际访问地址。已有记录不会因此重跑 CI 或批量修改历史远端状态。
+GitHub 的状态入口先指向 PR，日志发布完成后优先指向包含日志入口的失败评论。关闭失败评论时，状态直接指向 PR Artifact。GitLab 的附件上传成功后会补充原生附件链接。平台链接无需 Teamwork 管理员权限。
 
 GitLab 若要用它阻止合并，请按项目需求启用[“Pipelines must succeed”](https://docs.gitlab.com/user/project/merge_requests/auto_merge/#require-a-successful-pipeline-for-merge)；同一提交存在分支、MR 双流水线时，本地 CI 只影响固定选中的那条。升级后新运行生效，不改写已完成历史运行的归属。然后校验配置并启动服务：
 
@@ -649,7 +649,7 @@ Preflight 在临时 detached worktree 中校验准确的 MR / PR Head SHA，不�
 
 每个 CI 步骤本质上是一条“执行程序 + 参数数组”，不是隐式拼接的一整段 Bash。简单检查可直接配置为 `python -m pytest`、`npm test` 等参数数组；复杂流程建议由目标仓库维护 `ci/preflight.sh`，再配置 `bash ci/preflight.sh`。仓库页提供相同的结构化步骤编辑器。
 
-Provider Token 需要读取 MR / PR 和写 Commit Status 的权限；开启失败评论时，还需要创建、更新和删除 GitHub PR Issue Comment 或 GitLab MR Note 的权限。CI 子进程只隐式继承工具所需的基础环境，`HOME` 会替换成一次性空目录；Provider Token 默认加入 CI 环境，管理员关闭对应变量的“进入进程”后才移除。CI 中的原生 Git 也会使用本轮临时 askpass 凭证。Codex/OpenAI 模型凭据始终不会通过该开关进入 CI。具体步骤、工具安装和目标仓库脚本由接入仓库维护。
+上传 GitHub PR Artifact 需要 [Pull requests 写权限](https://docs.github.com/en/rest/pulls/artifacts)。Provider Token 需要读取 MR / PR 和写 Commit Status 的权限；开启失败评论时，还需要创建、更新和删除 GitHub PR Issue Comment 或 GitLab MR Note 的权限。CI 子进程只隐式继承工具所需的基础环境，`HOME` 会替换成一次性空目录；Provider Token 默认加入 CI 环境，管理员关闭对应变量的“进入进程”后才移除。CI 中的原生 Git 也会使用本轮临时 askpass 凭证。Codex/OpenAI 模型凭据始终不会通过该开关进入 CI。具体步骤、工具安装和目标仓库脚本由接入仓库维护。
 
 Preflight 的临时 worktree 和环境过滤不是容器或操作系统级安全边界。本方案的威胁模型是可信内部成员提交的 PR，建议使用专门的 WSL 用户运行服务，不在该账号下保存无关凭据。若未来需要检查 fork 或其他不可信代码，应先把执行器迁移到独立容器或虚拟机，并限制文件系统、进程和网络访问。
 

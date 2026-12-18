@@ -1372,7 +1372,8 @@ async def test_preflight_failure_comment_is_rotated_preserved_and_deleted_on_suc
     assert len(created) == 1
     assert "provider-token" not in created[0]
     assert "********" in created[0]
-    assert "仅显示末尾 12000 个字符" in created[0]
+    assert "**末尾输出**" in created[0] and "仅显示末尾" in created[0]
+    assert len(created[0].split("**末尾输出**")[1].split("</pre>")[0].encode()) <= 4096 + len("\n\n<pre>")
     assert "在时间线底部发布最新结果" in created[0]
     assert store.get_managed_comment(
         repository_id="demo",

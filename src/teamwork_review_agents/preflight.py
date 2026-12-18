@@ -23,7 +23,7 @@ from .environment import (
     resolve_repository_process_environment,
 )
 from .git_auth import GitCredentialContext
-from .github_ci_logs import ensure_github_log_report
+from .github_ci_logs import clean_legacy_log_comments, ensure_github_log_report, github_log_details
 from .filesystem import temporary_directory
 from .dependency_cache import RepositoryCacheUsage
 from .locks import LockCancelledError, ResourceLease
@@ -601,7 +601,7 @@ def build_failure_comment_body(
     diagnosis_report: str = "",
     log_url: str | None = None,
     log_details: str = "",
-    comment_body_bytes: int | None = None,
+    github: bool = False,
 ) -> str:
     """共用失败摘要和日志格式，诊断只追加独立折叠区，不覆盖原始失败证据。"""
 
@@ -621,10 +621,14 @@ def build_failure_comment_body(
         limit=2_000,
         byte_limit=8 * 1024,
     )
+    raw_output = redactor.text(result.output)
+    if github:
+        # 先整体脱敏再取最后十二行。单行特别长时还要限制转义后的字节数。
+        raw_output = "\n".join(raw_output.rstrip().rsplit("\n", 12)[-12:])
     output = _bounded_comment_text(
-        redactor.text(result.output),
+        raw_output,
         limit=PREFLIGHT_COMMENT_OUTPUT_CHARS,
-        byte_limit=4 * 1024 if log_details else 36 * 1024,
+        byte_limit=4 * 1024 if github else 36 * 1024,
     )
     sections = [
         f"<!-- teamwork-preflight-failure:{marker} -->",
@@ -645,7 +649,9 @@ def build_failure_comment_body(
             f"<pre>{html.escape(error)}</pre>",
             "</details>",
         ])
-    if output:
+    if github and output:
+        sections.extend(["", "**末尾输出**", "", f"<pre>{html.escape(output)}</pre>"])
+    elif output:
         sections.extend([
             "",
             "<details>",
@@ -659,7 +665,7 @@ def build_failure_comment_body(
         "> 后续真实 CI 再次失败时会删除本评论并在时间线底部发布最新结果；本地 CI 通过后会自动删除活动失败评论。",
     ]
     if log_details:
-        # 完整日志已在同条评论中，摘要只保留短尾部，避免重复占用平台限额。
+        # GitHub 只保留报告链接和使用说明，不将完整日志写入评论。
         sections.extend(["", log_details])
     elif log_url:
         sections.extend(["", f"[查看完整 CI 运行日志]({log_url})"])
@@ -667,7 +673,8 @@ def build_failure_comment_body(
         opening = "\n<details>\n<summary>CI 失败诊断报告</summary>\n\n"
         closing = "\n\n</details>"
         fixed = "\n".join([*sections, opening + closing, *footer])
-        body_budget = comment_body_bytes or (MANAGED_COMMENT_BODY_BYTES if log_details else PREFLIGHT_COMMENT_BODY_BYTES)
+        # 诊断只使用剩余空间，不能挤掉末尾输出、分卷链接或预览说明。
+        body_budget = MANAGED_COMMENT_BODY_BYTES if github else PREFLIGHT_COMMENT_BODY_BYTES
         report = _bounded_diagnosis_markdown(
             redactor.text(diagnosis_report),
             byte_limit=body_budget - len(fixed.encode("utf-8")),
@@ -765,12 +772,14 @@ class PreflightExecutor:
     async def _queue_log_delivery(self, repository, result: PreflightResult) -> None:
         """只做本地入队，附件传输由独立后台任务处理。"""
 
-        if self.config.providers[repository.provider].kind in {"gitlab", "github"}:
-            try:
-                await asyncio.to_thread(self.store.enqueue_preflight_log_delivery, result.run_id)
-            except Exception as exc:
-                await self._append_log(result.run_id, f"CI 附件任务入队失败：{type(exc).__name__}",
-                                       stream="stderr", event_type="log_upload_error")
+        kind = self.config.providers[repository.provider].kind
+        if kind == "github" and result.status not in {"failure", "timed_out", "error"}:
+            return
+        try:
+            await asyncio.to_thread(self.store.enqueue_preflight_log_delivery, result.run_id)
+        except Exception as exc:
+            await self._append_log(result.run_id, f"CI 附件任务入队失败：{type(exc).__name__}",
+                                   stream="stderr", event_type="log_upload_error")
 
     async def deliver_log_attachment(self, run_id: str, ci_attempt: int) -> str:
         """后台上传完成后只补充原终态的链接，旧执行不覆盖新状态或评论。"""
@@ -785,20 +794,40 @@ class PreflightExecutor:
         if latest != run_id:
             return "obsolete"
         provider_config = self.config.providers[repository.provider]
+        github = provider_config.kind == "github"
+        if github and (
+            run["status"] not in {"failure", "timed_out", "error"}
+            or (run["status"] == "error" and run["attempts"] <= self.config.runtime.event_retry_count)
+        ):
+            # 升级前已入队的成功、取消任务和仍在重试的异常也不能发报告。
+            return "obsolete"
+        result = PreflightResult.model_validate(run)
         async with create_provider(
             repository.provider, provider_config, self.config.scanner,
             token=resolve_provider_token(self.config, provider_config, repository),
         ) as remote:
-            if provider_config.kind == "github":
-                url = await ensure_github_log_report(self.config, self.store, repository, run_id, remote)
+            if github:
+                try:
+                    url = await ensure_github_log_report(self.config, self.store, repository, run, remote)
+                except Exception:
+                    # 上传故障只更新原评论的提示，保留异常给后台队列重试。
+                    await self._sync_failure_comment(
+                        repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
+                    )
+                    raise
+                if not url:
+                    return "obsolete"
+                await self._sync_failure_comment(
+                    repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
+                )
+                await clean_legacy_log_comments(self.store, repository, run, remote)
             else:
                 url = await ensure_gitlab_log_upload(self.config, self.store, repository, run_id, remote)
         if not url:
-            return "obsolete" if provider_config.kind == "github" else "failed"
-        result = PreflightResult.model_validate(run)
+            return "failed"
         if result.remote_status_target is None:
             raise RuntimeError("缺少本次 CI 的固定状态位置，不能猜测流水线补发附件链接")
-        if result.status in {"failure", "timed_out", "error"}:
+        if not github and result.status in {"failure", "timed_out", "error"}:
             diagnosis = await asyncio.to_thread(self.store.get_preflight_diagnosis, run_id)
             if result.status != "error" or (diagnosis and diagnosis["status"] == "completed"):
                 # 评论先补日志入口或重建已删除的活动报告，再把状态指向最终评论。
@@ -819,6 +848,7 @@ class PreflightExecutor:
         *,
         replace_existing: bool = True,
         update_existing: bool = False,
+        ci_attempt: int | None = None,
     ) -> None:
         """维护当前 PR 的单条活动 CI 失败评论。"""
 
@@ -859,11 +889,15 @@ class PreflightExecutor:
         provider_config = self.config.providers[repository.provider]
         token = resolve_provider_token(self.config, provider_config, repository)
         upload = await asyncio.to_thread(self.store.get_preflight_log_upload, result.run_id)
+        github = provider_config.kind == "github"
+        secrets = resolve_repository_process_environment(self.config, repository, result.run_id).secret_values if github else ()
         body = build_failure_comment_body(
             repository,
             result,
-            redactor=SecretRedactor((token,)),
-            log_url=upload["url"] if upload and upload["status"] == "completed" else None,
+            redactor=SecretRedactor((*secrets, token)),
+            github=github,
+            log_details=github_log_details(upload) if github else "",
+            log_url=upload["url"] if not github and upload and upload["status"] == "completed" else None,
         )
         synced = await service.publish_latest(
             repository_id=repository.id,
@@ -876,6 +910,7 @@ class PreflightExecutor:
             replace_existing=replace_existing,
             update_existing=update_existing,
             preflight_run_id=result.run_id if update_existing else None,
+            preflight_attempt=ci_attempt,
             refresh_preflight_body=update_existing,
         )
         if synced["action"] in {"preserved", "obsolete"}:
