@@ -30,7 +30,7 @@
 
 首次查看时，登录有仓库读取权限的 GitHub 账号，点击右上角头像 → **Feature preview** → **Pull Request Artifacts**，启用后重新打开链接。如果看到 HTML 源码，点击 **Preview**。详见 [GitHub 功能说明](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts)。上传需要支持该接口的 GitHub 实例和 [Pull requests 写权限](https://docs.github.com/en/rest/pulls/artifacts)。
 
-GitHub 每卷按转义后的 UTF-8 字节数计入 HTML 标记，最多 15 MiB。超长日志自动分卷，所有入口共享一条评论。极长目录改用该 PR 的 Artifacts 列表和本次报告的名称前缀。单次发布限时十分钟，中断后重试复用已上传的卷。上传失败时原评论仍展示失败摘要，不发布日志续页，不改变 CI 结果。之前的 Artifact 在后续 CI 通过后仍保留。详见 [GitHub 日志设计](design-github-ci-log-comments.md)。
+GitHub 每卷按转义后的 UTF-8 字节数计入 HTML 标记，最多 15 MiB。超长日志优先按行分卷，只有单行超过容量时才拆行。卷名采用 `CI 第1卷 - 运行标识`、`CI 第2卷 - 运行标识`，所有入口共享一条评论。目录过长时，可在该 PR 的 Artifacts 列表中搜索评论给出的运行标识。单次发布限时十分钟，中断后重试复用已上传的卷。上传失败时原评论仍展示失败摘要，不发布日志续页，不改变 CI 结果。之前的 Artifact 在后续 CI 通过后仍保留。详见 [GitHub 日志设计](design-github-ci-log-comments.md)。
 
 GitLab 沿用项目 `.log` 附件。附件按运行 ID 与执行尝试次数去重，成功后跨重启与状态补发复用。独立后台最多同时处理两项任务，关闭服务取消等待，未完成队列在重启后恢复。单次上传阶段总限时 30 秒，临时网络或服务故障最多尝试三次，权限不足和文件过大立即报错。链接发布失败另行限次重试，已成功上传的文件不重复传输；迟到任务不能覆盖新 CI 状态或最新诊断报告。上传、补链故障在本地 CI 详情独立显示，不改变 CI 判定。单次 CLI 运行在门禁结束后处理当前待办，退避中的任务保留到下一周期。附件上传前执行跨日志块凭据脱敏；旧记录只有末尾摘要时会明确注明日志不完整。远端附件由 GitLab 项目管理，本地历史清理不自动删除它们。
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,6 +15,7 @@ import pytest
 from teamwork_review_agents.config import EnvironmentVariable
 from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
 from teamwork_review_agents.events import detect_events
+from teamwork_review_agents.github_ci_logs import _escaped_log_parts
 from teamwork_review_agents.managed_comments import (
     GITHUB_COMMENT_BODY_BYTES, ManagedCommentService, comment_body_byte_limit,
 )
@@ -181,7 +183,7 @@ async def test_github_partial_failure_resumes_without_duplicate_parts(github_log
     async def fail_second(repository, number, **kwargs):
         """第二卷返回失败，验证已完成的首卷不会重新写入。"""
 
-        if kwargs["name"].endswith("-0002"):
+        if kwargs["name"].startswith("CI 第2卷 - "):
             raise ProviderError("临时发布失败 provider-secret")
         return await case.put(repository, number, **kwargs)
 
@@ -199,6 +201,7 @@ async def test_github_partial_failure_resumes_without_duplicate_parts(github_log
     assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
     assert len(case.artifacts) > 1 and case.created == ["1"]
     assert case.remote.put_ci_artifact.await_count == len(case.artifacts) + 1
+    assert case.remote.put_ci_artifact.await_args_list[1].kwargs["name"] == list(case.artifacts)[1]
     assert "暂未上传成功" not in case.comments["1"]
     raw = []
     for n, report in enumerate(case.artifacts.values(), 1):
@@ -601,7 +604,8 @@ async def test_github_put_ci_artifact_by_name(github_logs, status):
         """验证请求版本只针对 Artifact 接口，响应中的任意链接都不能写入评论。"""
 
         assert request.method == "PUT"
-        assert request.url.path == "/repos/owner/demo/pulls/7/artifacts/Teamwork-CI-001"
+        assert request.url.path == "/repos/owner/demo/pulls/7/artifacts/CI 第1卷 - abc123"
+        assert request.url.raw_path.endswith(b"/CI%20%E7%AC%AC1%E5%8D%B7%20-%20abc123")
         assert request.headers["X-GitHub-Api-Version"] == "2026-03-10"
         assert json.loads(request.content) == {
             "type": "embedded_html", "body": "<pre>测试</pre>", "commit_oid": case.result.head_sha,
@@ -611,7 +615,7 @@ async def test_github_put_ci_artifact_by_name(github_logs, status):
     provider.client = httpx.AsyncClient(base_url=provider.config.base_url, transport=httpx.MockTransport(handler))
     async with provider:
         link = await provider.put_ci_artifact(
-            case.repository, 7, name="Teamwork-CI-001", body="<pre>测试</pre>", head_sha=case.result.head_sha,
+            case.repository, 7, name="CI 第1卷 - abc123", body="<pre>测试</pre>", head_sha=case.result.head_sha,
         )
         assert link == case.web_url + "/artifacts/8"
         assert "X-GitHub-Api-Version" not in provider.client.headers
@@ -637,6 +641,25 @@ async def test_github_invalid_artifact_response_never_leaks_body(github_logs, st
     assert "sensitive-output" not in str(error.value)
 
 
+@pytest.mark.parametrize("text,limit,expected", [
+    ("", 8, []),
+    ("a\nbcde\nfg", 7, ["a\nbcde\n", "fg"]),
+    ("a\n\n1234\nz", 6, ["a\n\n", "1234\nz"]),
+    ("甲\n乙乙\n丙", 8, ["甲\n", "乙乙\n", "丙"]),
+    ("abc\r\ndef\r\nx", 8, ["abc\r\n", "def\r\nx"]),
+    ("1234\r\nxyz", 5, ["1234", "\r\nxyz"]),
+    ("a\n&\n😀\n", 6, ["a\n", "&\n", "😀\n"]),
+    ("\nabcd&😀", 5, ["\n", "abcd", "&", "😀"]),
+])
+def test_github_split_prefers_whole_lines(text, limit, expected):
+    """行尾优先，保留空行、换行类型和无换行的最后一行，超长行按字符回退。"""
+
+    parts = list(_escaped_log_parts(io.BytesIO(text.encode()), byte_limit=limit))
+    assert all(0 < len(part.encode()) <= limit for part in parts)
+    assert parts == [html.escape(line, quote=False) for line in expected]
+    assert "".join(html.unescape(part) for part in parts) == text
+
+
 async def test_github_real_size_limit_and_escaped_html(github_logs):
     """超过实测单卷上限的原始日志，转义后每卷仍在预算内，拼回原文无缺失。"""
 
@@ -653,6 +676,7 @@ async def test_github_real_size_limit_and_escaped_html(github_logs):
         assert len(report.encode()) <= 15 * 1024 * 1024
         assert "<script>" not in report and report.count("</pre>") == 1
         chunks.append(html.unescape(report.split("<pre>")[1].split("</pre>")[0]))
+    assert all(chunk.endswith("\n") for chunk in chunks[:-1])
     assert text in "".join(chunks)
 
 
@@ -666,7 +690,11 @@ async def test_github_large_directory_stays_in_one_comment(github_logs, monkeypa
     await PreflightLogWorker(lambda: case.config, case.store).drain()
     assert case.created == ["1"] and len(case.artifacts) > 1
     assert f"({case.web_url}/artifacts)" in case.comments["1"]
-    assert next(iter(case.artifacts)).rsplit("-", 1)[0] in case.comments["1"]
+    run_tag = next(iter(case.artifacts)).split(" - ")[1]
+    assert f"搜索运行标识 `{run_tag}`" in case.comments["1"]
+    assert list(case.artifacts) == [
+        f"CI 第{n}卷 - {run_tag}" for n in range(1, len(case.artifacts) + 1)
+    ]
 
 
 async def test_github_short_log_tail_and_success_cleanup(github_logs):
