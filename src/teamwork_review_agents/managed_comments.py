@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from .config import AppConfig
 from .environment import SecretRedactor, resolve_provider_token, resolve_repository_process_environment
+from .github_ci_logs import github_log_details
 from .locks import ResourceLease
 from .models import ChangeEvent, InvocationContext, PreflightResult, stable_hash
 from .providers.base import create_provider
@@ -338,6 +339,7 @@ class ManagedCommentService:
         replace_existing: bool,
         update_existing: bool = False,
         preflight_run_id: str | None = None,
+        preflight_attempt: int | None = None,
         refresh_preflight_body: bool = False,
     ) -> dict[str, Any]:
         """在槽位内发布最新评论，可选择先删除全部历史评论。"""
@@ -367,7 +369,11 @@ class ManagedCommentService:
                 latest = await asyncio.to_thread(self.store.latest_preflight_run_id, repository_id, number)
                 generation = await asyncio.to_thread(self.store.source_generation, repository_id, number)
                 current_run = await asyncio.to_thread(self.store.get_preflight_run, preflight_run_id)
-                if latest != preflight_run_id or (generation is not None and generation != source_generation) or current_run is None or current_run["status"] not in {"failure", "timed_out", "error"}:
+                if (
+                    latest != preflight_run_id or (generation is not None and generation != source_generation)
+                    or current_run is None or current_run["status"] not in {"failure", "timed_out", "error"}
+                    or (preflight_attempt is not None and current_run["attempts"] != preflight_attempt)
+                ):
                     return {"action": "obsolete", "comment_id": None, "source_generation": source_generation}
                 if refresh_preflight_body:
                     # 在评论锁内重新拼接，附件与诊断并发完成时不能用旧正文互相覆盖。
@@ -377,18 +383,17 @@ class ManagedCommentService:
                     token = resolve_provider_token(self.config, self.config.providers[repository.provider], repository)
                     diagnosis = current_run.get("diagnosis") or {}
                     upload = current_run.get("log_upload") or {}
-                    provider_kind = self.config.providers[repository.provider].kind
-                    body_limit = comment_body_byte_limit(provider_kind, saved_limit=upload.get("comment_body_bytes", 0))
+                    github = self.config.providers[repository.provider].kind == "github"
                     normalized_body = build_failure_comment_body(
                         repository, PreflightResult.model_validate(current_run),
                         redactor=SecretRedactor((*environment.secret_values, token)),
                         diagnosis_report=diagnosis.get("report", "") if diagnosis.get("status") == "completed" else "",
-                        log_url=upload.get("url") if upload.get("status") == "completed" else None,
-                        log_details=upload.get("inline_body", ""),
-                        comment_body_bytes=body_limit if provider_kind == "github" else None,
+                        github=github,
+                        log_url=upload.get("url") if not github and upload.get("status") == "completed" else None,
+                        log_details=github_log_details(upload) if github else "",
                     ).strip()
                     # 锁内重建后再次核对完整正文，不能绕过发布层的最终大小保护。
-                    self._validate_body(repository, normalized_body, saved_limit=body_limit)
+                    self._validate_body(repository, normalized_body, saved_limit=MANAGED_COMMENT_BODY_BYTES)
             records = await asyncio.to_thread(
                 self.store.list_managed_comments,
                 repository_id=repository_id,

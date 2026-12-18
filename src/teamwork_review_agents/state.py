@@ -422,6 +422,19 @@ class StateStore:
             self._ensure_column(connection, "preflight_log_uploads", "inline_body", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(connection, "preflight_log_uploads", "layout_key", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(connection, "preflight_log_uploads", "comment_body_bytes", "INTEGER NOT NULL DEFAULT 0")
+            # 只保存各卷摘要和入口，日志正文沿用原始记录，清理运行时级联删除。
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS preflight_log_artifacts (
+                    run_id TEXT NOT NULL,
+                    ci_attempt INTEGER NOT NULL,
+                    part INTEGER NOT NULL,
+                    digest TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    PRIMARY KEY(run_id, ci_attempt, part),
+                    FOREIGN KEY(run_id, ci_attempt) REFERENCES preflight_log_uploads(run_id, ci_attempt)
+                        ON DELETE CASCADE
+                )
+            """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_diagnoses (
                     preflight_run_id TEXT PRIMARY KEY,
@@ -1946,6 +1959,29 @@ class StateStore:
                 comment_body_bytes=CASE WHEN excluded.comment_body_bytes>0 THEN excluded.comment_body_bytes
                     ELSE preflight_log_uploads.comment_body_bytes END""",
                 (run_id, ci_attempt, status, attempts, url, error, time.time(), inline_body, layout_key, comment_body_bytes),
+            )
+
+    def preflight_log_artifacts(self, run_id: str, ci_attempt: int) -> dict[int, tuple[str, str]]:
+        """恢复当前执行已上传的各卷，只有摘要一致时才能复用链接。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT part, digest, url FROM preflight_log_artifacts WHERE run_id=? AND ci_attempt=?",
+                (run_id, ci_attempt),
+            )
+            return {row["part"]: (row["digest"], row["url"]) for row in rows}
+
+    def save_preflight_log_artifact(
+        self, run_id: str, ci_attempt: int, part: int, digest: str, url: str,
+    ) -> None:
+        """每卷上传成功就保存，超时或服务中断后无需重复传输。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """INSERT INTO preflight_log_artifacts (run_id, ci_attempt, part, digest, url)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, ci_attempt, part)
+                DO UPDATE SET digest=excluded.digest, url=excluded.url""",
+                (run_id, ci_attempt, part, digest, url),
             )
 
     def list_preflight_log_comments(self, run_id: str, ci_attempt: int) -> list[dict[str, Any]]:

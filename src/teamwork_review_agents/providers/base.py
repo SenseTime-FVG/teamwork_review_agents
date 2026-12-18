@@ -198,6 +198,13 @@ class BaseProvider(ABC):
 
         raise ProviderError("当前平台不支持上传 CI 日志附件")
 
+    async def put_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, name: str, body: str, head_sha: str,
+    ) -> str:
+        """按调用者和名称写入与本次提交关联的 PR 报告。"""
+
+        raise ProviderError("当前平台不支持 PR Artifacts")
+
     async def change_request_comment_url(
         self, repository: RepositoryConfig, number: int, comment_id: str,
     ) -> str | None:

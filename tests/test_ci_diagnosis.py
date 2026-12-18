@@ -368,7 +368,10 @@ async def test_report_updates_existing_comment_and_never_revives_stale_failure(d
     assert report_fold is not None
     assert body.replace(report_fold.group(0) + "\n", "", 1) == original
     assert "## 错误报告\n测试断言失败。" in report_fold.group(0)
-    assert "<details>\n<summary>末尾输出</summary>" in body
+    if provider == "github-main":
+        assert "**末尾输出**" in body
+    else:
+        assert "<details>\n<summary>末尾输出</summary>" in body
     assert "- 失败步骤：`test-all`" in body
     assert "- 退出码：`1`" in body
     assert "AssertionError: 预期拒绝，实际成功" in body

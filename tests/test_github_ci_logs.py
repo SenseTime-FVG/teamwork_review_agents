@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
-import re
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -34,7 +34,6 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
     repository.preflight.publish_failure_comment = True
     repository.environment["PRIVATE_VALUE"] = EnvironmentVariable(value="split-private-secret", secret=True)
     monkeypatch.setenv("GITHUB_TOKEN", "provider-secret")
-    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.COMMENT_INTERVAL_SECONDS", 0)
     store = StateStore(config.database.path)
     store.initialize()
     web_url = "https://github.com/owner/demo/pull/7"
@@ -78,7 +77,17 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
 
         comments.pop(comment_id, None)
 
+    artifacts: dict[str, str] = {}
+
+    async def put(_repository, number, *, name, body, head_sha):
+        """模拟按名称更新并返回 PR 内编号，记录完整 HTML 供校验。"""
+
+        assert number == 7 and head_sha == result.head_sha
+        artifacts[name] = body
+        return f"{web_url}/artifacts/{list(artifacts).index(name) + 1}"
+
     remote = AsyncMock()
+    remote.put_ci_artifact.side_effect = put
     remote.__aenter__.return_value = remote
     remote.create_change_request_comment.side_effect = create
     remote.update_change_request_comment.side_effect = update
@@ -90,13 +99,13 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
     return SimpleNamespace(
         config=config, repository=repository, store=store, result=result, remote=remote,
         web_url=web_url, comments=comments, created=created, full_output=full_output,
-        create=create, event=event,
+        artifacts=artifacts, put=put, event=event,
     )
 
 
-@pytest.mark.parametrize("status", ["success", "failure", "timed_out"])
-async def test_github_terminal_precedes_complete_collapsible_log_publication(github_logs, status):
-    """评论发布再慢也先回写 CI 终态，完整 Unicode 日志及报告均留在 GitHub。"""
+@pytest.mark.parametrize("status", ["failure", "timed_out"])
+async def test_github_terminal_precedes_artifact_publication(github_logs, status):
+    """报告上传再慢也先回写 CI 终态，完整 Unicode 日志及报告均留在 GitHub。"""
 
     case = github_logs
     case.result = case.result.model_copy(update={"status": status})
@@ -109,14 +118,14 @@ async def test_github_terminal_precedes_complete_collapsible_log_publication(git
     assert case.store.get_preflight_log_delivery(result.run_id)["status"] == "queued"
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def hold(repository, number, body):
+    async def hold(repository, number, **kwargs):
         """网络屏障只拦住完整日志，验证终态不依赖日志上传速度。"""
 
         entered.set()
         await release.wait()
-        return await case.create(repository, number, body)
+        return await case.put(repository, number, **kwargs)
 
-    case.remote.create_change_request_comment.side_effect = hold
+    case.remote.put_ci_artifact.side_effect = hold
     task = asyncio.create_task(PreflightLogWorker(lambda: case.config, case.store).drain())
     try:
         await asyncio.wait_for(entered.wait(), 3)
@@ -128,61 +137,75 @@ async def test_github_terminal_precedes_complete_collapsible_log_publication(git
 
     run = case.store.get_preflight_run(result.run_id)
     assert run["status"] == status and run["log_delivery"]["status"] == "completed"
-    index_url = run["log_upload"]["url"]
-    index_body = case.comments[index_url.rsplit("-", 1)[-1]]
-    assert "完整 CI 运行日志" in index_body and "[第 1 段]" in index_body
-    parts = [body for body in case.comments.values() if body.startswith("### Teamwork CI 完整日志")]
-    assert len(parts) > 1
-    exported = "".join(html.unescape(re.search(r"<pre>(.*)</pre>", part, re.S).group(1)) for part in parts)
-    assert case.full_output in exported
-    assert "日志开头" in exported and "日志结束" in exported
-    assert "split-private-secret" not in exported and "provider-secret" not in exported
-    assert all(len(body.encode("utf-8")) <= GITHUB_COMMENT_BODY_BYTES for body in case.comments.values())
-    assert all(body.count("</pre>") == 1 and body.count("</details>") == 1 for body in parts)
-    assert all("#preflight=" not in call.kwargs["target_url"] for call in case.remote.set_commit_status.call_args_list)
-    final_url = case.remote.set_commit_status.call_args.kwargs["target_url"]
-    if status == "success":
-        assert final_url == index_url
-    else:
-        report = case.comments[final_url.rsplit("-", 1)[-1]]
-        assert "失败末尾输出" in report and final_url == index_url
-        assert "<summary>末尾输出</summary>" in report
-        assert "查看失败输出与诊断报告" not in index_body
+    assert run["log_upload"]["url"] == case.web_url + "/artifacts/1"
+    assert case.remote.set_commit_status.call_args.kwargs["target_url"] == case.web_url + "#issuecomment-1"
+    assert case.created == ["1"] and len(case.artifacts) == 1
+    body = case.comments["1"]
+    assert "**末尾输出**" in body and "失败末尾输出" in body
+    assert "日志开头" not in body and case.full_output not in body
+    assert case.web_url + "/artifacts/1" in body
+    assert "<details>\n<summary>如何开启预览" in body
+    assert all(label in body for label in ("Feature preview", "Pull Request Artifacts", "**On**", "Preview"))
+    assert "无需开启预览" not in body and "#preflight=" not in body
+    report = next(iter(case.artifacts.values()))
+    assert case.full_output in html.unescape(report)
+    assert "日志开头" in report and "日志结束" in report
+    assert "split-private-secret" not in report and "provider-secret" not in report
+    assert report.count("</pre>") == 1 and "</details>" not in report
 
 
-async def test_github_partial_failure_resumes_without_duplicate_parts(github_logs):
-    """部分评论已成功时保留映射，后台重试不会再次新建相同分段。"""
+@pytest.mark.parametrize("status", ["success", "cancelled"])
+async def test_github_non_failure_is_silent_even_with_legacy_job(github_logs, status):
+    """通过和取消不排队，升级前遗留的任务也不能再创建报告。"""
 
     case = github_logs
+    target = CommitStatusTarget(project=case.repository.project, sha=case.result.head_sha)
+    result = case.result.model_copy(update={"status": status, "remote_status_target": target})
+    case.store.finish_preflight_run(result)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, result)
+    assert case.store.get_preflight_log_delivery(result.run_id) is None
+    case.store.enqueue_preflight_log_delivery(result.run_id)
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert case.store.get_preflight_log_delivery(result.run_id)["status"] == "obsolete"
+    assert not case.created and not case.artifacts
+    case.remote.set_commit_status.assert_awaited_once()
+
+
+async def test_github_partial_failure_resumes_without_duplicate_parts(github_logs, monkeypatch):
+    """上传中断后保留末尾输出，重启后只传未完成的卷，所有入口仍在原评论。"""
+
+    case = github_logs
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.ARTIFACT_BYTES", 96 * 1024)
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    failed = False
 
-    async def fail_second(repository, number, body):
-        """只让第二段首次写入失败，模拟常见网络中断。"""
+    async def fail_second(repository, number, **kwargs):
+        """第二卷返回失败，验证已完成的首卷不会重新写入。"""
 
-        nonlocal failed
-        if "展开第 2 段日志" in body and not failed:
-            failed = True
+        if kwargs["name"].endswith("-0002"):
             raise ProviderError("临时发布失败 provider-secret")
-        return await case.create(repository, number, body)
+        return await case.put(repository, number, **kwargs)
 
-    case.remote.create_change_request_comment.side_effect = fail_second
-    worker = PreflightLogWorker(lambda: case.config, case.store)
-    await worker.drain()
+    case.remote.put_ci_artifact.side_effect = fail_second
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
     job = case.store.get_preflight_log_delivery(case.result.run_id)
     assert job["status"] == "queued" and job["attempts"] == 1
-    assert case.store.get_preflight_log_upload(case.result.run_id)["comment_body_bytes"] == GITHUB_COMMENT_BODY_BYTES
-    assert "provider-secret" not in job["error"]
+    assert "provider-secret" not in job["error"] and "provider-secret" not in case.comments["1"]
     assert case.store.get_preflight_run(case.result.run_id)["status"] == "failure"
+    assert "暂未上传成功" in case.comments["1"] and "失败末尾输出" in case.comments["1"]
+    assert "/artifacts/" not in case.comments["1"]
+    case.remote.put_ci_artifact.side_effect = case.put
     case.store.update_preflight_log_delivery(case.result.run_id, 1, status="queued", attempts=1)
-    await worker.drain()
+    await PreflightLogWorker(lambda: case.config, StateStore(case.config.database.path)).drain()
     assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
-    assert sum("展开第 1 段日志" in body for body in case.comments.values()) == 1
-    assert not any("展开第 1 段日志" in call.args[2] for call in case.remote.update_change_request_comment.await_args_list)
-    assert sum("<summary>完整 CI 运行日志</summary>" in body for body in case.comments.values()) == 1
-    count = len(case.created)
-    await worker.drain()
-    assert len(case.created) == count
+    assert len(case.artifacts) > 1 and case.created == ["1"]
+    assert case.remote.put_ci_artifact.await_count == len(case.artifacts) + 1
+    assert "暂未上传成功" not in case.comments["1"]
+    raw = []
+    for n, report in enumerate(case.artifacts.values(), 1):
+        assert len(report.encode()) <= 96 * 1024
+        assert f"[第 {n} 卷]({case.web_url}/artifacts/{n})" in case.comments["1"]
+        raw.append(html.unescape(report.split("<pre>")[1].split("</pre>")[0]))
+    assert case.full_output in "".join(raw)
 
 
 async def test_github_old_report_stops_without_overwriting_new_run(github_logs):
@@ -192,14 +215,14 @@ async def test_github_old_report_stops_without_overwriting_new_run(github_logs):
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def hold(repository, number, body):
+    async def hold(repository, number, **kwargs):
         """第一段发送中允许新运行抢先进入，随后检查旧任务停止。"""
 
         entered.set()
         await release.wait()
-        return await case.create(repository, number, body)
+        return await case.put(repository, number, **kwargs)
 
-    case.remote.create_change_request_comment.side_effect = hold
+    case.remote.put_ci_artifact.side_effect = hold
     task = asyncio.create_task(PreflightLogWorker(lambda: case.config, case.store).drain())
     try:
         await asyncio.wait_for(entered.wait(), 3)
@@ -225,12 +248,12 @@ async def test_github_without_failure_comment_links_log_directory(github_logs):
     await PreflightLogWorker(lambda: case.config, case.store).drain()
     url = case.store.get_preflight_log_upload(case.result.run_id)["url"]
     assert case.remote.set_commit_status.call_args.kwargs["target_url"] == url
-    assert "完整 CI 运行日志" in case.comments[url.rsplit("-", 1)[-1]]
-    assert not any("Teamwork 本地 CI 未通过" in body for body in case.comments.values())
+    assert url == case.web_url + "/artifacts/1" and not case.created
+    case.remote.create_change_request_comment.assert_not_awaited()
 
 
 def _use_short_log(case, text="完整日志首行😀\n失败末尾输出\n完整日志末行\n"):
-    """替换完整日志，用于验证内嵌及不同平台预算下的拆分边界。"""
+    """替换完整日志，用于验证短日志和分卷边界。"""
 
     with case.store.connect() as connection:
         connection.execute("DELETE FROM preflight_logs WHERE run_id=?", (case.result.run_id,))
@@ -238,41 +261,6 @@ def _use_short_log(case, text="完整日志首行😀\n失败末尾输出\n完�
         case.result.run_id, stream="stdout", event_type="output",
         payload=text,
     )
-
-
-@pytest.mark.parametrize("status", ["success", "failure", "timed_out"])
-async def test_github_short_log_has_only_one_ci_comment(github_logs, status):
-    """普通日志直接并入主评论，失败摘要、完整输出和晚到诊断不各发一条。"""
-
-    case = github_logs
-    _use_short_log(case)
-    case.result = case.result.model_copy(update={"status": status})
-    case.store.finish_preflight_run(case.result)
-    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    original = case.created[0] if case.created else None
-    await PreflightLogWorker(lambda: case.config, case.store).drain()
-    assert len(case.comments) == 1 and len(case.created) == 1
-    url = case.store.get_preflight_log_upload(case.result.run_id)["url"]
-    comment_id = url.rsplit("-", 1)[-1]
-    assert original is None or comment_id == original
-    body = case.comments[comment_id]
-    assert "<summary>完整 CI 运行日志</summary>" in body
-    assert "完整日志首行😀" in body and "完整日志末行" in body
-    assert "[第 1 段]" not in body
-    assert len(body.encode()) < 60 * 1024
-    if status != "success":
-        case.store.begin_preflight_diagnosis(case.result.run_id, "diagnosis")
-        case.store.finish_preflight_diagnosis(case.result.run_id, status="completed", report="晚到诊断：断言错误")
-        await ManagedCommentService(case.config, case.store).publish_latest(
-            repository_id=case.repository.id, number=7, namespace="preflight",
-            slot=case.repository.preflight.status_context, source_generation=1,
-            source_head_sha=case.result.head_sha, body="更新诊断",
-            replace_existing=False, update_existing=True, preflight_run_id=case.result.run_id,
-            refresh_preflight_body=True,
-        )
-        assert len(case.comments) == 1 and len(case.created) == 1
-        assert "晚到诊断：断言错误" in case.comments[comment_id]
-        assert "完整日志末行" in case.comments[comment_id]
 
 
 async def test_github_legacy_three_comments_merge_before_cleanup(github_logs):
@@ -302,14 +290,14 @@ async def test_github_legacy_three_comments_merge_before_cleanup(github_logs):
     case.store.update_preflight_log_delivery(case.result.run_id, 1, status="queued", attempts=1)
     await worker.drain()
     assert set(case.comments) == {"1", "4", "user-comment"}
-    assert "完整日志首行😀" in case.comments["1"]
-    assert case.store.get_preflight_log_upload(case.result.run_id)["url"] == case.web_url + "#issuecomment-1"
+    assert "完整日志首行😀" not in case.comments["1"] and "/artifacts/1" in case.comments["1"]
+    assert case.store.get_preflight_log_upload(case.result.run_id)["url"] == case.web_url + "/artifacts/1"
     assert case.store.list_preflight_log_comments(case.result.run_id, 1) == []
     assert len(case.created) == 4
 
 
 async def test_github_full_log_and_diagnosis_share_existing_report(github_logs):
-    """完整日志与诊断能放下时缩短重复尾部，不能因此多发目录或日志评论。"""
+    """完整日志只进入报告，失败摘要与诊断共享评论。"""
 
     case = github_logs
     _use_short_log(case)
@@ -326,35 +314,10 @@ async def test_github_full_log_and_diagnosis_share_existing_report(github_logs):
     await PreflightLogWorker(lambda: case.config, case.store).drain()
     assert len(case.comments) == 1 and len(case.created) == 1
     body = next(iter(case.comments.values()))
-    assert "完整输出首行😀" in body and "末尾错误" in body
+    assert "完整输出首行😀" not in body and "末尾错误" in body
+    assert "完整输出首行😀" in next(iter(case.artifacts.values()))
     assert report.strip() in body
     assert len(body.encode()) < 60 * 1024
-
-
-@pytest.mark.parametrize("status", ["success", "failure"])
-@pytest.mark.parametrize("text", ["x" * 180000, "中文😀<>&\n" * 5000])
-async def test_github_large_single_comment_preserves_complete_log_and_report(github_logs, status, text):
-    """六十至二百四十 KiB 的最终正文保持单条，中文转义与长诊断均不能提前截断。"""
-
-    case = github_logs
-    _use_short_log(case, text)
-    case.result = case.result.model_copy(update={"status": status})
-    case.store.finish_preflight_run(case.result)
-    report = "诊断证据😀\n" * 3000
-    if status == "failure":
-        case.store.begin_preflight_diagnosis(case.result.run_id, "diagnosis")
-        case.store.finish_preflight_diagnosis(case.result.run_id, status="completed", report=report)
-    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    await PreflightLogWorker(lambda: case.config, case.store).drain()
-    assert len(case.comments) == 1
-    body = next(iter(case.comments.values()))
-    assert 60 * 1024 < len(body.encode()) <= GITHUB_COMMENT_BODY_BYTES
-    assert text in html.unescape(body)
-    if status == "failure":
-        assert report.strip() in body and "后续内容已截断" not in body
-    upload = case.store.get_preflight_log_upload(case.result.run_id)
-    assert upload["status"] == "completed" and upload["comment_body_bytes"] == GITHUB_COMMENT_BODY_BYTES
-    assert case.store.get_preflight_run(case.result.run_id)["attempts"] == 1
 
 
 @pytest.mark.parametrize("kind", ["github", "gitlab"])
@@ -379,107 +342,6 @@ async def test_managed_comment_provider_budget_counts_final_utf8_body(github_log
     with pytest.raises(ValueError, match=f"不能超过 {budget // 1024} KiB"):
         await publish(body=body + "x", **arguments)
     assert len(case.created) == 1
-
-
-@pytest.mark.parametrize("status", ["success", "failure"])
-@pytest.mark.parametrize("log_size", [100000, 500000])
-async def test_github_explicit_size_rejection_reflows_and_keeps_smaller_budget(github_logs, status, log_size):
-    """创建与更新明确超长时仅降级一次，诊断补写和重复发布不能再次试大正文。"""
-
-    case = github_logs
-    text = "日志首行😀\n" + "x" * log_size + "\n日志末行"
-    _use_short_log(case, text)
-    case.result = case.result.model_copy(update={"status": status})
-    case.store.finish_preflight_run(case.result)
-    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    original_create = case.remote.create_change_request_comment.side_effect
-    original_update = case.remote.update_change_request_comment.side_effect
-    rejected = []
-
-    async def create(repository, number, body):
-        """平台模拟更小的正文限制，不把网络或鉴权错误伪装成超长。"""
-
-        if len(body.encode()) > 60 * 1024:
-            rejected.append(body)
-            raise ProviderCommentTooLong("平台拒绝超长正文")
-        return await original_create(repository, number, body)
-
-    async def update(repository, comment_id, body, **kwargs):
-        """已有失败摘要的更新请求也会遇到相同的长度校验。"""
-
-        if len(body.encode()) > 60 * 1024:
-            rejected.append(body)
-            raise ProviderCommentTooLong("平台拒绝超长正文")
-        return await original_update(repository, comment_id, body, **kwargs)
-
-    case.remote.create_change_request_comment.side_effect = create
-    case.remote.update_change_request_comment.side_effect = update
-    worker = PreflightLogWorker(lambda: case.config, case.store)
-    await worker.drain()
-    upload = case.store.get_preflight_log_upload(case.result.run_id)
-    assert upload["status"] == "completed" and upload["comment_body_bytes"] == 60 * 1024
-    assert len(rejected) == 1
-    assert all(len(body.encode()) <= 60 * 1024 for body in case.comments.values())
-    parts = [body for body in case.comments.values() if body.startswith("### Teamwork CI 完整日志")]
-    exported = "".join(html.unescape(re.search(r"<pre>(.*)</pre>", body, re.S).group(1)) for body in parts)
-    assert text in exported
-    if status == "failure":
-        case.store.begin_preflight_diagnosis(case.result.run_id, "diagnosis")
-        case.store.finish_preflight_diagnosis(case.result.run_id, status="completed", report="迟到诊断证据")
-        await ManagedCommentService(case.config, case.store).publish_latest(
-            repository_id=case.repository.id, number=7, namespace="preflight",
-            slot=case.repository.preflight.status_context, source_generation=1,
-            source_head_sha=case.result.head_sha, body="更新诊断",
-            replace_existing=False, update_existing=True, preflight_run_id=case.result.run_id,
-            refresh_preflight_body=True,
-        )
-        assert any("迟到诊断证据" in body for body in case.comments.values())
-    count = len(case.created)
-    case.store.enqueue_preflight_log_delivery(case.result.run_id, refresh=True)
-    await worker.drain()
-    assert len(rejected) == 1 and len(case.created) == count
-    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
-    assert case.store.get_preflight_run(case.result.run_id)["attempts"] == 1
-
-
-async def test_github_fallback_partial_failure_resumes_without_large_retry(github_logs):
-    """降级后第二段网络失败时保存小预算和第一段映射，后台恢复不会重复大正文。"""
-
-    case = github_logs
-    _use_short_log(case, "x" * 100000)
-    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    original_update = case.remote.update_change_request_comment.side_effect
-    rejected = []
-    failed = False
-
-    async def update(repository, comment_id, body, **kwargs):
-        """第一次合并被平台明确拒绝，之后的小正文正常更新。"""
-
-        if len(body.encode()) > 60 * 1024:
-            rejected.append(body)
-            raise ProviderCommentTooLong("平台正文过长")
-        return await original_update(repository, comment_id, body, **kwargs)
-
-    async def create(repository, number, body):
-        """只中断降级后的第二段首次创建，保留第一段的平台证据。"""
-
-        nonlocal failed
-        if "展开第 2 段日志" in body and not failed:
-            failed = True
-            raise ProviderError("临时网络错误")
-        return await case.create(repository, number, body)
-
-    case.remote.update_change_request_comment.side_effect = update
-    case.remote.create_change_request_comment.side_effect = create
-    worker = PreflightLogWorker(lambda: case.config, case.store)
-    await worker.drain()
-    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "queued"
-    assert case.store.get_preflight_log_upload(case.result.run_id)["comment_body_bytes"] == 60 * 1024
-    case.store.update_preflight_log_delivery(case.result.run_id, 1, status="queued", attempts=1)
-    await worker.drain()
-    assert len(rejected) == 1
-    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
-    assert sum("展开第 1 段日志" in body for body in case.comments.values()) == 1
 
 
 @pytest.mark.parametrize("method", ["POST", "PATCH"])
@@ -542,30 +404,8 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
     assert case.store.get_preflight_log_delivery(case.result.run_id)["revision"] == 0
 
 
-async def test_github_combined_body_between_54_and_60_kib_stays_single(github_logs):
-    """保留旧截图边界回归：约五十五 KiB 正文不能再被摘要预算误拆。"""
-
-    case = github_logs
-    _use_short_log(case)
-    text = "日志首行😀\n" + "x" * 43000 + "\n日志末行"
-    with case.store.connect() as connection:
-        connection.execute("DELETE FROM preflight_logs WHERE run_id=?", (case.result.run_id,))
-    case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=text)
-    case.result = case.result.model_copy(update={"output": text[-26000:]})
-    case.store.finish_preflight_run(case.result)
-    case.store.begin_preflight_diagnosis(case.result.run_id, "diagnosis")
-    report = "诊断证据\n" + "e" * 8000
-    case.store.finish_preflight_diagnosis(case.result.run_id, status="completed", report=report)
-    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    await PreflightLogWorker(lambda: case.config, case.store).drain()
-    assert len(case.comments) == 1
-    body = next(iter(case.comments.values()))
-    assert 54 * 1024 < len(body.encode()) <= 60 * 1024
-    assert report in body and "日志首行😀" in body and "日志末行" in body
-
-
-async def test_github_late_diagnosis_requeues_and_merges_temporary_part(github_logs):
-    """先预留未知诊断而产生续页，实际报告较短时必须自动回收续页并更新原评论。"""
+async def test_github_late_diagnosis_keeps_artifact(github_logs):
+    """晚到诊断直接补入原评论，无需重新上传或重排日志。"""
 
     case = github_logs
     _use_short_log(case)
@@ -578,7 +418,7 @@ async def test_github_late_diagnosis_requeues_and_merges_temporary_part(github_l
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
     worker = PreflightLogWorker(lambda: case.config, case.store)
     await worker.drain()
-    assert len(case.comments) > 1
+    assert len(case.comments) == 1
     first_revision = case.store.get_preflight_log_delivery(case.result.run_id)["revision"]
     executor = SimpleNamespace(execute=AsyncMock(return_value=AgentResult(
         run_id="diagnostic-run", root_run_id="diagnostic-run", agent_name="ci-failure-diagnoser",
@@ -586,10 +426,11 @@ async def test_github_late_diagnosis_requeues_and_merges_temporary_part(github_l
     )))
     assert await diagnose_ci_failure(case.config, case.store, executor, case.event, case.result)
     job = case.store.get_preflight_log_delivery(case.result.run_id)
-    assert job["status"] == "queued" and job["revision"] > first_revision
+    assert job["status"] == "completed" and job["revision"] == first_revision
     await worker.drain()
     assert len(case.comments) == 1 and "1" in case.comments
-    assert "日志首行" in case.comments["1"] and "日志末行" in case.comments["1"]
+    assert "/artifacts/1" in case.comments["1"] and "日志首行" not in case.comments["1"]
+    case.remote.put_ci_artifact.assert_awaited_once()
     assert "诊断证据：业务断言失败" in case.comments["1"]
     assert case.store.list_preflight_log_comments(case.result.run_id, 1) == []
 
@@ -624,8 +465,8 @@ async def test_github_refresh_during_delivery_survives_old_completion(github_log
 
 
 @pytest.mark.parametrize("outcome", ["failed", "skipped", "cancelled"])
-async def test_github_diagnosis_without_report_releases_reserved_space(github_logs, outcome):
-    """诊断失败、取消或缺失 Agent 时，也要释放预留空间并自动收回临时续页。"""
+async def test_github_diagnosis_without_report_keeps_artifact(github_logs, outcome):
+    """诊断失败、取消或缺失 Agent 时，仍保留完整日志的原生入口。"""
 
     case = github_logs
     _use_short_log(case)
@@ -638,7 +479,7 @@ async def test_github_diagnosis_without_report_releases_reserved_space(github_lo
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
     worker = PreflightLogWorker(lambda: case.config, case.store)
     await worker.drain()
-    assert len(case.comments) > 1
+    assert len(case.comments) == 1
     if outcome == "skipped":
         case.config.agents.pop(case.repository.preflight.failure_diagnosis_agent)
     error = asyncio.CancelledError() if outcome == "cancelled" else RuntimeError("模拟诊断失败")
@@ -649,26 +490,11 @@ async def test_github_diagnosis_without_report_releases_reserved_space(github_lo
     else:
         await diagnose_ci_failure(case.config, case.store, executor, case.event, case.result)
     assert case.store.get_preflight_diagnosis(case.result.run_id)["status"] == outcome
-    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "queued"
+    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
     await worker.drain()
     assert len(case.comments) == 1 and "1" in case.comments
-    assert "<summary>完整 CI 运行日志</summary>" in case.comments["1"]
-
-
-async def test_github_large_directory_is_grouped(github_logs, monkeypatch):
-    """目录自身过长时创建分组索引，各段日志仍能逐级访问。"""
-
-    case = github_logs
-    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.DIRECTORY_BYTES", 400)
-    case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=case.full_output * 4)
-    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
-    await PreflightLogWorker(lambda: case.config, case.store).drain()
-    url = case.store.get_preflight_log_upload(case.result.run_id)["url"]
-    root = case.comments[url.rsplit("-", 1)[-1]]
-    assert "[日志目录 1]" in root
-    group_url = re.search(r"\[日志目录 1\]\(([^)]+)\)", root).group(1)
-    group = case.comments[group_url.rsplit("-", 1)[-1]]
-    assert "[第 1 段]" in group
+    assert "/artifacts/1" in case.comments["1"]
+    case.remote.put_ci_artifact.assert_awaited_once()
 
 
 async def test_github_completed_log_retries_only_link_delivery(github_logs):
@@ -685,6 +511,7 @@ async def test_github_completed_log_retries_only_link_delivery(github_logs):
     await PreflightLogWorker(lambda: case.config, case.store).drain()
     assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
     assert len(case.created) == count
+    case.remote.put_ci_artifact.assert_awaited_once()
 
 
 async def test_github_deleted_failure_report_is_recreated_before_linking(github_logs):
@@ -729,8 +556,7 @@ async def test_github_diagnosis_and_log_keep_each_others_content(github_logs, di
     assert "诊断结论：业务断言失败" in report
     assert "<summary>CI 失败诊断报告</summary>" in report
     assert "失败末尾输出" in report
-    assert "<summary>完整 CI 运行日志</summary>" in report
-    assert "[第 1 段]" in report
+    assert "/artifacts/1" in report and case.created == ["1"]
 
 
 @pytest.mark.parametrize("url,valid", [
@@ -761,3 +587,111 @@ async def test_github_uses_only_native_comment_permalink(github_logs, url, valid
         else:
             with pytest.raises(ProviderError, match="平台永久链接"):
                 await provider.change_request_comment_url(case.repository, 7, "123")
+
+
+@pytest.mark.parametrize("status", [200, 201])
+async def test_github_put_ci_artifact_by_name(github_logs, status):
+    """首传与同名重试均使用 PR 的 Artifact API，网页地址只能来自可信编号。"""
+
+    case = github_logs
+    provider = GitHubProvider("github-main", case.config.providers["github-main"], case.config.scanner, token="test")
+    await provider.close()
+
+    def handler(request):
+        """验证请求版本只针对 Artifact 接口，响应中的任意链接都不能写入评论。"""
+
+        assert request.method == "PUT"
+        assert request.url.path == "/repos/owner/demo/pulls/7/artifacts/Teamwork-CI-001"
+        assert request.headers["X-GitHub-Api-Version"] == "2026-03-10"
+        assert json.loads(request.content) == {
+            "type": "embedded_html", "body": "<pre>测试</pre>", "commit_oid": case.result.head_sha,
+        }
+        return httpx.Response(status, json={"number": 8, "id": 42, "html_url": "https://other.invalid/"})
+
+    provider.client = httpx.AsyncClient(base_url=provider.config.base_url, transport=httpx.MockTransport(handler))
+    async with provider:
+        link = await provider.put_ci_artifact(
+            case.repository, 7, name="Teamwork-CI-001", body="<pre>测试</pre>", head_sha=case.result.head_sha,
+        )
+        assert link == case.web_url + "/artifacts/8"
+        assert "X-GitHub-Api-Version" not in provider.client.headers
+
+
+@pytest.mark.parametrize("status,number", [(403, None), (422, None), (201, "42"), (201, False), (201, 0)])
+async def test_github_invalid_artifact_response_never_leaks_body(github_logs, status, number):
+    """平台拒绝、错误编号和响应正文都不能变成可点击链接或明文错误。"""
+
+    case = github_logs
+    provider = GitHubProvider("github-main", case.config.providers["github-main"], case.config.scanner, token="test")
+    await provider.close()
+    provider.client = httpx.AsyncClient(
+        base_url=provider.config.base_url, transport=httpx.MockTransport(
+            lambda request: httpx.Response(status, json={"number": number, "message": "sensitive-output"}),
+        ),
+    )
+    async with provider:
+        with pytest.raises(ProviderError) as error:
+            await provider.put_ci_artifact(
+                case.repository, 7, name="Teamwork-CI-001", body="sensitive-output", head_sha=case.result.head_sha,
+            )
+    assert "sensitive-output" not in str(error.value)
+
+
+async def test_github_real_size_limit_and_escaped_html(github_logs):
+    """超过实测单卷上限的原始日志，转义后每卷仍在预算内，拼回原文无缺失。"""
+
+    case = github_logs
+    text = "中文😀&</pre><script>example</script>\n" * 430_000
+    assert len(text.encode()) > 16 * 1024 * 1024
+    _use_short_log(case, text)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert len(case.artifacts) >= 2 and case.created == ["1"]
+    assert "/artifacts/2" in case.comments["1"] and "example" not in case.comments["1"]
+    chunks = []
+    for report in case.artifacts.values():
+        assert len(report.encode()) <= 15 * 1024 * 1024
+        assert "<script>" not in report and report.count("</pre>") == 1
+        chunks.append(html.unescape(report.split("<pre>")[1].split("</pre>")[0]))
+    assert text in "".join(chunks)
+
+
+async def test_github_large_directory_stays_in_one_comment(github_logs, monkeypatch):
+    """连卷号目录都太长时引用 PR 的 Artifacts 列表，不能回退到评论续页。"""
+
+    case = github_logs
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.ARTIFACT_BYTES", 96 * 1024)
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.DIRECTORY_BYTES", 120)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert case.created == ["1"] and len(case.artifacts) > 1
+    assert f"({case.web_url}/artifacts)" in case.comments["1"]
+    assert next(iter(case.artifacts)).rsplit("-", 1)[0] in case.comments["1"]
+
+
+async def test_github_short_log_tail_and_success_cleanup(github_logs):
+    """短日志也使用 Artifact，末尾只显示十二行。下一次通过只清理活动失败评论。"""
+
+    case = github_logs
+    text = "\n".join(f"日志 {n:02}" for n in range(20)) + " split-private-secret\n"
+    _use_short_log(case, text)
+    case.result = case.result.model_copy(update={"output": text})
+    case.store.finish_preflight_run(case.result)
+    executor = PreflightExecutor(case.config, case.store)
+    await executor._publish_terminal_result(case.repository, case.result)
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert "日志 07" not in case.comments["1"] and "日志 08" in case.comments["1"]
+    assert "日志 19" in case.comments["1"] and "split-private-secret" not in case.comments["1"]
+    assert "日志 00" in next(iter(case.artifacts.values()))
+    case.comments["other"] = "人工评论"
+    case.store.begin_preflight_run(
+        proposed_run_id="ci-passed", idempotency_key="ci-passed", event_id=case.event.id,
+        repository_id=case.repository.id, number=7, head_sha=case.result.head_sha,
+        config_revision=case.config.revision, max_attempts=3,
+    )
+    passed = case.result.model_copy(update={"run_id": "ci-passed", "status": "success"})
+    case.store.finish_preflight_run(passed)
+    await executor._publish_terminal_result(case.repository, passed)
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert case.comments == {"other": "人工评论"} and case.created == ["1"]
+    case.remote.put_ci_artifact.assert_awaited_once()
