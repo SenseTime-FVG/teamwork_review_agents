@@ -50,7 +50,9 @@ def _write_redacted(file: BinaryIO, chunks: Iterable[str], redactor: SecretRedac
     file.write(redactor.text(pending).encode("utf-8"))
 
 
-def export_ci_log(store: StateStore, run: dict, file: BinaryIO, redactor: SecretRedactor) -> None:
+def export_ci_log(
+    store: StateStore, run: dict, file: BinaryIO, redactor: SecretRedactor, *, include_comments: bool = True,
+) -> None:
     """导出执行元数据、完整过程及原始输出；旧记录退化时明确提示日志不完整。"""
 
     def chunks() -> Iterable[str]:
@@ -69,6 +71,9 @@ def export_ci_log(store: StateStore, run: dict, file: BinaryIO, redactor: Secret
         has_output = False
         for entry in store.iter_preflight_logs(run["run_id"]):
             if entry["event_type"].startswith("log_upload"):
+                continue
+            # 评论补链期间会追加管理事件，不能改变 GitHub 分卷总长度和已上传卷的摘要。
+            if not include_comments and entry["event_type"].startswith("comment_"):
                 continue
             if entry["event_type"] == "output":
                 has_output = True

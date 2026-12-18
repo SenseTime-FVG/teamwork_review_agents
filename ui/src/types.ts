@@ -836,12 +836,14 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
   // 已发布 CI 终态后，附件仍可独立排队、上传或重试补链。
   log_delivery?: {
     status: "queued" | "running" | "completed" | "failed" | "obsolete";
+    // 清理阶段不再发布报告或改写 CI 状态。
+    cleanup_only?: boolean;
     attempts: number;
     error?: string | null;
   } | null;
   // 附件上传与 CI 结果独立，避免把上传失败展示成测试失败。
   log_upload?: {
-    status: "uploading" | "completed" | "failed";
+    status: "uploading" | "completed" | "failed" | "obsolete";
     attempts: number;
     url?: string | null;
     error?: string | null;

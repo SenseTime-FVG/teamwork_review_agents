@@ -403,6 +403,7 @@ class StateStore:
                 )
             """)
             self._ensure_column(connection, "preflight_log_deliveries", "revision", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(connection, "preflight_log_deliveries", "cleanup_only", "INTEGER NOT NULL DEFAULT 0")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_log_uploads (
                     run_id TEXT NOT NULL,
@@ -1868,25 +1869,36 @@ class StateStore:
             ).fetchone()
         return str(row["run_id"]) if row else None
 
-    def enqueue_preflight_log_delivery(self, run_id: str, *, refresh: bool = False) -> None:
+    def enqueue_preflight_log_delivery(
+        self, run_id: str, *, refresh: bool = False, cleanup_only: bool = False,
+    ) -> None:
         """只把已发布终态的自动 CI 放入附件队列，重复事件不能重置已完成任务。"""
 
         with self.connect() as connection:
             connection.execute(
-                """INSERT OR IGNORE INTO preflight_log_deliveries (run_id, ci_attempt)
-                SELECT run_id, attempts FROM preflight_runs WHERE run_id=?
+                """INSERT OR IGNORE INTO preflight_log_deliveries (run_id, ci_attempt, cleanup_only)
+                SELECT run_id, attempts, ? FROM preflight_runs WHERE run_id=?
                 AND trigger_source='event' AND status_published=1
                 AND status IN ('success', 'failure', 'timed_out', 'error', 'cancelled')""",
-                (run_id,),
+                (cleanup_only, run_id),
             )
             if refresh:
                 # 新诊断是新材料；运行中的旧发布不能用其终态覆盖这次刷新请求。
                 connection.execute(
-                    """UPDATE preflight_log_deliveries SET revision=revision+1,
+                    """UPDATE preflight_log_deliveries SET revision=revision+1, cleanup_only=0,
                     status='queued', attempts=0, error=NULL, next_attempt_at=0
                     WHERE run_id=? AND ci_attempt=(SELECT attempts FROM preflight_runs WHERE run_id=?)""",
                     (run_id, run_id),
                 )
+
+    def mark_preflight_cleanup_only(self, run_id: str, ci_attempt: int, revision: int) -> None:
+        """报告入口已发布。清理重试不能重复发布状态，也不能覆盖并发到达的诊断刷新。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """UPDATE preflight_log_deliveries SET cleanup_only=1
+                WHERE run_id=? AND ci_attempt=? AND revision=?""", (run_id, ci_attempt, revision),
+            )
 
     def pending_preflight_log_deliveries(self) -> list[dict[str, Any]]:
         """读取当前执行尝试的待办；running 项可在进程中断后由租约保护恢复。"""
@@ -1910,7 +1922,7 @@ class StateStore:
                 ON run.run_id=job.run_id AND run.attempts=job.ci_attempt WHERE job.run_id=?""",
                 (run_id,),
             ).fetchone()
-        return dict(row) if row else None
+        return {**dict(row), "cleanup_only": bool(row["cleanup_only"])} if row else None
 
     def update_preflight_log_delivery(
         self, run_id: str, ci_attempt: int, *, status: str, attempts: int,
@@ -1983,6 +1995,52 @@ class StateStore:
                 DO UPDATE SET digest=excluded.digest, url=excluded.url""",
                 (run_id, ci_attempt, part, digest, url),
             )
+
+    def has_preflight_artifacts(self, repository_id: str, number: int, layout_key: str) -> bool:
+        """成功时按需入队。正在发送首卷的上传也要等它结束后再检查。"""
+
+        with self.connect() as connection:
+            return connection.execute(
+                """SELECT 1 FROM preflight_runs AS r
+                JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
+                WHERE r.repository_id=? AND r.number=? AND r.trigger_source='event' AND u.layout_key=?
+                AND (u.status='uploading' OR EXISTS (
+                    SELECT 1 FROM preflight_log_artifacts AS a
+                    WHERE a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
+                )) LIMIT 1""", (repository_id, number, layout_key),
+            ).fetchone() is not None
+
+    def obsolete_preflight_artifacts(self, run: dict, layout_key: str) -> list[dict[str, Any]]:
+        """只查本 PR 已登记的旧卷，保留当前失败报告的所有卷及相同入口。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT a.* FROM preflight_runs AS r
+                JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
+                JOIN preflight_log_artifacts AS a ON a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
+                WHERE r.repository_id=? AND r.number=? AND r.trigger_source='event' AND u.layout_key=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM preflight_log_artifacts AS keep
+                    WHERE keep.run_id=? AND keep.ci_attempt=? AND keep.url=a.url
+                )""",
+                (run["repository_id"], run["number"], layout_key,
+                 run["run_id"] if run["status"] != "success" else None, run["attempts"]),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def forget_preflight_artifact(self, artifact: dict[str, Any]) -> None:
+        """远端确认删除后逐卷保存进度，并撤下包含失效链接的旧目录。"""
+
+        with self.connect() as connection:
+            deleted = connection.execute(
+                """DELETE FROM preflight_log_artifacts
+                WHERE run_id=:run_id AND ci_attempt=:ci_attempt AND part=:part AND url=:url""", artifact,
+            )
+            if deleted.rowcount:
+                connection.execute(
+                    """UPDATE preflight_log_uploads SET status='obsolete', url=NULL, inline_body='', updated_at=?
+                    WHERE run_id=? AND ci_attempt=?""", (time.time(), artifact["run_id"], artifact["ci_attempt"]),
+                )
 
     def list_preflight_log_comments(self, run_id: str, ci_attempt: int) -> list[dict[str, Any]]:
         """只查当前执行尝试受管的日志评论，合并时不能删除其他评论。"""
