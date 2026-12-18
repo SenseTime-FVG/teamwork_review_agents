@@ -71,6 +71,9 @@ class PreflightLogWorker:
                     environment = resolve_repository_process_environment(config, repository, run_id)
                     token = resolve_provider_token(config, config.providers[repository.provider], repository)
                     error = SecretRedactor((*environment.secret_values, token)).text(str(exc) or type(exc).__name__)
+                    # 同一任务可能已经发布完链接，只剩远端清理需要重试。
+                    saved = await asyncio.to_thread(self.store.get_preflight_log_delivery, run_id)
+                    stage = "历史 CI 报告清理" if saved and saved["cleanup_only"] else "日志附件链接发布"
                     await asyncio.to_thread(
                         self.store.update_preflight_log_delivery, run_id, ci_attempt,
                         status="queued" if attempts < MAX_DELIVERY_ATTEMPTS else "failed",
@@ -79,7 +82,7 @@ class PreflightLogWorker:
                     )
                     await asyncio.to_thread(
                         self.store.append_preflight_log, run_id, stream="stderr",
-                        event_type="log_upload_delivery_error", payload=f"日志附件链接发布失败（不影响 CI 结果）：{error}",
+                        event_type="log_upload_delivery_error", payload=f"{stage}失败（不影响 CI 结果）：{error}",
                     )
         except LockTimeoutError:
             # 其他进程正在处理同一任务，等待后续队列扫描即可。

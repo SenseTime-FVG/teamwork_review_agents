@@ -23,7 +23,10 @@ from .environment import (
     resolve_repository_process_environment,
 )
 from .git_auth import GitCredentialContext
-from .github_ci_logs import clean_legacy_log_comments, ensure_github_log_report, github_log_details
+from .github_ci_logs import (
+    ARTIFACT_LAYOUT, clean_github_log_artifacts, clean_legacy_log_comments,
+    ensure_github_log_report, github_log_details,
+)
 from .filesystem import temporary_directory
 from .dependency_cache import RepositoryCacheUsage
 from .locks import LockCancelledError, ResourceLease
@@ -773,10 +776,17 @@ class PreflightExecutor:
         """只做本地入队，附件传输由独立后台任务处理。"""
 
         kind = self.config.providers[repository.provider].kind
-        if kind == "github" and result.status not in {"failure", "timed_out", "error"}:
-            return
         try:
-            await asyncio.to_thread(self.store.enqueue_preflight_log_delivery, result.run_id)
+            if kind == "github" and result.status not in {"failure", "timed_out", "error"}:
+                # 成功时只为遗留分卷排队，普通通过和取消不产生任何报告任务。
+                if result.status != "success" or result.number is None or not await asyncio.to_thread(
+                    self.store.has_preflight_artifacts, repository.id, result.number, ARTIFACT_LAYOUT,
+                ):
+                    return
+            await asyncio.to_thread(
+                self.store.enqueue_preflight_log_delivery, result.run_id,
+                cleanup_only=kind == "github" and result.status == "success",
+            )
         except Exception as exc:
             await self._append_log(result.run_id, f"CI 附件任务入队失败：{type(exc).__name__}",
                                    stream="stderr", event_type="log_upload_error")
@@ -796,10 +806,15 @@ class PreflightExecutor:
         provider_config = self.config.providers[repository.provider]
         github = provider_config.kind == "github"
         if github and (
-            run["status"] not in {"failure", "timed_out", "error"}
+            run["trigger_source"] != "event" or run["number"] is None or not run["status_published"]
+            or run["status"] not in {"success", "failure", "timed_out", "error"}
             or (run["status"] == "error" and run["attempts"] <= self.config.runtime.event_retry_count)
         ):
-            # 升级前已入队的成功、取消任务和仍在重试的异常也不能发报告。
+            # 取消、手动运行和仍在重试的异常不触发发布或清理。
+            return "obsolete"
+        if github and run["status"] == "success" and not await asyncio.to_thread(
+            self.store.has_preflight_artifacts, repository.id, run["number"], ARTIFACT_LAYOUT,
+        ):
             return "obsolete"
         result = PreflightResult.model_validate(run)
         async with create_provider(
@@ -807,6 +822,13 @@ class PreflightExecutor:
             token=resolve_provider_token(self.config, provider_config, repository),
         ) as remote:
             if github:
+                if result.status == "success":
+                    # 前台清理评论若曾失败，在此重试，评论清理完成后才能撤下日志。
+                    await self._sync_failure_comment(repository, result)
+                    return await clean_github_log_artifacts(self.store, repository, run, remote)
+                delivery = run["log_delivery"] or {}
+                if delivery.get("cleanup_only"):
+                    return await clean_github_log_artifacts(self.store, repository, run, remote)
                 try:
                     url = await ensure_github_log_report(self.config, self.store, repository, run, remote)
                 except Exception:
@@ -821,25 +843,34 @@ class PreflightExecutor:
                     repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
                 )
                 await clean_legacy_log_comments(self.store, repository, run, remote)
-            else:
-                url = await ensure_gitlab_log_upload(self.config, self.store, repository, run_id, remote)
+                if not await self._link_log_status(repository, result, ci_attempt):
+                    return "obsolete"
+                if delivery:
+                    await asyncio.to_thread(
+                        self.store.mark_preflight_cleanup_only, run_id, ci_attempt, delivery["revision"],
+                    )
+                return await clean_github_log_artifacts(self.store, repository, run, remote)
+            url = await ensure_gitlab_log_upload(self.config, self.store, repository, run_id, remote)
         if not url:
             return "failed"
-        if result.remote_status_target is None:
-            raise RuntimeError("缺少本次 CI 的固定状态位置，不能猜测流水线补发附件链接")
-        if not github and result.status in {"failure", "timed_out", "error"}:
+        if result.status in {"failure", "timed_out", "error"}:
             diagnosis = await asyncio.to_thread(self.store.get_preflight_diagnosis, run_id)
             if result.status != "error" or (diagnosis and diagnosis["status"] == "completed"):
                 # 评论先补日志入口或重建已删除的活动报告，再把状态指向最终评论。
                 await self._sync_failure_comment(repository, result, replace_existing=False, update_existing=True)
+        return "completed" if await self._link_log_status(repository, result, ci_attempt) else "obsolete"
+
+    async def _link_log_status(self, repository, result: PreflightResult, ci_attempt: int) -> bool:
+        """只给仍然有效的 CI 终态补链，便于确认新入口生效后再清理旧卷。"""
+
+        if result.remote_status_target is None:
+            raise RuntimeError("缺少本次 CI 的固定状态位置，不能猜测流水线补发附件链接")
         target = await self._set_remote_status(
             repository, result.head_sha, state={"timed_out": "failure"}.get(result.status, result.status),
-            description=_status_description(result), run_id=run_id, number=result.number,
+            description=_status_description(result), run_id=result.run_id, number=result.number,
             target=result.remote_status_target, attachment_attempt=ci_attempt,
         )
-        if target is None:
-            return "obsolete"
-        return "completed"
+        return target is not None
 
     async def _sync_failure_comment(
         self,
@@ -852,10 +883,8 @@ class PreflightExecutor:
     ) -> None:
         """维护当前 PR 的单条活动 CI 失败评论。"""
 
-        if (
-            not repository.preflight.publish_failure_comment
-            or result.number is None
-        ):
+        github_success = result.status == "success" and self.config.providers[repository.provider].kind == "github"
+        if result.number is None or (not repository.preflight.publish_failure_comment and not github_success):
             return
         service = ManagedCommentService(self.config, self.store)
         slot = repository.preflight.status_context
@@ -875,6 +904,7 @@ class PreflightExecutor:
                 number=result.number,
                 namespace="preflight",
                 slot=slot,
+                preflight_run_id=result.run_id if github_success else None,
             )
             if deleted:
                 await self._append_log(

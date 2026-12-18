@@ -205,6 +205,13 @@ class BaseProvider(ABC):
 
         raise ProviderError("当前平台不支持 PR Artifacts")
 
+    async def delete_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, url: str,
+    ) -> None:
+        """只删除已记录且与当前 PR 对应的 CI 报告。"""
+
+        raise ProviderError("当前平台不支持清理 PR Artifacts")
+
     async def change_request_comment_url(
         self, repository: RepositoryConfig, number: int, comment_id: str,
     ) -> str | None:
@@ -252,11 +259,13 @@ class BaseProvider(ABC):
         except (httpx.HTTPError, ValueError) as exc:
             raise ProviderError(f"Provider {self.name} 请求失败：{path}：{exc}") from exc
 
-    async def delete_resource(self, path: str, *, missing_ok: bool = False) -> None:
+    async def delete_resource(
+        self, path: str, *, missing_ok: bool = False, headers: dict[str, str] | None = None,
+    ) -> None:
         """执行 DELETE；可选择把远端资源已不存在视为成功。"""
 
         try:
-            response = await self.client.delete(path)
+            response = await self.client.delete(path, headers=headers)
             if missing_ok and response.status_code == 404:
                 return
             response.raise_for_status()

@@ -15,7 +15,7 @@ import pytest
 from teamwork_review_agents.config import EnvironmentVariable
 from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
 from teamwork_review_agents.events import detect_events
-from teamwork_review_agents.github_ci_logs import _escaped_log_parts
+from teamwork_review_agents.github_ci_logs import ARTIFACT_LAYOUT, _escaped_log_parts, _reports
 from teamwork_review_agents.managed_comments import (
     GITHUB_COMMENT_BODY_BYTES, ManagedCommentService, comment_body_byte_limit,
 )
@@ -80,16 +80,25 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
         comments.pop(comment_id, None)
 
     artifacts: dict[str, str] = {}
+    artifact_urls: dict[str, str] = {}
 
     async def put(_repository, number, *, name, body, head_sha):
         """模拟按名称更新并返回 PR 内编号，记录完整 HTML 供校验。"""
 
         assert number == 7 and head_sha == result.head_sha
         artifacts[name] = body
-        return f"{web_url}/artifacts/{list(artifacts).index(name) + 1}"
+        return artifact_urls.setdefault(name, f"{web_url}/artifacts/{len(artifact_urls) + 1}")
+
+    async def delete_artifact(repository, number, *, url):
+        """模拟按永久编号清理，已删除的编号不再分配给其他分卷。"""
+
+        assert repository.id == "demo" and number == 7
+        name = next(key for key, link in artifact_urls.items() if link == url)
+        artifacts.pop(name, None)
 
     remote = AsyncMock()
     remote.put_ci_artifact.side_effect = put
+    remote.delete_ci_artifact.side_effect = delete_artifact
     remote.__aenter__.return_value = remote
     remote.create_change_request_comment.side_effect = create
     remote.update_change_request_comment.side_effect = update
@@ -392,6 +401,7 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
         connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN layout_key")
         connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN comment_body_bytes")
         connection.execute("ALTER TABLE preflight_log_deliveries DROP COLUMN revision")
+        connection.execute("ALTER TABLE preflight_log_deliveries DROP COLUMN cleanup_only")
         connection.execute(
             "INSERT INTO preflight_log_uploads (run_id, ci_attempt, status, attempts, url, updated_at) VALUES (?, 1, 'completed', 1, ?, 0)",
             (case.result.run_id, case.web_url + "#issuecomment-3"),
@@ -405,6 +415,7 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
     case.store.mark_preflight_status_published(case.result.run_id)
     case.store.enqueue_preflight_log_delivery(case.result.run_id)
     assert case.store.get_preflight_log_delivery(case.result.run_id)["revision"] == 0
+    assert not case.store.get_preflight_log_delivery(case.result.run_id)["cleanup_only"]
 
 
 async def test_github_late_diagnosis_keeps_artifact(github_logs):
@@ -645,14 +656,14 @@ async def test_github_invalid_artifact_response_never_leaks_body(github_logs, st
     ("", 8, []),
     ("a\nbcde\nfg", 7, ["a\nbcde\n", "fg"]),
     ("a\n\n1234\nz", 6, ["a\n\n", "1234\nz"]),
-    ("甲\n乙乙\n丙", 8, ["甲\n", "乙乙\n", "丙"]),
+    ("甲\n乙乙\n丙", 8, ["甲\n乙", "乙\n丙"]),
     ("abc\r\ndef\r\nx", 8, ["abc\r\n", "def\r\nx"]),
     ("1234\r\nxyz", 5, ["1234", "\r\nxyz"]),
     ("a\n&\n😀\n", 6, ["a\n", "&\n", "😀\n"]),
-    ("\nabcd&😀", 5, ["\n", "abcd", "&", "😀"]),
+    ("\nabcd&😀", 5, ["\nabcd", "&", "😀"]),
 ])
 def test_github_split_prefers_whole_lines(text, limit, expected):
-    """行尾优先，保留空行、换行类型和无换行的最后一行，超长行按字符回退。"""
+    """优先满足卷数和容量，在可行时保留行尾，不能拆开字符、转义实体或 CRLF。"""
 
     parts = list(_escaped_log_parts(io.BytesIO(text.encode()), byte_limit=limit))
     assert all(0 < len(part.encode()) <= limit for part in parts)
@@ -669,11 +680,12 @@ async def test_github_real_size_limit_and_escaped_html(github_logs):
     _use_short_log(case, text)
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
     await PreflightLogWorker(lambda: case.config, case.store).drain()
-    assert len(case.artifacts) >= 2 and case.created == ["1"]
+    sizes = [len(report.encode()) for report in case.artifacts.values()]
+    assert len(sizes) == 4 and max(sizes) - min(sizes) <= 256 and case.created == ["1"]
     assert "/artifacts/2" in case.comments["1"] and "example" not in case.comments["1"]
     chunks = []
     for report in case.artifacts.values():
-        assert len(report.encode()) <= 15 * 1024 * 1024
+        assert len(report.encode()) <= 7 * 1024 * 1024
         assert "<script>" not in report and report.count("</pre>") == 1
         chunks.append(html.unescape(report.split("<pre>")[1].split("</pre>")[0]))
     assert all(chunk.endswith("\n") for chunk in chunks[:-1])
@@ -698,7 +710,7 @@ async def test_github_large_directory_stays_in_one_comment(github_logs, monkeypa
 
 
 async def test_github_short_log_tail_and_success_cleanup(github_logs):
-    """短日志也使用 Artifact，末尾只显示十二行。下一次通过只清理活动失败评论。"""
+    """短日志也使用 Artifact，末尾只显示十二行。下一次通过清理失败评论和 CI 卷，保留人工评论。"""
 
     case = github_logs
     text = "\n".join(f"日志 {n:02}" for n in range(20)) + " split-private-secret\n"
@@ -723,3 +735,246 @@ async def test_github_short_log_tail_and_success_cleanup(github_logs):
     await PreflightLogWorker(lambda: case.config, case.store).drain()
     assert case.comments == {"other": "人工评论"} and case.created == ["1"]
     case.remote.put_ci_artifact.assert_awaited_once()
+
+    assert not case.artifacts
+    assert case.store.preflight_log_artifacts(case.result.run_id, 1) == {}
+    old = case.store.get_preflight_log_upload(case.result.run_id)
+    assert not old["url"] and not old["inline_body"]
+    case.remote.delete_ci_artifact.assert_awaited_once_with(case.repository, 7, url=case.web_url + "/artifacts/1")
+    assert case.remote.set_commit_status.await_count == 3
+
+
+@pytest.mark.parametrize("mib, expected", [(6, 1), (8, 2), (15, 3), (18, 3), (30, 5)])
+def test_github_volumes_average_after_counting(mib, expected):
+    """先求最少卷数再均分。使用真实 HTML 模板，15 MiB 应为三个约 5 MiB 的卷。"""
+
+    data = (b"A" * 127 + b"\n") * (mib * 8192)
+    reports = _reports(io.BytesIO(data), {"number": 7, "head_sha": "a" * 40})
+    sizes = []
+    recovered = 0
+    for body, _ in reports:
+        sizes.append(len(body.encode()))
+        text = body.split("<pre>")[1].split("</pre>")[0]
+        assert text.endswith("\n")
+        assert text.encode() == data[recovered:recovered + len(text)]
+        recovered += len(text)
+    assert recovered == len(data)
+    assert len(sizes) == expected and max(sizes) <= 7 * 1024 * 1024
+    assert max(sizes) - min(sizes) <= 128
+
+
+def test_github_balanced_byte_edges():
+    """含转义的单行也要均分，恰好满卷不多分，接近上限时不能多留一卷尾巴。"""
+
+    for length, count in [(100, 1), (101, 2), (200, 2), (201, 3), (300, 3)]:
+        text = "&" * (length // 5) + "x" * (length % 5)
+        parts = list(_escaped_log_parts(io.BytesIO(text.encode()), byte_limit=100))
+        assert len(parts) == count and max(map(len, parts)) <= 100
+        assert max(map(len, parts)) - min(map(len, parts)) <= 5
+        assert "".join(html.unescape(part) for part in parts) == text
+    data = b"x" * 98 + b"\n" + b"y" * 101
+    assert list(_escaped_log_parts(io.BytesIO(data), byte_limit=100)) == [data[:100].decode(), "y" * 100]
+
+
+@pytest.mark.parametrize("status", [204, 404, 403])
+async def test_github_delete_artifact_is_scoped_to_pr(github_logs, status):
+    """只接受已登记的当前项目、PR 和数字编号，404 可幂等重试，权限失败上抛。"""
+
+    case = github_logs
+    provider = GitHubProvider("github-main", case.config.providers["github-main"], case.config.scanner, token="test")
+    await provider.close()
+    requests = []
+
+    def handler(request):
+        """拒绝传入其他人的名称、其他项目或其他 PR 的地址。"""
+
+        requests.append(request)
+        assert request.method == "DELETE" and request.url.path == "/repos/owner/demo/pulls/7/artifacts/32"
+        assert request.headers["X-GitHub-Api-Version"] == "2026-03-10"
+        return httpx.Response(status)
+
+    provider.client = httpx.AsyncClient(base_url=provider.config.base_url, transport=httpx.MockTransport(handler))
+    url = case.web_url + "/artifacts/32"
+    async with provider:
+        for bad in (url.replace("owner", "other"), url.replace("/7/", "/8/"), url + "?q=1",
+                    url.replace("github.com", "example.org"), url.replace("32", "test")):
+            with pytest.raises(ProviderError):
+                await provider.delete_ci_artifact(case.repository, 7, url=bad)
+        assert not requests
+        if status == 403:
+            with pytest.raises(ProviderError, match="403"):
+                await provider.delete_ci_artifact(case.repository, 7, url=url)
+        else:
+            await provider.delete_ci_artifact(case.repository, 7, url=url)
+    assert len(requests) == 1
+
+
+async def _publish_next_ci(case, run_id, status):
+    """在同一个 PR 和相同提交上模拟新一轮真实 CI，先回写终态，暂不执行后台队列。"""
+
+    case.store.begin_preflight_run(
+        proposed_run_id=run_id, idempotency_key=run_id, event_id=case.event.id,
+        repository_id=case.repository.id, number=7, head_sha=case.result.head_sha,
+        config_revision=case.config.revision, max_attempts=3,
+    )
+    result = case.result.model_copy(update={"run_id": run_id, "status": status})
+    case.store.finish_preflight_run(result)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, result)
+
+
+@pytest.mark.parametrize("comments", [True, False])
+async def test_github_cleanup_only_after_new_links(github_logs, monkeypatch, comments):
+    """失败再次发生时保留旧卷，直到评论和终态链接确认成功，禁止清理其他来源的文件。"""
+
+    case = github_logs
+    case.repository.preflight.publish_failure_comment = comments
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.ARTIFACT_BYTES", 96 * 1024)
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    await worker.drain()
+    old = set(case.artifacts)
+    assert len(old) > 1
+    # 人工上传的同名格式报告不在数据库内，不能按前缀删除。
+    other = "CI 第1卷 - 0123456789ab"
+    case.artifacts[other] = "人工报告"
+    await _publish_next_ci(case, "rerun", "failure")
+    case.remote.put_ci_artifact.side_effect = ProviderError("模拟上传失败")
+    await worker.drain()
+    assert set(case.artifacts) == old | {other}
+    case.remote.put_ci_artifact.side_effect = case.put
+    case.remote.set_commit_status.side_effect = ProviderError("状态补链失败")
+    case.store.update_preflight_log_delivery("rerun", 1, status="queued", attempts=1)
+    await worker.drain()
+    assert old < set(case.artifacts)
+    case.remote.delete_ci_artifact.assert_not_awaited()
+    case.remote.set_commit_status.side_effect = None
+    case.store.update_preflight_log_delivery("rerun", 1, status="queued", attempts=2)
+    await worker.drain()
+    assert len(case.artifacts) == 2 and other in case.artifacts and not old.intersection(case.artifacts)
+    assert case.store.get_preflight_log_delivery("rerun")["status"] == "completed"
+    assert case.store.get_preflight_log_upload("rerun")["status"] == "completed"
+    assert case.remote.delete_ci_artifact.await_count == len(old)
+    assert len(case.comments) == int(comments)
+
+
+async def test_github_cleanup_retry_preserves_live_report(github_logs, monkeypatch):
+    """部分删除失败后从下一卷续清，不能重新上传、发布评论、回写 CI 状态。"""
+
+    case = github_logs
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.ARTIFACT_BYTES", 96 * 1024)
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    await worker.drain()
+    old = len(case.artifacts)
+    await _publish_next_ci(case, "new", "timed_out")
+    remove = case.remote.delete_ci_artifact.side_effect
+
+    async def fail_second(repository, number, *, url):
+        """模拟远端清理中途失败。"""
+
+        if case.remote.delete_ci_artifact.await_count == 2:
+            raise ProviderError("清理失败 provider-secret")
+        await remove(repository, number, url=url)
+
+    case.remote.delete_ci_artifact.side_effect = fail_second
+    await worker.drain()
+    job = case.store.get_preflight_log_delivery("new")
+    assert job["status"] == "queued" and job["cleanup_only"] and "provider-secret" not in job["error"]
+    assert len(case.artifacts) == old
+    assert case.store.get_preflight_run("new")["status"] == "timed_out"
+    writes = case.remote.set_commit_status.await_count
+    comments = case.remote.update_change_request_comment.await_count
+    case.store.update_preflight_log_delivery("new", 1, status="queued", attempts=1)
+    await PreflightLogWorker(lambda: case.config, StateStore(case.config.database.path)).drain()
+    assert case.store.get_preflight_log_delivery("new")["status"] == "completed"
+    assert len(case.artifacts) == 1
+    assert case.remote.put_ci_artifact.await_count == old + 1
+    assert case.remote.set_commit_status.await_count == writes
+    assert case.remote.update_change_request_comment.await_count == comments
+    assert case.remote.delete_ci_artifact.await_count == old + 1
+
+
+async def test_github_success_waits_for_inflight_first_part(github_logs):
+    """第一卷发送尚未返回时 CI 已通过，后台等待登记后清理，不产生遗留报告。"""
+
+    case = github_logs
+    case.repository.preflight.publish_failure_comment = False
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(repository, number, **kwargs):
+        """模拟旧任务已经发出请求，尚未获知远端编号。"""
+
+        entered.set()
+        await release.wait()
+        return await case.put(repository, number, **kwargs)
+
+    case.remote.put_ci_artifact.side_effect = hold
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    old = asyncio.create_task(worker.drain())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await _publish_next_ci(case, "passed", "success")
+        job = case.store.get_preflight_log_delivery("passed")
+        assert job["cleanup_only"] and job["status"] == "queued"
+        cleanup = asyncio.create_task(worker.deliver(job))
+        await asyncio.sleep(0.05)
+        assert not cleanup.done()
+    finally:
+        release.set()
+        await old
+    await asyncio.wait_for(cleanup, 5)
+    assert case.store.get_preflight_log_delivery("passed")["status"] == "completed"
+    assert not case.artifacts and not case.comments
+    case.remote.delete_ci_artifact.assert_awaited_once()
+    assert [c.kwargs["state"] for c in case.remote.set_commit_status.await_args_list] == ["failure", "success"]
+
+
+async def test_github_stale_success_cannot_remove_new_report(github_logs):
+    """成功清理尚未消费就发生下一轮失败，不能清空旧报告或新失败评论。"""
+
+    case = github_logs
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    await worker.drain()
+    old = set(case.artifacts)
+    await _publish_next_ci(case, "passed", "success")
+    await _publish_next_ci(case, "latest", "failure")
+    await worker.deliver(case.store.get_preflight_log_delivery("passed"))
+    assert case.store.get_preflight_log_delivery("passed")["status"] == "obsolete"
+    assert old == set(case.artifacts) and len(case.comments) == 1
+    case.remote.delete_ci_artifact.assert_not_awaited()
+    case.remote.update_change_request_comment.side_effect = ProviderError("无法更新评论")
+    await worker.drain()
+    assert old < set(case.artifacts)
+    case.remote.delete_ci_artifact.assert_not_awaited()
+    assert case.store.get_preflight_log_delivery("latest")["status"] == "queued"
+
+
+async def test_github_cleanup_scope_includes_partial_attempts(github_logs):
+    """覆盖历史尝试和半途失败的已上传卷，跳过其他仓库、PR、手动任务和旧版分段评论。"""
+
+    case = github_logs
+    for rid, repo, number, trigger, layout in [
+        ("other-repo", "elsewhere", 7, "event", ARTIFACT_LAYOUT),
+        ("other-pr", "demo", 8, "event", ARTIFACT_LAYOUT),
+        ("manual", "demo", 7, "manual", ARTIFACT_LAYOUT),
+        ("legacy", "demo", 7, "event", "legacy"),
+        ("previous", "demo", 7, "event", ARTIFACT_LAYOUT),
+    ]:
+        with case.store.connect() as connection:
+            connection.execute(
+                """INSERT INTO preflight_runs
+                (run_id,idempotency_key,repository_id,number,head_sha,config_revision,trigger_source,
+                 status,attempts,started_at) VALUES (?,?,?,?,?,?,?,'error',2,0)""",
+                (rid, rid, repo, number, "a" * 40, "demo", trigger),
+            )
+        case.store.save_preflight_log_upload(rid, 1, status="failed", attempts=1, layout_key=layout)
+        case.store.save_preflight_log_artifact(rid, 1, 1, "hash", f"{case.web_url}/artifacts/123")
+    case.remote.delete_ci_artifact.side_effect = None
+    await _publish_next_ci(case, "passed", "success")
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    case.remote.delete_ci_artifact.assert_awaited_once_with(case.repository, 7, url=case.web_url + "/artifacts/123")
+    assert not case.store.preflight_log_artifacts("previous", 1)
+    for rid in ("other-repo", "other-pr", "manual", "legacy"):
+        assert len(case.store.preflight_log_artifacts(rid, 1)) == 1

@@ -9459,10 +9459,15 @@ function PreflightRunDetailDrawer(props: {
                 {streamError && <div className="alert error">{streamError}；步骤状态仍会继续刷新。</div>}
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
                 <pre ref={liveOutputRef} className="detail-pre preflight-live-output">{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
-                {["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">CI 状态已回写，正在后台发布完整日志并补充平台链接…</p>}
+                {/* 通过后只清理历史报告，避免让用户误以为还在发布成功日志。 */}
+                {["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">
+                  {detail.log_delivery?.cleanup_only ? "正在清理此 PR 的历史 CI 报告…" : "CI 状态已回写，正在后台发布完整日志并补充平台链接…"}
+                </p>}
                 {detail.log_upload?.status === "completed" && detail.log_upload.url && <p><a href={detail.log_upload.url} target="_blank" rel="noreferrer">查看平台上的完整 CI 日志</a></p>}
                 {detail.log_upload?.status === "failed" && <div className="alert error">完整日志发布失败，不影响 CI 结果：{detail.log_upload.error}</div>}
-                {detail.log_delivery?.status === "failed" && detail.log_upload?.status !== "failed" && <div className="alert error">完整日志链接发布失败，不影响 CI 结果：{detail.log_delivery.error}</div>}
+                {detail.log_delivery?.status === "failed" && detail.log_upload?.status !== "failed" && <div className="alert error">
+                  {detail.log_delivery.cleanup_only ? "历史 CI 报告清理失败" : "完整日志链接发布失败"}，不影响 CI 结果。{detail.log_delivery.error}
+                </div>}
               </section>
               {detail.diagnosis && <section className="event-detail-section">
                 <div className="event-detail-section-title">

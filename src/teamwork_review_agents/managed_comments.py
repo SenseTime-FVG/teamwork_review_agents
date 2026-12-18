@@ -472,6 +472,7 @@ class ManagedCommentService:
         number: int,
         namespace: str,
         slot: str,
+        preflight_run_id: str | None = None,
     ) -> int:
         """删除一个命名槽位下全部源代次的远端评论和本地映射。"""
 
@@ -489,6 +490,11 @@ class ManagedCommentService:
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
+            if preflight_run_id is not None:
+                # 锁内排除同时到达的新 CI。旧评论没有运行映射时仍沿用源代次校验。
+                latest = await asyncio.to_thread(self.store.latest_preflight_run_id, repository_id, number)
+                if latest is not None and latest != preflight_run_id:
+                    return 0
             records = await asyncio.to_thread(
                 self.store.list_managed_comments,
                 repository_id=repository_id,

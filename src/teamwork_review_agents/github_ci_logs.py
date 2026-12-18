@@ -19,38 +19,80 @@ from .providers.base import BaseProvider
 from .state import StateStore
 
 
-# 在 GitHub 实测的 16 MiB 边界内为平台变化留出余量，预算包含 HTML 外壳。
-ARTIFACT_BYTES = 15 * 1024 * 1024
+# 上限包含每一卷的 HTML 外壳，控制 GitHub 预览的加载量。
+ARTIFACT_BYTES = 7 * 1024 * 1024
 DIRECTORY_BYTES = 16 * 1024
 REPORT_TIMEOUT_SECONDS = 600
 ARTIFACT_LAYOUT = "github-pr-artifacts-v1"
 
 
+def _escaped_size(file: BinaryIO) -> int:
+    """预扫脱敏后的临时文件，按 html.escape(quote=False) 的字节增量计数。"""
+
+    start = file.tell()
+    size = 0
+    while block := file.read(64 * 1024):
+        size += len(block) + 4 * block.count(b"&") + 3 * (block.count(b"<") + block.count(b">"))
+    file.seek(start)
+    return size
+
+
+def _safe_cut(data: bytearray, cut: int) -> int:
+    """切点落在 UTF-8 字符、转义实体或 CRLF 内时，退回该单元的起点。"""
+
+    while data[cut] & 0xC0 == 0x80:
+        cut -= 1
+    # 转义后的 & 必定是实体起点，最长的 &amp; 占五个字节。
+    amp = data.rfind(b"&", max(0, cut - 4), cut)
+    if amp >= 0 and b";" not in data[amp:cut]:
+        return amp
+    if data[cut - 1:cut + 1] == b"\r\n":
+        return cut - 1
+    return cut
+
+
+def _balanced_cut(data: bytearray, remaining: int, volumes: int, limit: int) -> int:
+    """在平均值附近选最近的行尾，不能把放不下的内容留给最后一卷。"""
+
+    target = (remaining + volumes - 1) // volumes
+    minimum = remaining - (volumes - 1) * limit
+    tolerance = min(64 * 1024, max(5, target // 20))
+    lower = max(minimum, target - tolerance)
+    upper = min(limit, target + tolerance)
+    before = data.rfind(b"\n", lower - 1, target) + 1
+    after = data.find(b"\n", target, upper) + 1
+    if before or after:
+        return before if before and (not after or target - before <= after - target) else after
+
+    # 没有合适的行尾时，按字符切开。恰好满卷时优先保障单卷上限。
+    cut = _safe_cut(data, target)
+    if cut < target:
+        # 最长实体只有五字节，同时检查前后两个边界，避免始终向下取整。
+        for end in range(target + 1, min(limit, cut + 5) + 1):
+            if _safe_cut(data, end) == end:
+                return end if cut < minimum or end - target < target - cut else cut
+    return cut
+
+
 def _escaped_log_parts(file: BinaryIO, *, byte_limit: int) -> Iterator[str]:
-    """尽量保留完整行，单行过长时也不拆开 UTF-8 字符或 HTML 实体。"""
+    """先按单卷上限求最少卷数，再按剩余字节均分，只缓冲一卷及少量预读。"""
 
     if byte_limit < 5:
         raise ValueError("日志分卷空间不足")
+    remaining = _escaped_size(file)
     reader = codecs.getreader("utf-8")(file)
-    part = bytearray()
-    while True:
-        # 普通字符最多 4 字节，转义后最长为 &amp; 的 5 字节。接近边界时逐字判断。
-        count = min(64 * 1024, max(1, (byte_limit - len(part)) // 5))
-        text = reader.read(count)
-        if not text:
-            break
-        block = html.escape(text, quote=False).encode("utf-8")
-        while len(part) + len(block) > byte_limit:
-            # 回退到最后一个行尾。若移出的整行仍放不下，再按完整字符切分。
-            cut = part.rfind(b"\n") + 1
-            if not cut:
-                # 超长单行恰好在 CR 和 LF 之间达到上限时，将两者一起留给下一卷。
-                cut = len(part) - 1 if part.endswith(b"\r") and block == b"\n" else len(part)
-            yield part[:cut].decode("utf-8")
-            del part[:cut]
-        part.extend(block)
-    if part:
-        yield part.decode("utf-8")
+    data = bytearray()
+    while remaining:
+        while len(data) < min(remaining, byte_limit + 1):
+            text = reader.read(64 * 1024)
+            if not text:
+                raise ValueError("导出的日志长度与分卷统计不一致")
+            data.extend(html.escape(text, quote=False).encode("utf-8"))
+        volumes = (remaining + byte_limit - 1) // byte_limit
+        cut = remaining if volumes == 1 else _balanced_cut(data, remaining, volumes, byte_limit)
+        yield data[:cut].decode("utf-8")
+        del data[:cut]
+        remaining -= cut
 
 
 def _reports(file: BinaryIO, run: dict) -> Iterator[tuple[str, str]]:
@@ -122,6 +164,36 @@ def _is_current(store: StateStore, repository: RepositoryConfig, run: dict) -> b
     )
 
 
+def _artifact_lease(store: StateStore, repository: RepositoryConfig, run: dict) -> ResourceLease:
+    """同一 PR 的上传和清理串行执行，防止旧上传在清理结束后才写入分卷记录。"""
+
+    return ResourceLease(
+        store, [f"ci-artifacts:{repository.id}:{run['number']}"], f"ci-artifacts:{uuid.uuid4()}",
+        ttl_seconds=60, timeout_seconds=REPORT_TIMEOUT_SECONDS,
+    )
+
+
+async def clean_github_log_artifacts(
+    store: StateStore, repository: RepositoryConfig, run: dict, remote: BaseProvider,
+) -> str:
+    """仅在新失败报告已发布或 CI 已通过后，按登记的精确链接清理本 PR 的旧卷。"""
+
+    async with _artifact_lease(store, repository, run) as lease:
+        if not await asyncio.to_thread(_is_current, store, repository, run):
+            return "obsolete"
+        if run["status"] != "success":
+            upload = await asyncio.to_thread(store.get_preflight_log_upload, run["run_id"])
+            if not upload or upload["status"] != "completed" or not github_log_details(upload):
+                return "obsolete"
+        artifacts = await asyncio.to_thread(store.obsolete_preflight_artifacts, run, ARTIFACT_LAYOUT)
+        for artifact in artifacts:
+            if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
+                return "obsolete"
+            await remote.delete_ci_artifact(repository, run["number"], url=artifact["url"])
+            await asyncio.to_thread(store.forget_preflight_artifact, artifact)
+        return "completed"
+
+
 async def ensure_github_log_report(
     config: AppConfig, store: StateStore, repository: RepositoryConfig,
     run: dict, remote: BaseProvider,
@@ -132,10 +204,7 @@ async def ensure_github_log_report(
         or run["status"] not in {"failure", "timed_out", "error"}):
         return None
     run_id, attempt = run["run_id"], run["attempts"]
-    async with ResourceLease(
-        store, [f"ci-log-upload:{run_id}:{attempt}"], f"ci-log-upload:{uuid.uuid4()}",
-        ttl_seconds=60, timeout_seconds=35,
-    ):
+    async with _artifact_lease(store, repository, run) as lease:
         if not await asyncio.to_thread(_is_current, store, repository, run):
             return None
         record = await asyncio.to_thread(store.get_preflight_log_upload, run_id)
@@ -163,7 +232,7 @@ async def ensure_github_log_report(
                 saved = await asyncio.to_thread(store.preflight_log_artifacts, run_id, attempt)
                 with tempfile.TemporaryFile(mode="w+b") as file:
                     # 先跨原始块脱敏，再分卷，防止凭据刚好横跨两卷。
-                    await asyncio.to_thread(export_ci_log, store, run, file, redactor)
+                    await asyncio.to_thread(export_ci_log, store, run, file, redactor, include_comments=False)
                     reports = _reports(file, run)
                     while report := await asyncio.to_thread(next, reports, None):
                         body, body_digest = report
@@ -174,7 +243,7 @@ async def ensure_github_log_report(
                         if part in saved and saved[part][0] == digest:
                             urls.append(saved[part][1])
                             continue
-                        if not await asyncio.to_thread(_is_current, store, repository, run):
+                        if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
                             await save("obsolete")
                             return None
                         url = await remote.put_ci_artifact(

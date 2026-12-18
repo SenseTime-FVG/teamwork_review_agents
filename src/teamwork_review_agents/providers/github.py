@@ -77,14 +77,21 @@ class GitHubProvider(BaseProvider):
         )
         return CommitStatusTarget(project=repository.project, sha=sha, ref=ref)
 
+    def _ci_artifact_prefix(self, repository: RepositoryConfig, number: int) -> str:
+        """上传和删除使用相同的网页地址规则，不能跨平台、项目或 PR 操作。"""
+
+        api = urlsplit(self.config.base_url)
+        if api.scheme not in {"http", "https"} or not api.hostname or api.username is not None:
+            raise ProviderError("GitHub API 地址不能用于构造报告链接")
+        origin = "https://github.com" if api.netloc == "api.github.com" else f"{api.scheme}://{api.netloc}"
+        return f"{origin}/{quote(repository.project, safe='/')}/pull/{number}/artifacts/"
+
     async def put_ci_artifact(
         self, repository: RepositoryConfig, number: int, *, name: str, body: str, head_sha: str,
     ) -> str:
         """每卷使用固定名称，响应丢失后再次 PUT 仍更新同一份报告。"""
 
-        api = urlsplit(self.config.base_url)
-        if api.scheme not in {"http", "https"} or not api.hostname or api.username is not None:
-            raise ProviderError("GitHub API 地址不能用于构造报告链接")
+        prefix = self._ci_artifact_prefix(repository, number)
         path = f"repos/{repository.project}/pulls/{number}/artifacts/{quote(name, safe='')}"
         try:
             response = await self.client.put(
@@ -103,8 +110,21 @@ class GitHubProvider(BaseProvider):
         artifact_number = payload.get("number") if isinstance(payload, dict) else None
         if type(artifact_number) is not int or artifact_number < 1:
             raise ProviderError("GitHub PR Artifact 未返回有效编号")
-        origin = "https://github.com" if api.netloc == "api.github.com" else f"{api.scheme}://{api.netloc}"
-        return f"{origin}/{quote(repository.project, safe='/')}/pull/{number}/artifacts/{artifact_number}"
+        return f"{prefix}{artifact_number}"
+
+    async def delete_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, url: str,
+    ) -> None:
+        """只接受上传时生成的本 PR 数字编号，已手动删除的卷视为清理成功。"""
+
+        prefix = self._ci_artifact_prefix(repository, number)
+        match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)", url)
+        if not match:
+            raise ProviderError("GitHub CI 报告链接与当前 PR 不匹配，已跳过删除")
+        await self.delete_resource(
+            f"repos/{repository.project}/pulls/{number}/artifacts/{match[1]}",
+            missing_ok=True, headers={"X-GitHub-Api-Version": "2026-03-10"},
+        )
 
     async def create_change_request_comment(
         self,
