@@ -27,7 +27,7 @@ ARTIFACT_LAYOUT = "github-pr-artifacts-v1"
 
 
 def _escaped_log_parts(file: BinaryIO, *, byte_limit: int) -> Iterator[str]:
-    """按转义后的 UTF-8 字节分卷，既不截断字符也不拆分 HTML 实体。"""
+    """尽量保留完整行，单行过长时也不拆开 UTF-8 字符或 HTML 实体。"""
 
     if byte_limit < 5:
         raise ValueError("日志分卷空间不足")
@@ -40,9 +40,14 @@ def _escaped_log_parts(file: BinaryIO, *, byte_limit: int) -> Iterator[str]:
         if not text:
             break
         block = html.escape(text, quote=False).encode("utf-8")
-        if len(part) + len(block) > byte_limit:
-            yield part.decode("utf-8")
-            part.clear()
+        while len(part) + len(block) > byte_limit:
+            # 回退到最后一个行尾。若移出的整行仍放不下，再按完整字符切分。
+            cut = part.rfind(b"\n") + 1
+            if not cut:
+                # 超长单行恰好在 CR 和 LF 之间达到上限时，将两者一起留给下一卷。
+                cut = len(part) - 1 if part.endswith(b"\r") and block == b"\n" else len(part)
+            yield part[:cut].decode("utf-8")
+            del part[:cut]
         part.extend(block)
     if part:
         yield part.decode("utf-8")
@@ -69,7 +74,7 @@ def _reports(file: BinaryIO, run: dict) -> Iterator[tuple[str, str]]:
         yield body, hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def _report_links(urls: list[str], name: str) -> str:
+def _report_links(urls: list[str], run_tag: str) -> str:
     """链接和开启说明共用一条失败评论，极长目录使用 GitHub 自带的报告列表。"""
 
     if len(urls) == 1:
@@ -80,7 +85,7 @@ def _report_links(urls: list[str], name: str) -> str:
         if len(links.encode("utf-8")) > DIRECTORY_BYTES:
             index = urls[0].rsplit("/", 1)[0]
             links = (
-                f"[查看全部 {len(urls)} 卷日志]({index})，在列表中搜索 `{name}`。"
+                f"[查看全部 {len(urls)} 卷日志]({index})，在列表中搜索运行标识 `{run_tag}`。"
                 f" [第一卷]({urls[0]}) · [最后一卷]({urls[-1]})"
             )
     return (
@@ -140,7 +145,8 @@ async def ensure_github_log_report(
         token = resolve_provider_token(config, config.providers[repository.provider], repository)
         environment = resolve_repository_process_environment(config, repository, run_id)
         redactor = SecretRedactor((*environment.secret_values, token))
-        name = f"Teamwork-CI-{stable_hash(run_id)[:16]}-{attempt}"
+        # 卷号放在侧栏可见的开头，同一执行的各卷使用相同后缀，方便搜索。
+        run_tag = stable_hash(run_id, attempt)[:12]
 
         async def save(status: str, **fields: str) -> None:
             """状态与链接绑定执行尝试，不能更新到下一次运行。"""
@@ -160,8 +166,11 @@ async def ensure_github_log_report(
                     await asyncio.to_thread(export_ci_log, store, run, file, redactor)
                     reports = _reports(file, run)
                     while report := await asyncio.to_thread(next, reports, None):
-                        body, digest = report
+                        body, body_digest = report
                         part = len(urls) + 1
+                        name = f"CI 第{part}卷 - {run_tag}"
+                        # 同名且内容相同才能跳过上传，避免跨版本续传混用新旧卷名。
+                        digest = stable_hash(name, body_digest)
                         if part in saved and saved[part][0] == digest:
                             urls.append(saved[part][1])
                             continue
@@ -169,7 +178,7 @@ async def ensure_github_log_report(
                             await save("obsolete")
                             return None
                         url = await remote.put_ci_artifact(
-                            repository, run["number"], name=f"{name}-{part:04d}",
+                            repository, run["number"], name=name,
                             body=body, head_sha=run["head_sha"],
                         )
                         await asyncio.to_thread(store.save_preflight_log_artifact, run_id, attempt, part, digest, url)
@@ -177,7 +186,7 @@ async def ensure_github_log_report(
                 if not await asyncio.to_thread(_is_current, store, repository, run):
                     await save("obsolete")
                     return None
-                await save("completed", url=urls[0], inline_body=_report_links(urls, name))
+                await save("completed", url=urls[0], inline_body=_report_links(urls, run_tag))
                 return urls[0]
         except Exception as exc:
             await save("failed", error=redactor.text(str(exc) or type(exc).__name__))
