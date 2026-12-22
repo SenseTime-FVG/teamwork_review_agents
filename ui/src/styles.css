@@ -1202,3 +1202,17 @@ tbody tr:last-child td { border-bottom: 0; }
   .browser-update-notice { font-size: 12px; padding: 8px 12px; }
   .main:has(.browser-update-notice) .run-drawer-layer:has(.provider-detail-drawer, .skill-document-drawer) { top: 84px; }
 }
+
+/* 依赖与进程设置默认折叠，现有仓库仍可直接编辑正式命令。 */
+.ci-options { margin-top: 14px; padding: 13px; background: #0b131e; border: 1px solid #263547; border-radius: 8px; }
+.ci-options summary { color: var(--bright); font-size: 12px; font-weight: 600; cursor: pointer; }
+.ci-options summary span { color: var(--muted); margin-left: 10px; font-weight: 400; font-size: 11px; }
+.ci-options .form-grid { margin-top: 12px; }
+.ci-options .nested-section { margin-top: 14px; }
+@media (min-width: 981px) {
+  .ci-options .env-row { grid-template-columns: minmax(110px, 1fr) minmax(110px, 140px) minmax(120px, 1.4fr) auto auto 31px; }
+}
+/* 运行详情只显示实际执行过的阶段。 */
+.ci-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 14px; margin: 12px 0 0; }
+.ci-times dt { color: var(--muted); font-size: 11px; }
+.ci-times dd { margin: 5px 0 0; color: var(--bright); font: 600 13px var(--mono); }

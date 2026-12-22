@@ -14,9 +14,12 @@ import tarfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+from weakref import WeakValueDictionary
 
 from .config import AppConfig, RepositoryConfig
 from .filesystem import remove_tree
@@ -33,7 +36,9 @@ MAX_SNAPSHOT_BYTES_PER_REPOSITORY = 5 * 1024 * 1024 * 1024
 SNAPSHOT_DIRECTORY_NAME = "workspace-snapshots"
 METADATA_FILE_NAME = "metadata.json"
 ARCHIVE_FILE_NAME = "artifacts.tar"
-_LOCK = threading.RLock()
+# 按归档目录互斥，避免一个大仓库的解包阻塞其他仓库或 Agent 的快照。
+_LOCKS = WeakValueDictionary()
+_LOCK_REGISTRY = threading.Lock()
 
 DEPENDENCY_FILE_NAMES = frozenset(
     {
@@ -90,6 +95,21 @@ class WorkspaceSnapshotError(RuntimeError):
 
 class WorkspaceSnapshotCancelled(WorkspaceSnapshotError):
     """表示用户在快照创建或恢复期间取消了当前操作。"""
+
+
+@contextmanager
+def _snapshot_lock(root: Path, cancel_check: Callable[[], bool] | None = None) -> Iterator[None]:
+    """同目录的归档、恢复及回收串行，等待期间响应取消，空闲锁自动释放。"""
+
+    with _LOCK_REGISTRY:
+        lock = _LOCKS.setdefault(root.resolve(), threading.Lock())
+    while not lock.acquire(timeout=0.25):
+        if cancel_check is not None and cancel_check():
+            raise WorkspaceSnapshotCancelled("等待依赖快照已取消")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def workspace_snapshot_root(
@@ -162,22 +182,28 @@ def workspace_preparation_signature(
     )
 
 
-def _hash_file(path: Path) -> str:
+def _hash_file(path: Path, cancel_check: Callable[[], bool] | None = None) -> str:
     """流式计算文件摘要，避免大型锁文件一次性进入内存。"""
 
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if cancel_check is not None and cancel_check():
+                raise WorkspaceSnapshotCancelled("快照校验已取消")
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def _dependency_descriptors(workspace: Path) -> list[dict[str, Any]]:
+def _dependency_descriptors(
+    workspace: Path, cancel_check: Callable[[], bool] | None = None,
+) -> list[dict[str, Any]]:
     """收集仓库中的常见依赖描述文件，不进入安装产物目录。"""
 
     resolved = workspace.resolve()
     descriptors: list[dict[str, Any]] = []
     for root, directories, files in os.walk(resolved, followlinks=False):
+        if cancel_check is not None and cancel_check():
+            raise WorkspaceSnapshotCancelled("依赖清单检查已取消")
         directories[:] = sorted(
             name
             for name in directories
@@ -198,7 +224,7 @@ def _dependency_descriptors(workspace: Path) -> list[dict[str, Any]]:
                 {
                     "path": relative,
                     "size": path.stat().st_size,
-                    "sha256": _hash_file(path),
+                    "sha256": _hash_file(path, cancel_check),
                 }
             )
     return descriptors
@@ -532,18 +558,24 @@ def restore_workspace_snapshot(
     repository: RepositoryConfig,
     fingerprint: str,
     *,
+    snapshot_root: Path | None = None,
     cancel_check: Callable[[], bool] | None = None,
     environment: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """安全恢复命中快照；不存在时返回空。"""
 
-    root = workspace_snapshot_root(config, repository)
+    root = snapshot_root or workspace_snapshot_root(config, repository)
     directory = _snapshot_directory(root, fingerprint)
-    with _LOCK:
+    with _snapshot_lock(root, cancel_check):
         metadata = _read_metadata(directory)
         if metadata is None:
             return None
         archive = directory / ARCHIVE_FILE_NAME
+        if snapshot_root and (
+            archive.stat().st_size != metadata.get("size_bytes")
+            or _hash_file(archive, cancel_check) != metadata.get("sha256")
+        ):
+            raise WorkspaceSnapshotError("CI 依赖快照校验失败")
         trusted_python = _trusted_python_targets(repository, environment)
         interpreter_links: list[tarfile.TarInfo] = []
         seen: set[str] = set()
@@ -597,16 +629,13 @@ def invalidate_workspace_snapshot(
     config: AppConfig,
     repository: RepositoryConfig,
     fingerprint: str,
+    *, snapshot_root: Path | None = None,
 ) -> None:
     """删除一份已经确认损坏的快照。"""
 
-    with _LOCK:
-        remove_tree(
-            _snapshot_directory(
-                workspace_snapshot_root(config, repository),
-                fingerprint,
-            )
-        )
+    root = snapshot_root or workspace_snapshot_root(config, repository)
+    with _snapshot_lock(root):
+        remove_tree(_snapshot_directory(root, fingerprint))
 
 
 def _cleanup_snapshots(root: Path, protected: Path) -> None:
@@ -629,13 +658,15 @@ def _cleanup_snapshots(root: Path, protected: Path) -> None:
         reverse=True,
     )
     total = sum(int(metadata.get("size_bytes") or 0) for _, metadata in items)
-    for index, (directory, metadata) in enumerate(items):
-        over_count = index >= MAX_SNAPSHOTS_PER_REPOSITORY
-        over_size = total > MAX_SNAPSHOT_BYTES_PER_REPOSITORY
-        if directory == protected or (not over_count and not over_size):
-            continue
-        total -= int(metadata.get("size_bytes") or 0)
-        remove_tree(directory)
+    remaining = len(items)
+    # 容量不足时从最久未使用的快照开始淘汰，优先保留最近预热的依赖。
+    for directory, metadata in reversed(items):
+        if remaining <= MAX_SNAPSHOTS_PER_REPOSITORY and total <= MAX_SNAPSHOT_BYTES_PER_REPOSITORY:
+            break
+        if directory != protected:
+            total -= int(metadata.get("size_bytes") or 0)
+            remaining -= 1
+            remove_tree(directory)
 
 
 def create_workspace_snapshot(
@@ -644,13 +675,16 @@ def create_workspace_snapshot(
     fingerprint: str,
     preparation_signature: str,
     *,
+    snapshot_root: Path | None = None,
+    artifact_paths: list[Path] | None = None,
     source_head: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     environment: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """把准备成功后的未跟踪产物原子保存为仓库级快照。"""
 
-    artifacts = _artifact_paths(repository.workspace)
+    # CI 只传入显式声明的产物，Agent 沿用原来的 Git 未跟踪文件列表。
+    artifacts = _artifact_paths(repository.workspace) if artifact_paths is None else artifact_paths
     if not artifacts:
         return None
     estimated_size = 0
@@ -662,9 +696,9 @@ def create_workspace_snapshot(
         raise WorkspaceSnapshotError("准备产物超过仓库级快照空间上限")
     resolved_source_head = source_head or _workspace_head(repository.workspace)
 
-    root = workspace_snapshot_root(config, repository)
+    root = snapshot_root or workspace_snapshot_root(config, repository)
     target = _snapshot_directory(root, fingerprint)
-    with _LOCK:
+    with _snapshot_lock(root, cancel_check):
         existing = _read_metadata(target)
         if existing is not None:
             return existing
@@ -704,6 +738,8 @@ def create_workspace_snapshot(
                 "source_head": resolved_source_head,
                 "steps": _step_payload(repository),
             }
+            if snapshot_root:
+                metadata["sha256"] = _hash_file(archive, cancel_check)
             (temporary / METADATA_FILE_NAME).write_text(
                 json.dumps(metadata, ensure_ascii=False, indent=2),
                 encoding="utf-8",

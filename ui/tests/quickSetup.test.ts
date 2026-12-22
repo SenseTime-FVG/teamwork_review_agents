@@ -146,3 +146,20 @@ test("第 6 步指出无效字段及命令序号，关闭时不校验隐藏的�
   assert.match(preflightError({ ...ci, steps: [{ ...step, timeout_seconds: -1 }] })!, /步骤 1 的超时/);
   assert.equal(preflightError({ ...ci, enabled: false, timeout_seconds: 0 }), undefined);
 });
+
+test("CI 准备步骤与正式检查独立，开启快照时必须指定产物", () => {
+  // 原命令继续作为正式步骤，新增选项按需启用。
+  const step = { name: "test", command: ["npm", "test"] };
+  const draft = preflightDefaults({ enabled: true, steps: [step] });
+  assert.deepEqual(draft.prepare_steps, []);
+  assert.equal(draft.snapshot_enabled, false);
+  assert.equal(draft.cancel_superseded, false);
+  const cached = { ...draft, snapshot_enabled: true, cancel_superseded: true, environment: { WORKERS: "4" } };
+  assert.match(preflightError(cached)!, /准备步骤/);
+  const ready = { ...cached, prepare_steps: [{ name: "install", command: ["npm", "ci"] }], snapshot_paths: ["node_modules"] };
+  assert.equal(preflightError(ready), undefined);
+  assert.match(preflightError({ ...ready, cache_enabled: false })!, /仓库缓存/);
+  assert.match(preflightError({ ...ready, prepare_steps: [{ name: "install", command: [""] }] })!, /准备步骤 1/);
+  assert.deepEqual(setupPreflight(document, [], ready).request, ready);
+  assert.deepEqual(ready.steps, [step]);
+});

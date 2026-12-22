@@ -203,7 +203,11 @@ def build_setup_document(
     repository.update(project=project, clone_url=remote, display_name=request.display_name.strip() or project)
     if request.preflight is not None:
         # 只更新当前仓库。单独关闭门禁时保留原命令和诊断设置，便于再次启用。
-        repository.setdefault("preflight", {}).update(request.preflight.model_dump(exclude_unset=True))
+        saved_ci = repository.setdefault("preflight", {})
+        changes = request.preflight.model_dump(exclude_unset=True)
+        if "environment" in changes:
+            changes["environment"] = _setup_variables(changes["environment"], saved_ci.get("environment", {}))
+        saved_ci.update(changes)
     token_name = providers[repository["provider"]]["token_env"]
     if request.environment is not None:
         # 第 2 步单独管理平台凭证。即使清空公共变量也保留已有凭证及其暴露设置。
@@ -298,7 +302,7 @@ def setup_summary(config: AppConfig, repository_id: str) -> dict[str, Any]:
         # 摘要依据合并后的事件规则生成，不回显命令、参数和日志内容。
         "preflight": {
             "enabled": repository.preflight.enabled,
-            "step_count": len(repository.preflight.steps),
+            "step_count": len(repository.preflight.prepare_steps) + len(repository.preflight.steps),
             "timeout_seconds": repository.preflight.timeout_seconds,
             "rules": [
                 rule.name for rule in config.rules

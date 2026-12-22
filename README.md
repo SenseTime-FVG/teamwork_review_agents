@@ -649,6 +649,8 @@ Preflight 在临时 detached worktree 中校验准确的 MR / PR Head SHA，不�
 
 默认启用的 `cache_enabled` 会为每个仓库建立稳定缓存根目录，并把 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer、Playwright、Puppeteer 和 Deno 等常见缓存定向到该目录。同一仓库跨分支、跨 PR 共享下载缓存，但临时 worktree、HOME 和安装产物仍按运行隔离。仓库详情中的“执行 CI / 预热缓存”会针对远端默认分支最新提交启动不限时、可取消的手动 CI；它不创建 MR / PR 事件、不触发 Agent，也不回写 Commit Status。运行概览、事件详情和运行与日志页使用同一个 CI 详情抽屉持续显示 Git 阶段、当前步骤与命令输出。
 
+仓库详情和一键配置第 6 步支持 CI 独立环境变量、依赖快照预热和新提交自动取消旧 CI。快照和取消默认关闭。依赖安装可放在 `prepare_steps` 中，命中时只跳过安装，原有 `steps` 仍完整执行。CI 详情会显示各阶段耗时和快照命中情况。详见[依赖快照与通用提速](docs/preflight-ci.md#依赖快照与通用提速)。
+
 可选的 `publish_failure_comment` 默认关闭。开启后，自动 MR / PR CI 首次失败会创建一条包含 Head SHA、失败步骤、退出码和有界末尾输出的评论；新的真实失败先删除旧评论，再在时间线底部创建最新评论，同时始终只保留一条活动失败评论。缓存复用失败不会反复刷新评论，当前最新源版本通过时删除全部历史代次失败评论且不发布成功评论。手动仓库 CI 没有关联 PR，因此始终不评论。评论回写异常只记录在 CI 日志中，不会改变真实 CI 结论。
 
 每个 CI 步骤本质上是一条“执行程序 + 参数数组”，不是隐式拼接的一整段 Bash。简单检查可直接配置为 `python -m pytest`、`npm test` 等参数数组；复杂流程建议由目标仓库维护 `ci/preflight.sh`，再配置 `bash ci/preflight.sh`。仓库页提供相同的结构化步骤编辑器。
