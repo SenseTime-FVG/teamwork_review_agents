@@ -198,6 +198,7 @@ class StateStore:
                     workspace_path TEXT,
                     workspace_status TEXT,
                     workspace_reason TEXT,
+                    workspace_started_at REAL,
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     cancel_source TEXT,
                     concurrency_acquired INTEGER NOT NULL DEFAULT 0,
@@ -472,6 +473,7 @@ class StateStore:
             self._ensure_column(connection, "agent_runs", "workspace_path", "TEXT")
             self._ensure_column(connection, "agent_runs", "workspace_status", "TEXT")
             self._ensure_column(connection, "agent_runs", "workspace_reason", "TEXT")
+            self._ensure_column(connection, "agent_runs", "workspace_started_at", "REAL")
             self._ensure_workspace_indexes(connection)
             self._ensure_column(connection, "agent_runs", "repository_id", "TEXT")
             self._ensure_column(
@@ -2918,7 +2920,8 @@ class StateStore:
             row = connection.execute(
                 """
                 SELECT run_id, root_run_id, parent_run_id, status, attempts,
-                       cancel_source, retryable, queue_reason
+                       cancel_source, retryable, queue_reason, repository_id, started_at,
+                       workspace_path, workspace_status, workspace_reason, workspace_started_at
                 FROM agent_runs WHERE idempotency_key = ?
                 """,
                 (idempotency_key,),
@@ -2984,6 +2987,14 @@ class StateStore:
                 if service_interrupted or deferred
                 else int(row["attempts"]) + 1
             )
+            # 重试沿用运行 ID。前次独立目录可能还在等待锁，不能在排队时丢失其归属。
+            keep_workspace = (
+                row["workspace_status"] in {"active", "retained"}
+                and bool(row["workspace_path"])
+                and (repository_id is None or row["repository_id"] == repository_id)
+            )
+            # 旧库首次重试时仍能从尚未覆盖的 started_at 取得原尝试时间。
+            workspace_start = row["workspace_started_at"] if row["workspace_started_at"] is not None else row["started_at"]
             connection.execute(
                 """
                 UPDATE agent_runs
@@ -2993,8 +3004,8 @@ class StateStore:
                     trigger_source = ?, trigger_context = ?, error = NULL,
                     error_code = NULL, retryable = 1,
                     final_message = NULL, events = NULL, usage = NULL,
-                    workspace_path = NULL, workspace_status = NULL,
-                    workspace_reason = NULL, cancel_requested = 0,
+                    workspace_path = ?, workspace_status = ?, workspace_reason = ?,
+                    workspace_started_at = ?, cancel_requested = 0,
                     cancel_source = NULL, concurrency_acquired = 0,
                     queue_reason = NULL,
                     started_at = ?, finished_at = NULL
@@ -3017,6 +3028,10 @@ class StateStore:
                         if trigger_context is not None
                         else None
                     ),
+                    row["workspace_path"] if keep_workspace else None,
+                    "retained" if keep_workspace else None,
+                    row["workspace_reason"] if keep_workspace else None,
+                    workspace_start if keep_workspace else None,
                     now,
                     row["run_id"],
                 ),
@@ -3473,16 +3488,19 @@ class StateStore:
         status: str,
         reason: str | None = None,
     ) -> None:
-        """保存本次运行的实际工作区与清理状态。"""
+        """保存本轮实际工作区，前置检查失败时不得覆盖前次待回收的自有目录。"""
 
         with self.connect() as connection:
             connection.execute(
                 """
                 UPDATE agent_runs
-                SET workspace_path = ?, workspace_status = ?, workspace_reason = ?
+                SET workspace_path = ?, workspace_status = ?, workspace_reason = ?,
+                    workspace_started_at = CASE WHEN ? IN ('active', 'retained') THEN started_at END
                 WHERE run_id = ?
+                  AND (? != 'not-created' OR COALESCE(workspace_path, '') = ''
+                       OR COALESCE(workspace_status, '') NOT IN ('active', 'retained'))
                 """,
-                (path, status, reason, run_id),
+                (path, status, reason, status, run_id, status),
             )
 
     @staticmethod
@@ -3502,7 +3520,8 @@ class StateStore:
         with self.connect() as connection:
             row = connection.execute(
                 "SELECT run_id, root_run_id, repository_id, status, workspace_path, "
-                "workspace_status, workspace_reason, started_at, finished_at FROM agent_runs WHERE run_id = ?",
+                "workspace_status, workspace_reason, workspace_started_at, started_at, finished_at "
+                "FROM agent_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
         return dict(row) if row else None

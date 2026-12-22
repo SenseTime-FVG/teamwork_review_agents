@@ -887,3 +887,120 @@ async def test_storage_actions_are_exclusive_and_skip_maintenance(cleanup_world)
     manager.maintenance_check = lambda: True
     with pytest.raises(cleanup.CleanupSkipped):
         manager.start_storage_task("cleanup")
+
+
+@pytest.mark.parametrize("stage", ["sandbox", "git"])
+async def test_retry_failure_keeps_previous_checkout_for_delayed_cleanup(
+    terminal_world, snapshot_factory, monkeypatch, stage,
+):
+    """连续重试在沙盒或 Git 阶段失败，重启后仍可按原标记回收独立目录。"""
+
+    config, store, _, create = terminal_world
+    target = create(days=1)
+    mark_pending(store, target)
+    previous = store.workspace_cleanup_record(target.name)
+    config.runtime.codex.execution_mode = "cli"
+    config.runtime.event_retry_count = 2
+    config.agents["code-reviewer"].sandbox = "danger-full-access"
+    event = detect_events(None, snapshot_factory(provider="github-main"), emit_initial=True)[0]
+    store.save_snapshot_and_events(event.current_snapshot, [event])
+    executor = AgentExecutor(config, store)
+
+    def stop(*args, **kwargs):
+        """只模拟准备失败，不调用外部服务。"""
+        raise CodexRuntimeError("模拟准备失败", error_code="test_retry_failure", retryable=True)
+
+    monkeypatch.setattr("teamwork_review_agents.executor.check_runtime_readiness",
+                        stop if stage == "sandbox" else lambda *args, **kwargs: None)
+    monkeypatch.setattr("teamwork_review_agents.executor.prepare_change_request_workspace", stop)
+
+    # 让终态回收暂时拿不到使用锁，确保后台补偿也会识别上一次尝试的旧标记。
+    async with ResourceLease(store, [workspace_usage_lock_key(target)], target.name, ttl_seconds=60, timeout_seconds=0):
+        for attempt in (2, 3):
+            with pytest.raises(AgentExecutionError) as raised:
+                await executor.execute(agent_name="code-reviewer", event=event, idempotency_key=target.name)
+            assert raised.value.error_code == "test_retry_failure"
+            current = store.get_run(target.name)
+            assert current["attempts"] == attempt
+            assert current["started_at"] > previous["started_at"]
+            assert current["workspace_path"] == str(target)
+            assert current["workspace_started_at"] == previous["started_at"]
+            assert current["workspace_status"] == "retained"
+            assert target.is_dir()
+
+    resumed = cleanup.WorkspaceCleanupManager(lambda: config, StateStore(config.database.path))
+    await resumed._storage_task("retry")
+    assert not target.exists() and not retained_marker_path(target).exists()
+    assert store.workspace_cleanup_record(target.name)["workspace_status"] == "removed"
+
+
+def retry_checkout(store, target, repository_id="demo"):
+    """通过正式的重试事务复用测试工作区的运行 ID。"""
+
+    reservation = store.begin_agent_run(
+        proposed_run_id=str(uuid.uuid4()), root_run_id=None, parent_run_id=None,
+        idempotency_key=target.name, event_id=None, rule_name=None, agent_name="test",
+        resource_key="test", prompt="", max_attempts=3, repository_id=repository_id,
+    )
+    assert reservation and reservation.run_id == target.name
+
+
+@pytest.mark.parametrize("status,repo", [
+    ("inherited", "demo"), ("removed", "demo"), ("not-created", "demo"), ("retained", "other"),
+])
+def test_retry_never_adopts_unowned_or_removed_directory(cleanup_world, status, repo):
+    """父目录、已清理、未创建及不同仓库的路径不能成为新尝试的自有目录。"""
+
+    _, store, _, create = cleanup_world
+    target = create()
+    # 直接构造已有记录，避免运行期的防覆盖逻辑阻止模拟旧库的未创建状态。
+    with store.connect() as db:
+        db.execute("UPDATE agent_runs SET workspace_status=? WHERE run_id=?", (status, target.name))
+    retry_checkout(store, target, repo)
+    current = store.workspace_cleanup_record(target.name)
+    assert current["workspace_path"] is None and current["workspace_status"] is None
+    assert current["workspace_started_at"] is None
+    assert target.exists()
+
+
+def test_retry_uses_new_start_when_checkout_is_prepared_again(cleanup_world):
+    """成功重建工作区后，标记校验必须改用新一轮的开始时间。"""
+
+    _, store, _, create = cleanup_world
+    target = create(days=1)
+    retry_checkout(store, target)
+    current = store.workspace_cleanup_record(target.name)
+    assert current["workspace_started_at"] < current["started_at"]
+    store.update_agent_run_workspace(target.name, path=str(target), status="active")
+    assert store.workspace_cleanup_record(target.name)["workspace_started_at"] == current["started_at"]
+
+
+async def test_legacy_workspace_retry_keeps_original_time_and_rejects_older_marker(cleanup_world):
+    """旧库首次重试使用原尝试时间，重试后仍拒绝更早的过期标记。"""
+
+    _, store, manager, create = cleanup_world
+    target = create(days=10)
+    with store.connect() as db:
+        db.execute("ALTER TABLE agent_runs DROP COLUMN workspace_started_at")
+    store.initialize()
+    start = store.workspace_cleanup_record(target.name)["started_at"]
+    retry_checkout(store, target)
+    record = store.workspace_cleanup_record(target.name)
+    assert record["workspace_started_at"] == start
+    assert record["workspace_path"] == str(target)
+    # 让任务也满足保留期条件，验证陈旧标记不能单凭本次重试放行。
+    with store.connect() as db:
+        db.execute("UPDATE agent_runs SET status='failed',started_at=?,finished_at=? WHERE run_id=?",
+                   (start + 60, start + 90, target.name))
+    marker = retained_marker_path(target)
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    payload["retained_at"] = start - 1
+    marker.write_text(json.dumps(payload), encoding="utf-8")
+    await cleanup.cleanup_terminal_run_workspaces(manager.get_config(), store, target.name)
+    assert target.exists()
+    await manager.run_once(time.time())
+    assert target.exists() and "早于" in manager.state["last_run"]["details"][0]["reason"]
+    payload["retained_at"] = start + 1
+    marker.write_text(json.dumps(payload), encoding="utf-8")
+    await manager.run_once(time.time())
+    assert not target.exists()

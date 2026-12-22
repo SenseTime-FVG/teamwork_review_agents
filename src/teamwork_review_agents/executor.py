@@ -1043,6 +1043,14 @@ class AgentExecutor:
                         else "本次只读 Agent 运行独享轻量 linked worktree"
                     )
 
+                # Git 工作区确认后立即登记，避免后续环境或 Prompt 准备失败时漏记目录。
+                await asyncio.to_thread(
+                    self.store.update_agent_run_workspace,
+                    reservation.run_id,
+                    path="" if preflight_run_id is not None else str(active_workspace),
+                    status="not-created" if preflight_run_id is not None else "inherited" if not owned_workspace else "active",
+                    reason=workspace_reason,
+                )
                 repository = configured_repository.model_copy(
                     update={"workspace": active_workspace},
                 )
@@ -1131,13 +1139,6 @@ class AgentExecutor:
                     prompt=redactor.text(prompt),
                     environment=audit_environment,
                     config_revision=self.config.revision,
-                )
-                await asyncio.to_thread(
-                    self.store.update_agent_run_workspace,
-                    reservation.run_id,
-                    path="" if preflight_run_id is not None else str(active_workspace),
-                    status="not-created" if preflight_run_id is not None else "inherited" if not owned_workspace else "active",
-                    reason=workspace_reason,
                 )
                 preparation = AgentWorkspacePreparationResult(
                     outcome=StepExecutionOutcome(status="success"), cache_environment={}, cache_root=None,
