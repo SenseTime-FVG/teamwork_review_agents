@@ -160,6 +160,13 @@ def _program_payload(
             # 程序不存在时仍保留解析文本，后续真实执行会给出明确错误。
             pass
         payload.append(item)
+    # uv 可独立选用与服务不同版本的解释器。宿主安装变化时重新准备，避免复用旧 ABI。
+    for python in sorted(_uv_python_targets(repository)):
+        try:
+            stat = python.stat()
+        except OSError:
+            continue
+        payload.append({"uv_python": str(python), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
     return payload
 
 
@@ -497,10 +504,40 @@ def _python_entry(member: tarfile.TarInfo, repository: RepositoryConfig) -> bool
     )
 
 
+def _uv_python_targets(repository: RepositoryConfig) -> set[Path]:
+    """仅枚举宿主固定安装位置的真实版本化 Python，不执行程序，也不采信项目 PATH、HOME 或 pyvenv.cfg。"""
+
+    settings = repository.agent_workspace
+    if os.name == "nt" or not settings.python_venv or not any(
+        Path(step.command[0]).name == "uv" for step in settings.prepare_steps
+    ):
+        return set()
+    roots = [
+        (Path("/usr/bin"), "python3.*"),
+        (Path("/usr/local/bin"), "python3.*"),
+        (Path("/Library/Frameworks/Python.framework/Versions"), "3.*/bin/python3.*"),
+        (Path.home() / ".local/share/uv/python", "cpython-3.*-*/bin/python3.*"),
+        (Path.home() / "Library/Application Support/uv/python", "cpython-3.*-*/bin/python3.*"),
+    ]
+    for prefix in ("/opt/homebrew", "/usr/local"):
+        roots.append((Path(prefix) / "Cellar", "python@3.*/*/Frameworks/Python.framework/Versions/3.*/bin/python3.*"))
+    workspace = repository.workspace.resolve()
+    targets: set[Path] = set()
+    for root, pattern in roots:
+        for binary in root.glob(pattern):
+            # 安装目录中的跳转链接不能把任意外部程序或工作区文件加入受信集合。
+            if (re.fullmatch(r"python3\.\d+", binary.name) and binary.is_file()
+                    and binary.resolve() == binary and not binary.is_relative_to(workspace)
+                    and os.access(binary, os.X_OK)):
+                targets.add(binary)
+    return targets
+
+
 def _trusted_python_targets(repository: RepositoryConfig, environment: dict[str, str] | None) -> frozenset[Path]:
     """信任当前基础 Python 和用户准备命令解析到的 Python，不采信归档提供的白名单。"""
 
     targets = {Path(getattr(sys, "_base_executable", None) or sys.executable).resolve()}
+    targets.update(_uv_python_targets(repository))
     for step in repository.agent_workspace.prepare_steps:
         if not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", Path(step.command[0]).name):
             continue

@@ -1976,3 +1976,51 @@ def test_initialize_backfills_legacy_event_preflight_links(
     assert detail is not None
     assert detail["preflight"]["run_id"] == reservation.run_id
     assert detail["preflight"]["reused"] == 0
+
+
+def test_run_detail_keeps_attempt_timing_and_context_separate(tmp_path):
+    """输入比例按单轮窗口计算，排除前次尝试、压缩用量和结束后清理，等待时长只计算一次。"""
+
+    import json
+
+    store = StateStore(tmp_path / "performance.db")
+    store.initialize()
+    store.begin_agent_run(
+        proposed_run_id="timed", root_run_id=None, parent_run_id=None, idempotency_key="timed",
+        event_id=None, rule_name="review", agent_name="reviewer", resource_key="demo",
+        repository_id="demo", prompt="验证运行阶段", max_attempts=2,
+    )
+    assert store.get_run("timed")["performance"] is None
+    events = [
+        (90, "model.request_completed", {"input_tokens": 100, "context_window_tokens": 100}),
+        (102, "run.runtime_ready", {}),
+        (105, "workspace.snapshot.lookup", {}),
+        (107, "workspace.prepared", {"snapshot_status": "restored"}),
+        (108, "run.started", {}),
+        (108, "model.request_stage", {"stage": "provider_queue"}),
+        (110, "model.request_stage", {"stage": "client_preparation"}),
+        (116, "model.request_completed", {"input_tokens": 50, "context_window_tokens": 100}),
+        (116, "item.started", {}),
+        (120, "item.completed", {}),
+        (120, "model.request_stage", {"stage": "client_preparation", "phase": "compaction"}),
+        (124, "model.request_completed", {"input_tokens": 95, "context_window_tokens": 100, "phase": "compaction"}),
+        (124, "model.request_stage", {"stage": "client_preparation"}),
+        (129, "item.completed", {}),
+        (130, "model.request_completed", {"input_tokens": 70, "context_window_tokens": 200}),
+        (135, "item.started", {}),
+    ]
+    with store.connect() as connection:
+        connection.execute("UPDATE agent_runs SET started_at=100, finished_at=131 WHERE run_id='timed'")
+        connection.executemany(
+            "INSERT INTO run_logs (run_id, created_at, stream, event_type, payload) VALUES ('timed', ?, 'system', ?, ?)",
+            [(at, kind, json.dumps(data)) for at, kind, data in events],
+        )
+    report = store.get_run("timed")["performance"]
+    assert report["seconds"] == {
+        "startup": 2, "workspace": 3, "dependencies": 2, "provider_queue": 2,
+        "inference": 12, "compaction": 4, "tools": 4, "other": 2,
+    }
+    assert report["requests"] == {"inference": 2, "compaction": 1}
+    assert report["tool_calls"] == 1 and report["snapshot_status"] == "restored"
+    assert report["latest_context"] == {"input_tokens": 70, "window_tokens": 200}
+    assert report["peak_utilization"] == 0.5

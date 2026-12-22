@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+from .agent_performance import agent_performance
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
 from .models import (
     AgentResult,
@@ -3942,6 +3943,7 @@ class StateStore:
             ).fetchone()
             if row is None:
                 return None
+            performance = agent_performance(connection, row)
             children = connection.execute(
                 """
                 SELECT run_id, agent_name, status, started_at, finished_at,
@@ -3956,6 +3958,7 @@ class StateStore:
             if result.get(key):
                 result[key] = json.loads(result[key])
         result.pop("events", None)
+        result["performance"] = performance
         result["children"] = [dict(child) for child in children]
         # 等待记录只含阶段、期限和安全摘要，不包含凭据或平台原始输出。
         from .run_waits import RunWaits

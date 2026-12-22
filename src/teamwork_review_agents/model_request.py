@@ -119,7 +119,13 @@ async def run_model_request(
                             raise TimeoutError
                         if control:
                             control.raise_if_stopped()
-                        await emit("model.request_completed", state.details())
+                        # 单轮窗口利用率必须使用当次完整输入量，不能累加多次请求或扣掉缓存。
+                        details = state.details()
+                        usage = response.get("usage") if isinstance(response, dict) else None
+                        tokens = usage.get("input_tokens") if isinstance(usage, dict) else None
+                        if type(tokens) is int and tokens > 0:
+                            details["input_tokens"] = tokens
+                        await emit("model.request_completed", details)
                         return response
             except Exception as exc:
                 cause: BaseException | None = exc

@@ -267,6 +267,7 @@ function systemMessage(log: RunLog, payload: unknown): RunMessage {
       object.summary_above_target === true ? "摘要超过软目标，但完整请求在预算内且已缩小，已接受。" : "",
       object.retained_rounds !== undefined ? `保留最近 ${textValue(object.retained_rounds)} 个完整回合；摘要请求 ${textValue(object.summary_requests)} 次` : "",
       object.estimator === "utf8_bytes_conservative" ? "估算方式：UTF-8 序列化字节数及结构余量，不是精确 Token 计数。" : "",
+      object.estimator === "measured_input_prefix" ? "已按上轮实际输入 Token 校准相同历史，新增内容和压缩后候选仍按字节保守估算。" : "",
       object.summary ? `历史交接摘要（非最终结果）：\n${textValue(object.summary)}` : "",
       object.call_id ? `工具调用：${textValue(object.call_id)}；原结果：${textValue(object.original_bytes)} 字节` : "",
       outputFile ? `完整脱敏结果：${textValue(outputFile.path)}\n大小：${textValue(outputFile.bytes)} 字节\nSHA-256：${textValue(outputFile.sha256)}\n${textValue(outputFile.lifetime)}` : "",

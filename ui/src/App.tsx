@@ -14,6 +14,7 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
+import { agentPhases, contextUsage } from "./agentPerformance";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
@@ -9903,6 +9904,33 @@ function RunTargetLabel({ run }: { run: RunSummary }) {
   return <>{run.resource_key}</>;
 }
 
+// 与 CI 详情沿用同一套耗时布局，单轮窗口占用和累计计费用量分开展示。
+function AgentTiming({ report }: { report: NonNullable<RunDetail["performance"]> }) {
+  const usage = contextUsage(report);
+  const snapshots: Record<string, string> = {
+    restored: "已命中", created: "已创建", create_failed: "创建失败", inherited: "继承工作区",
+    cancelled: "已取消", empty: "无产物", disabled: "未开启", not_created: "未创建",
+  };
+  const snapshot = snapshots[report.snapshot_status ?? ""];
+  return <section className="event-detail-section agent-timing">
+    <div className="event-detail-section-title">
+      <h3>本次尝试耗时</h3>
+      {snapshot && <span className={report.snapshot_status === "restored" ? "status-pill status-completed" : "event-detail-count"}>
+        依赖快照 · {snapshot}
+      </span>}
+    </div>
+    <dl className="ci-times">{agentPhases(report).map(({ key, label, duration }) =>
+      <div key={key}><dt>{label}</dt><dd>{duration}</dd></div>)}</dl>
+    <div className="agent-timing-note">
+      已完成推理 {report.requests.inference} 次 · 摘要 {report.requests.compaction} 次 · 工具调用 {report.tool_calls} 次
+    </div>
+    {usage && <div className="agent-context-usage">
+      <div><span>最近一次推理输入 · {usage.tokens}</span><strong>{usage.latest} · 峰值 {usage.peak}</strong></div>
+      <progress max={1} value={usage.ratio} aria-label="最近一次推理上下文占用" />
+    </div>}
+  </section>;
+}
+
 function AgentRunDetailDrawer(props: {
   initialRunId: string;
   depth?: number;
@@ -9940,6 +9968,26 @@ function AgentRunDetailDrawer(props: {
     setDrawerTab("messages");
     setChildRunId(null);
   }, [props.initialRunId]);
+
+  // 仅在查看进行中的运行详情时刷新计时，切换运行或关闭面板后取消在途请求。
+  const watchTiming = drawerTab === "context" && !childRunId && detail?.run_id === selectedId
+    && ["queued", "preparing", "running"].includes(detail.status);
+  useEffect(() => {
+    if (!watchTiming) return;
+    const controller = new AbortController();
+    let timer: number;
+    async function refreshTiming() {
+      try {
+        const next = await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`, { signal: controller.signal });
+        if (!controller.signal.aborted) setDetail(next);
+      } catch {
+        // 暂时断线时保留上一次数据，下次刷新继续尝试。
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(refreshTiming, 5000);
+    }
+    void refreshTiming();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [selectedId, watchTiming]);
 
   async function cancelSelectedRun() {
     if (!detail) return;
@@ -10095,6 +10143,7 @@ function AgentRunDetailDrawer(props: {
               )}
               {detail && drawerTab === "context" && (
                 <div className="detail-tabs run-context-panel">
+                  {detail.performance && <AgentTiming report={detail.performance} />}
                   <details open>
                     <summary>运行信息</summary>
                     <dl className="run-metadata">

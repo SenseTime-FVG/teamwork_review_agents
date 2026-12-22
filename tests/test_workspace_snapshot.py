@@ -252,3 +252,45 @@ def test_snapshot_missing_configured_venv_reports_recoverable_restore_error(conf
     create_workspace_snapshot(config, repository, "missing-python", "signature")
     with pytest.raises(WorkspaceSnapshotError, match="Python 环境不可恢复"):
         restore_workspace_snapshot(config, repository, "missing-python")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 虚拟环境解释器链接")
+def test_uv_host_interpreter_snapshot_roundtrip(tmp_path, configured_app_factory, monkeypatch):
+    """可跨目录复用 uv 安装的另一版本，替换解释器为外链后旧快照也不能恢复。"""
+
+    config = configured_app_factory()
+    repository = config.repositories[0]
+    repository.agent_workspace = AgentWorkspaceConfig(
+        python_venv=".venv", cache_enabled=True,
+        prepare_steps=[AgentWorkspacePrepareStepConfig(name="创建环境", command=["uv", "venv"])],
+    )
+    home = tmp_path.resolve() / "host"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    python = home / ".local/share/uv/python/cpython-3.12.9-test/bin/python3.12"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"host")
+    python.chmod(0o755)
+    repository.workspace = tmp_path / "original"
+    _initialize_git_workspace(repository.workspace)
+    scripts = repository.workspace / ".venv/bin"
+    scripts.mkdir(parents=True)
+    (scripts.parent / "pyvenv.cfg").write_text("version = 3.12")
+    (scripts / "python").symlink_to(python)
+    (scripts / "python3").symlink_to("python")
+    signature, _ = workspace_snapshot_fingerprint(repository, {})
+    assert create_workspace_snapshot(config, repository, "uv-host", signature)
+    repository.workspace = tmp_path / "restored"
+    _initialize_git_workspace(repository.workspace)
+    assert restore_workspace_snapshot(config, repository, "uv-host")
+    assert (repository.workspace / ".venv/bin/python3").resolve() == python
+    outside = tmp_path / "untrusted/python3.12"
+    outside.parent.mkdir()
+    outside.write_bytes(b"untrusted")
+    outside.chmod(0o755)
+    python.unlink()
+    python.symlink_to(outside)
+    repository.workspace = tmp_path / "third"
+    _initialize_git_workspace(repository.workspace)
+    assert workspace_snapshot_fingerprint(repository, {})[0] != signature
+    with pytest.raises(WorkspaceSnapshotError, match="绝对链接"):
+        restore_workspace_snapshot(config, repository, "uv-host", environment={"PATH": str(outside.parent)})

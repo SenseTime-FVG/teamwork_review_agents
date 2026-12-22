@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 from typing import Any
 
+from .ci_diagnosis_tools import failure_excerpt
 from .config import AppConfig
 from .environment import SecretRedactor, resolve_environment, resolve_provider_token
 from .executor import AgentExecutor
@@ -100,6 +101,10 @@ async def diagnose_ci_failure(
         await sync_comment(terminal=False)
 
     try:
+        # 日志扫描在线程中进行，旧记录缺少可识别错误时仍沿用原有诊断路径。
+        excerpt = await asyncio.to_thread(failure_excerpt, store, result.run_id, redactor)
+        if excerpt:
+            context["failure_excerpt"] = excerpt
         answer = await executor.execute(
             agent_name=agent_name, event=selected_event,
             idempotency_key=stable_hash("ci-diagnosis", result.run_id),

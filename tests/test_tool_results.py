@@ -230,3 +230,24 @@ async def test_timeout_and_cancellation_still_drain_process(executor):
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(running, timeout=20)
+
+
+def test_same_large_result_reuses_only_verified_run_file(tmp_path):
+    """首份正文完整内联，重复结果可补读；篡改和删除旧文件都不能复用旧路径。"""
+
+    store = _store(tmp_path)
+    text = json.dumps({"exit_code": 1, "stdout": "x" * 32000})
+    budgets = dict(inline_bytes=65536, available_bytes=100000)
+    assert store.prepare(text, **budgets) == (text, None)
+    short, ref = store.prepare(text, **budgets)
+    assert len(short) < 2000 and json.loads(short)["exit_code"] == 1
+    assert store.prepare(text, **budgets)[1] == ref
+    assert store.stored_bytes == len(text)
+    path = Path(ref["path"])
+    path.write_bytes(b"!" * len(text))
+    fresh = Path(store.prepare(text, **budgets)[1]["path"])
+    assert fresh != path and fresh.read_text() == text
+    fresh.unlink()
+    assert Path(store.prepare(text, **budgets)[1]["path"]).read_text() == text
+    changed = text.replace("xxx", "yyy")
+    assert store.prepare(changed, **budgets) == (changed, None)
