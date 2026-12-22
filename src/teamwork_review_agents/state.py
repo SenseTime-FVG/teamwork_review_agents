@@ -835,6 +835,20 @@ class StateStore:
                 (now,),
             )
             connection.execute("DELETE FROM resource_locks")
+            # 异常退出可能在远端留下“诊断中”。仅刷新已有失败评论对应的发布任务，
+            # 由工作器在重新核对最新 CI 后写入中断原因，不重复运行诊断。
+            connection.execute(
+                """UPDATE preflight_log_deliveries SET status='queued', attempts=0, next_attempt_at=0,
+                       revision=revision+1, cleanup_only=0, error=NULL
+                   WHERE (run_id, ci_attempt) IN (
+                       SELECT r.run_id, r.attempts FROM preflight_diagnoses d
+                       JOIN preflight_runs r ON r.run_id=d.preflight_run_id
+                       JOIN managed_comments c ON c.repository_id=r.repository_id AND c.number=r.number
+                           AND c.namespace='preflight' AND c.source_head_sha=r.head_sha
+                       WHERE d.status='running' AND r.status_published=1
+                           AND r.status IN ('failure','timed_out','error')
+                   )"""
+            )
             connection.execute(
                 """UPDATE preflight_diagnoses SET status = 'failed',
                        error = '服务异常退出，CI 诊断未完成', finished_at = ?

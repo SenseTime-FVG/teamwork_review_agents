@@ -602,11 +602,13 @@ def build_failure_comment_body(
     *,
     redactor: SecretRedactor,
     diagnosis_report: str = "",
+    diagnosis_status: str | None = None,
+    diagnosis_error: str | None = None,
     log_url: str | None = None,
     log_details: str = "",
     github: bool = False,
 ) -> str:
-    """共用失败摘要和日志格式，诊断只追加独立折叠区，不覆盖原始失败证据。"""
+    """保留失败摘要和日志，按诊断的实际状态显示进度、报告或异常原因。"""
 
     status_label = {
         "failure": "未通过",
@@ -673,7 +675,7 @@ def build_failure_comment_body(
     elif log_url:
         sections.extend(["", f"[查看完整 CI 运行日志]({log_url})"])
     if diagnosis_report:
-        opening = "\n<details>\n<summary>CI 失败诊断报告</summary>\n\n"
+        opening = "\n<details>\n<summary>✅ CI 失败诊断报告</summary>\n\n"
         closing = "\n\n</details>"
         fixed = "\n".join([*sections, opening + closing, *footer])
         # 诊断只使用剩余空间，不能挤掉末尾输出、分卷链接或预览说明。
@@ -683,6 +685,16 @@ def build_failure_comment_body(
             byte_limit=body_budget - len(fixed.encode("utf-8")),
         )
         sections.append(opening + report + closing)
+    elif repository.preflight.failure_diagnosis_enabled and diagnosis_status == "running":
+        # 仅收到 Agent 启动回调后才进入 running，配置开关和排队记录都不能触发占位。
+        sections.extend(["", "⏳ **CI 失败诊断中**，完成后将自动更新本评论。"])
+    elif repository.preflight.failure_diagnosis_enabled and diagnosis_status in {"failed", "timed_out", "cancelled"}:
+        label = {"failed": "异常", "timed_out": "超时", "cancelled": "已取消"}[diagnosis_status]
+        sections.extend(["", f"❌ **CI 失败诊断{label}**"])
+        if diagnosis_error:
+            # 诊断错误来自模型或工具，按纯文本展示，限制转义后的实际长度。
+            reason = _bounded_comment_text(redactor.text(diagnosis_error), limit=400, byte_limit=1024)
+            sections.extend(["", f"<pre>{html.escape(reason)}</pre>"])
     return "\n".join([*sections, *footer])
 
 
@@ -851,13 +863,16 @@ class PreflightExecutor:
                     )
                 return await clean_github_log_artifacts(self.store, repository, run, remote)
             url = await ensure_gitlab_log_upload(self.config, self.store, repository, run_id, remote)
-        if not url:
-            return "failed"
         if result.status in {"failure", "timed_out", "error"}:
             diagnosis = await asyncio.to_thread(self.store.get_preflight_diagnosis, run_id)
-            if result.status != "error" or (diagnosis and diagnosis["status"] == "completed"):
-                # 评论先补日志入口或重建已删除的活动报告，再把状态指向最终评论。
-                await self._sync_failure_comment(repository, result, replace_existing=False, update_existing=True)
+            # GitLab 附件与诊断分别完成。即使附件不可用，也不能让终态停留在“诊断中”。
+            terminal = diagnosis and diagnosis["status"] in {"completed", "failed", "timed_out", "cancelled"}
+            if (url and result.status != "error") or terminal:
+                await self._sync_failure_comment(
+                    repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
+                )
+        if not url:
+            return "failed"
         return "completed" if await self._link_log_status(repository, result, ci_attempt) else "obsolete"
 
     async def _link_log_status(self, repository, result: PreflightResult, ci_attempt: int) -> bool:
@@ -945,6 +960,9 @@ class PreflightExecutor:
         )
         if synced["action"] in {"preserved", "obsolete"}:
             return
+        if update_existing:
+            # 日志队列也会合并诊断，补发成功后清掉先前的评论同步错误。
+            await asyncio.to_thread(self.store.set_preflight_diagnosis_comment_error, result.run_id, None)
         action = {
             "created": "创建",
             "replaced": "刷新",
