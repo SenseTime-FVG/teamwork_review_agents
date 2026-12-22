@@ -1,0 +1,243 @@
+"""并行 CI 用真实子进程验证依赖顺序、取消、超时、容量与步骤追踪。"""
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+
+from teamwork_review_agents.config import PreflightConfig
+from teamwork_review_agents.environment import SecretRedactor
+from teamwork_review_agents.models import PreflightResult
+from teamwork_review_agents.preflight import build_preflight_environment, execute_preflight_steps
+from teamwork_review_agents.state import StateStore
+
+
+def step(name, script="pass", requires=None, **options):
+    """独立运行 Python 命令，不调用真实仓库或远端平台。"""
+
+    return dict(name=name, command=[sys.executable, "-c", "from pathlib import Path; import time; " + script],
+                depends_on=requires, **options)
+
+
+def pipeline(steps, **options):
+    """显式启用并行调度。"""
+
+    return PreflightConfig(enabled=True, parallel_enabled=True, steps=steps, **options)
+
+
+async def execute(config, cwd, **kwargs):
+    """与生产 CI 共用隔离的进程环境。"""
+
+    return await execute_preflight_steps(config, cwd=cwd, environment=build_preflight_environment(), **kwargs)
+
+
+@pytest.mark.parametrize(("steps", "reason"), [
+    ([step("a"), step("a")], "唯一"),
+    ([step("a", requires=["x"])], "不存在"),
+    ([step("a", requires=["a"])], "自身"),
+    ([step("a", requires=["b"]), step("b")], "循环"),
+    ([step("a", requires=["b"]), step("b", requires=["c"]), step("c", requires=["a"])], "循环"),
+])
+def test_dependency_validation(steps, reason):
+    """非法关系必须在执行前被拒绝。"""
+
+    with pytest.raises(ValueError, match=reason):
+        pipeline(steps)
+
+
+async def test_parallel_diamond_and_output(tmp_path):
+    """两个分支互相等待文件，串行调度会失败，汇总必须等两边全部通过。"""
+
+    def branch(name, peer):
+        return step(name, f"assert Path('init').exists(); Path('{name}').touch(); "
+                    f"print('secret-sample-{name}'); start=time.monotonic()\n"
+                    f"while not Path('{peer}').exists():\n time.sleep(0.02); assert time.monotonic()-start < 3\n"
+                    f"Path('{name}.done').touch()", ["准备"])
+
+    checks = [
+        step("准备", "Path('init').touch()"), branch("a", "b"), branch("b", "a"),
+        step("汇总", "assert Path('a.done').exists() and Path('b.done').exists(); print('ok')"),
+    ]
+    logs = []
+
+    async def capture(text):
+        logs.append(text)
+
+    result = await execute(pipeline(checks), tmp_path, on_output=capture, redactor=SecretRedactor(["secret-sample"]))
+    assert result.status == "success" and "[汇总] ok" in result.output
+    assert "[a] ********-a" in "".join(logs) and "[b] ********-b" in "".join(logs)
+    assert "secret-sample" not in "".join(logs) + result.output
+
+
+@pytest.mark.parametrize("parallel,limit,peak", [(False, 3, 1), (True, 2, 2), (True, 1, 1)])
+async def test_parallel_limits_and_legacy_order(tmp_path, parallel, limit, peak):
+    """关闭时沿用串行，开启后不超过单次并发上限。"""
+
+    running = set()
+    maximum = 0
+
+    async def record(update):
+        nonlocal maximum
+        if update.status == "running":
+            running.add(update.step_index)
+            maximum = max(maximum, len(running))
+        else:
+            running.discard(update.step_index)
+
+    config = PreflightConfig(enabled=True, parallel_enabled=parallel, max_parallel_steps=limit,
+                             steps=[step(str(i), "time.sleep(0.06)", []) for i in range(4)])
+    result = await execute(config, tmp_path, on_step_update=record)
+    assert result.status == "success" and maximum == peak and not running
+
+
+@pytest.mark.parametrize("fast", [True, False])
+async def test_first_failure_cancels_or_continues_independent_checks(tmp_path, fast):
+    """快速失败保留首错，关闭时独立检查继续，失败下游永不运行。"""
+
+    updates = {}
+
+    async def record(update):
+        updates[update.step_index] = update.status
+
+    config = pipeline([
+        step("失败", "time.sleep(0.15); print('failed here'); raise SystemExit(7)", []),
+        step("独立", "time.sleep(0.7); Path('done').touch()", []),
+        step("下游", "Path('bad').touch()", ["失败"]),
+        step("更多", "Path('more').touch()", ["独立"]),
+    ], fail_fast=fast)
+    result = await execute(config, tmp_path, on_step_update=record)
+    assert result.status == "failure" and result.failed_step == "失败" and result.exit_code == 7
+    assert "failed here" in result.output
+    assert not (tmp_path / "bad").exists() and updates[2] == "skipped"
+    assert updates[1] == ("cancelled" if fast else "success")
+    if fast:
+        await asyncio.sleep(0.8)
+    assert (tmp_path / "done").exists() != fast and (tmp_path / "more").exists() != fast
+
+
+async def test_shared_timeout_and_branch_timeout(tmp_path):
+    """晚启动的检查不能重新获得全部超时预算。"""
+
+    config = pipeline([
+        step("短", "time.sleep(0.5)", []), step("长", "time.sleep(0.8)", ["短"]),
+    ], timeout_seconds=1)
+    result = await execute(config, tmp_path)
+    assert result.status == "timed_out" and result.failed_step == "长"
+    limited = pipeline([step("单步", "time.sleep(3)", [], timeout_seconds=1)], timeout_seconds=5)
+    assert (await execute(limited, tmp_path)).status == "timed_out"
+
+
+async def test_cancellation_reaps_children(tmp_path):
+    """手动取消或服务协程退出均不能让后台子进程继续写工作区。"""
+
+    config = pipeline([step(str(i), f"Path('start{i}').touch(); time.sleep(0.8); Path('orphan').touch()", [])
+                       for i in range(2)])
+    for external in (False, True):
+        cancel = asyncio.Event()
+        task = asyncio.create_task(execute(config, tmp_path, cancel_check=cancel.is_set, unlimited=True))
+        async with asyncio.timeout(4):
+            while not all((tmp_path / f"start{i}").exists() for i in range(2)):
+                await asyncio.sleep(0.02)
+        if external:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            cancel.set()
+            assert (await task).status == "cancelled"
+        for i in range(2):
+            (tmp_path / f"start{i}").unlink()
+    await asyncio.sleep(0.85)
+    assert not (tmp_path / "orphan").exists()
+
+
+async def test_atomic_capacity_and_history(tmp_path):
+    """不同运行抢同一个全局名额，历史样本只来自同仓库同命令的成功步骤。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    config = pipeline([step("检查", "time.sleep(0.12)", [])])
+
+    def init(run, repo="demo"):
+        store.create_manual_preflight_run(run_id=run, repository_id=repo, config_revision="test")
+        store.initialize_preflight_steps(run, [config.steps[0].model_dump()])
+
+    async def run_check(run):
+        async def record(update):
+            return await asyncio.to_thread(store.update_preflight_step, run, update.step_index,
+                                           status=update.status, concurrency_limit=1)
+
+        result = await execute(config, tmp_path, on_step_update=record)
+        store.finish_preflight_run(PreflightResult(run_id=run, repository_id="demo", head_sha="", status=result.status))
+        return store.get_preflight_run(run)["steps"][0]
+
+    init("a")
+    init("b")
+    runs = sorted(await asyncio.gather(run_check("a"), run_check("b")), key=lambda x: x["started_at"])
+    assert runs[1]["started_at"] >= runs[0]["finished_at"]
+    init("c")
+    history = store.get_preflight_run("c", include_history=True)["steps"][0]
+    assert history["history_count"] == 2 and history["history_average_seconds"] >= 0.1
+    init("d", "other")
+    assert "history_count" not in store.get_preflight_run("d", include_history=True)["steps"][0]
+
+
+async def test_cancel_or_timeout_while_waiting_for_global_capacity(tmp_path):
+    """限额等待不启动进程；取消或耗尽总超时后直接退出。"""
+
+    waiting = asyncio.Event()
+    cancel = asyncio.Event()
+
+    async def saturated(update):
+        if update.status == "running":
+            waiting.set()
+            return False
+
+    config = pipeline([step("排队", "Path('unexpected').touch()")], timeout_seconds=1)
+    task = asyncio.create_task(execute(config, tmp_path, on_step_update=saturated, cancel_check=cancel.is_set))
+    await asyncio.wait_for(waiting.wait(), 2)
+    cancel.set()
+    assert (await task).status == "cancelled"
+    assert (await execute(config, tmp_path, on_step_update=saturated)).status == "timed_out"
+    assert not (tmp_path / "unexpected").exists()
+
+
+async def test_snapshot_hit_keeps_all_parallel_checks_and_offsets(tmp_path):
+    """默认分支预热后检查仍须执行，步骤编号与准备阶段分开。"""
+
+    from unittest.mock import AsyncMock
+    from teamwork_review_agents.config import parse_config_data
+    from teamwork_review_agents.preflight import run_ci_pipeline
+
+    config = parse_config_data({
+        "database": {"path": str(tmp_path / "state.db")},
+        "providers": {"example": {"kind": "github", "base_url": "https://api.github.com", "token_env": "GITHUB_TOKEN"}},
+        "repositories": [{
+            "id": "demo", "provider": "example", "project": "org/demo", "workspace": str(tmp_path / "base"),
+            "preflight": {
+                "enabled": True, "snapshot_enabled": True, "snapshot_paths": ["deps"],
+                "prepare_steps": [step("安装", "Path('deps').mkdir(); Path('deps/ok').touch()")],
+                "parallel_enabled": True,
+                "steps": [step(name, f"assert Path('deps/ok').exists(); Path('{name}').touch()", [])
+                          for name in ["a", "b"]],
+            },
+        }],
+    }, tmp_path / "config.yaml")
+    for folder, scope in [("main", None), ("pr", (7, "fork"))]:
+        cwd = tmp_path / folder
+        cwd.mkdir()
+        (cwd / "requirements.txt").touch()
+        steps = {}
+        performance = {}
+
+        async def record(update):
+            steps[update.step_index] = update.status
+
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=cwd, environment=build_preflight_environment(),
+            on_step_update=record, on_output=AsyncMock(), secrets=(), scope=scope, performance=performance,
+        )
+        assert result.status == "success" and (cwd / "a").exists() and (cwd / "b").exists()
+        assert performance["snapshot"] == ("hit" if scope else "miss")
+        assert steps == {0: "skipped" if scope else "success", 1: "success", 2: "success"}

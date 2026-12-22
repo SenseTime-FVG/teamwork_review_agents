@@ -1731,7 +1731,7 @@ def create_app(
     async def preflight_run_detail(run_id: str):
         """按需返回本地 Preflight / CI 完整结果。"""
 
-        run = await asyncio.to_thread(manager.store.get_preflight_run, run_id)
+        run = await asyncio.to_thread(manager.store.get_preflight_run, run_id, include_history=True)
         if run is None:
             raise HTTPException(status_code=404, detail="本地 CI 运行记录不存在")
         return run

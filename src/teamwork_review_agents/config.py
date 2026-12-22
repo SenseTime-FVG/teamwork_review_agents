@@ -7,6 +7,7 @@ import os
 import hashlib
 import re
 from collections.abc import Iterable
+from graphlib import CycleError, TopologicalSorter
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
@@ -309,6 +310,8 @@ class RuntimeConfig(BaseModel):
 
     max_concurrent_agents: PositiveInt = 5
     agent_concurrency_limit: PositiveInt = 5
+    # 留空沿用既有调度容量，配置后限制所有仓库的本地 CI 命令数。
+    ci_step_concurrency_limit: PositiveInt | None = None
     lock_timeout_seconds: PositiveInt = 300
     lock_ttl_seconds: PositiveInt = 120
     max_sub_agent_depth: int = Field(default=2, ge=0)
@@ -457,6 +460,12 @@ class PreflightStepConfig(BaseModel):
         return value
 
 
+class PreflightCheckStepConfig(PreflightStepConfig):
+    """正式检查可指定前置步骤。未配置和显式空列表具有不同的含义。"""
+
+    depends_on: list[str] | None = None
+
+
 class PreflightConfig(BaseModel):
     """仓库级 CI 能力与执行步骤配置。"""
 
@@ -472,7 +481,10 @@ class PreflightConfig(BaseModel):
     max_output_bytes: PositiveInt = 1_000_000
     # 只有显式分离的准备步骤允许命中快照，原有 steps 始终执行。
     prepare_steps: list[PreflightStepConfig] = Field(default_factory=list)
-    steps: list[PreflightStepConfig] = Field(default_factory=list)
+    steps: list[PreflightCheckStepConfig] = Field(default_factory=list)
+    parallel_enabled: bool = False
+    max_parallel_steps: PositiveInt = 2
+    fail_fast: bool = True
     snapshot_enabled: bool = False
     snapshot_paths: list[str] = Field(default_factory=list)
     snapshot_inputs: list[str] = Field(default_factory=list)
@@ -495,12 +507,34 @@ class PreflightConfig(BaseModel):
             paths.append(path)
         return [path.as_posix() for path in paths]
 
+    def check_dependencies(self) -> dict[str, set[str]]:
+        """只有显式声明的独立步骤才可越过前面的检查。"""
+
+        graph: dict[str, set[str]] = {}
+        for step in self.steps:
+            if not step.name.strip() or step.name in graph:
+                raise ValueError("并行 CI 的正式步骤名称必须非空且唯一")
+            graph[step.name] = set(graph if step.depends_on is None else step.depends_on)
+        for name, required in graph.items():
+            if name in required:
+                raise ValueError(f"CI 步骤 {name} 不能依赖自身")
+            unknown = required - graph.keys()
+            if unknown:
+                raise ValueError(f"CI 步骤 {name} 引用了不存在的前置步骤：{sorted(unknown)}")
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as exc:
+            raise ValueError("CI 步骤存在循环依赖：" + " → ".join(exc.args[1])) from exc
+        return graph
+
     @model_validator(mode="after")
     def validate_enabled_steps(self) -> "PreflightConfig":
         """启用门禁时至少需要一个可执行步骤。"""
 
         if self.enabled and not self.steps:
             raise ValueError("启用 Preflight 时必须配置至少一个步骤")
+        if self.parallel_enabled:
+            self.check_dependencies()
         if self.snapshot_enabled and not (self.cache_enabled and self.prepare_steps and self.snapshot_paths):
             raise ValueError("CI 依赖快照需要启用仓库缓存并指定准备步骤和产物目录")
         for name, variable in self.environment.items():
