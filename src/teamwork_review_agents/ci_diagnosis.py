@@ -9,17 +9,14 @@ from typing import Any
 from .config import AppConfig
 from .environment import SecretRedactor, resolve_environment, resolve_provider_token
 from .executor import AgentExecutor
-from .managed_comments import ManagedCommentService
 from .models import ChangeEvent, PreflightResult, stable_hash
-from .preflight import build_failure_comment_body
+from .preflight import PreflightExecutor
 from .state import RunReservation, StateStore
 
 
-async def _refresh_github_report(config: AppConfig, store: StateStore, repository, run_id: str) -> None:
-    """仅在 GitHub 的评论更新失败后排队补发，已上传的日志无需重排。"""
+async def _retry_diagnosis_comment(store: StateStore, run_id: str) -> None:
+    """终态评论同步失败后复用双平台日志队列，已上传的日志无需重传。"""
 
-    if not repository.preflight.publish_failure_comment or config.providers[repository.provider].kind != "github":
-        return
     try:
         await asyncio.to_thread(store.enqueue_preflight_log_delivery, run_id, refresh=True)
     except Exception as exc:
@@ -75,12 +72,32 @@ async def diagnose_ci_failure(
     }
     agent_run_id: str | None = None
 
+    async def sync_comment(*, terminal: bool) -> None:
+        """复用补链时的评论锁和正文重建，进度写回失败不能中断模型执行。"""
+
+        if not settings.publish_failure_comment or run["number"] is None:
+            return
+        try:
+            await PreflightExecutor(config, store)._sync_failure_comment(
+                repository, PreflightResult.model_validate(run),
+                replace_existing=False, update_existing=True, ci_attempt=run["attempts"],
+            )
+        except Exception as exc:
+            # 进度提示是短暂状态，终态会主动覆盖它，无需另行排队重发进度。
+            if terminal:
+                await asyncio.to_thread(
+                    store.set_preflight_diagnosis_comment_error, result.run_id,
+                    redactor.text(str(exc) or type(exc).__name__),
+                )
+                await _retry_diagnosis_comment(store, result.run_id)
+
     async def started(reservation: RunReservation) -> None:
         """模型启动前立即关联运行，使排队和取消状态可追踪。"""
 
         nonlocal agent_run_id
         agent_run_id = reservation.run_id
         await asyncio.to_thread(store.link_preflight_diagnosis_run, result.run_id, reservation.run_id)
+        await sync_comment(terminal=False)
 
     try:
         answer = await executor.execute(
@@ -105,25 +122,7 @@ async def diagnose_ci_failure(
             status=status if status in {"cancelled", "timed_out"} else "failed",
             error=redactor.text(str(exc)),
         )
-        return True
-
-    if settings.publish_failure_comment and run["number"] is not None:
-        try:
-            # 从持久化的同次 CI 重建原始摘要和日志，复用结果也不能丢失失败证据。
-            body = build_failure_comment_body(
-                repository, PreflightResult.model_validate(run),
-                redactor=redactor, diagnosis_report=report,
-                log_url=(run["log_upload"]["url"] if run.get("log_upload")
-                         and run["log_upload"]["status"] == "completed" else None),
-            )
-            await ManagedCommentService(config, store).publish_latest(
-                repository_id=repository.id, number=run["number"], namespace="preflight",
-                slot=settings.status_context, source_generation=selected_event.source_generation,
-                source_head_sha=run["head_sha"], body=body,
-                replace_existing=False, update_existing=True, preflight_run_id=result.run_id,
-                preflight_attempt=run["attempts"], refresh_preflight_body=True,
-            )
-        except Exception as exc:
-            await asyncio.to_thread(store.set_preflight_diagnosis_comment_error, result.run_id, redactor.text(str(exc)))
-            await _refresh_github_report(config, store, repository, result.run_id)
+    finally:
+        # 取消也要撤掉诊断中提示；保留原有的取消传播和 CI 终态。
+        await sync_comment(terminal=True)
     return True

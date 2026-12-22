@@ -388,6 +388,8 @@ class ManagedCommentService:
                         repository, PreflightResult.model_validate(current_run),
                         redactor=SecretRedactor((*environment.secret_values, token)),
                         diagnosis_report=diagnosis.get("report", "") if diagnosis.get("status") == "completed" else "",
+                        diagnosis_status=diagnosis.get("status"),
+                        diagnosis_error=diagnosis.get("error"),
                         github=github,
                         log_url=upload.get("url") if not github and upload.get("status") == "completed" else None,
                         log_details=github_log_details(upload) if github else "",

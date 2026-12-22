@@ -568,7 +568,7 @@ async def test_github_diagnosis_and_log_keep_each_others_content(github_logs, di
     url = case.remote.set_commit_status.call_args.kwargs["target_url"]
     report = case.comments[url.rsplit("-", 1)[-1]]
     assert "诊断结论：业务断言失败" in report
-    assert "<summary>CI 失败诊断报告</summary>" in report
+    assert "<summary>✅ CI 失败诊断报告</summary>" in report
     assert "失败末尾输出" in report
     assert "/artifacts/1" in report and case.created == ["1"]
 
@@ -978,3 +978,23 @@ async def test_github_cleanup_scope_includes_partial_attempts(github_logs):
     assert not case.store.preflight_log_artifacts("previous", 1)
     for rid in ("other-repo", "other-pr", "manual", "legacy"):
         assert len(case.store.preflight_log_artifacts(rid, 1)) == 1
+
+
+async def test_github_restart_replaces_progress_without_new_artifact(github_logs):
+    """已完成附件发布的任务恢复时，更新评论而非仅清理历史卷。"""
+
+    case = github_logs
+    executor = PreflightExecutor(case.config, case.store)
+    await executor._publish_terminal_result(case.repository, case.result)
+    run_id = case.result.run_id
+    case.store.begin_preflight_diagnosis(run_id, "diagnoser")
+    case.store.link_preflight_diagnosis_run(run_id, "interrupted-agent")
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await worker.drain()
+    assert "CI 失败诊断中" in case.comments["1"] and "/artifacts/1" in case.comments["1"]
+    assert case.store.get_preflight_log_delivery(run_id)["cleanup_only"]
+    case.store.recover_interrupted_work()
+    await worker.drain()
+    assert "CI 失败诊断异常" in case.comments["1"] and "CI 失败诊断中" not in case.comments["1"]
+    assert "/artifacts/1" in case.comments["1"] and case.created == ["1"]
+    case.remote.put_ci_artifact.assert_awaited_once()
