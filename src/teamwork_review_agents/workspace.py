@@ -1036,11 +1036,15 @@ def _remove_run_workspace(
     workspace: Path,
     *,
     timeout_seconds: int = 600,
+    clone_only: bool = False,
 ) -> None:
     """按工作区类型删除已验证的 linked worktree 或独立 clone。"""
 
     kind = run_workspace_kind(workspace)
     if kind == "worktree":
+        # 只持有目录租约时，即使 .git 被替换也不能操作基础仓库的登记。
+        if clone_only:
+            raise WorkspaceError("工作区类型已变化，等待持有仓库锁后清理")
         _remove_worktree(
             source_workspace,
             workspace,
@@ -1056,7 +1060,9 @@ def _remove_run_workspace(
     clear_retained_marker(target)
 
 
-def remove_expired_run_workspace(source_workspace: Path | None, workspace: Path) -> None:
+def remove_expired_run_workspace(
+    source_workspace: Path | None, workspace: Path, *, clone_only: bool = False,
+) -> None:
     """删除已由管理层核验归属的过期目录，旧 clone 的 alternates 不阻止回收。"""
 
     target = workspace.resolve()
@@ -1067,6 +1073,9 @@ def remove_expired_run_workspace(source_workspace: Path | None, workspace: Path)
         if target == source or source in target.parents or target in source.parents:
             raise WorkspaceError("运行工作区与基础仓库重叠，拒绝清理")
     if run_workspace_kind(target) == "worktree":
+        # 未申请仓库锁的检查不能在遍历期间被改成共享工作树操作。
+        if clone_only:
+            raise WorkspaceError("工作区类型已变化，等待持有仓库锁后清理")
         if source_workspace is None:
             raise WorkspaceError("无法确认 linked worktree 的基础仓库，保留目录")
         _remove_worktree(source_workspace, target, timeout_seconds=30)
@@ -1087,6 +1096,7 @@ def cleanup_run_worktree(
     starting_head: str,
     retention_days: int,
     git_timeout_seconds: int = 600,
+    clone_only: bool = False,
 ) -> WorkspaceCleanupResult:
     """终态统一删除临时目录；活动任务与使用租约由调用方核验。"""
 
@@ -1116,6 +1126,7 @@ def cleanup_run_worktree(
             source_workspace,
             target,
             timeout_seconds=git_timeout_seconds,
+            clone_only=clone_only,
         )
     except Exception as exc:
         return _retain_worktree(

@@ -815,6 +815,10 @@ tbody tr:last-child td { border-bottom: 0; }
 .run-message-card.has-linked-run { border-color: #574477; }
 /* 清理配置沿用暗色表单，状态与长路径保持在卡片范围内。 */
 .workspace-cleanup-card { margin-bottom: 18px; }
+/* 手动操作和确认区沿用清理卡片的配色，窄屏自动换行。 */
+.storage-actions { display: flex; flex-wrap: wrap; gap: 8px; flex-shrink: 0; }
+.storage-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 14px; border: 1px solid #623439; border-radius: 8px; }
+.storage-confirm p { flex: 1 1 320px; margin: 0; line-height: 1.7; color: var(--bright); }
 .workspace-cleanup-card input { color-scheme: dark; }
 .workspace-cleanup-card .form-grid { margin: 18px 0; }
 .workspace-cleanup-summary { display: flex; flex-wrap: wrap; gap: 20px 32px; margin: 20px 0; }

@@ -60,6 +60,7 @@ from .preflight_manager import ManualPreflightManager
 from .providers.base import provider_class
 from .repository_initialization import RepositoryInitializationManager
 from .runtime import BackgroundRuntime
+from .workspace_cleanup import CleanupSkipped
 from .skill_files import (
     MAX_SKILL_FILE_BYTES,
     MAX_SKILL_FILES,
@@ -1386,6 +1387,16 @@ def create_app(
     async def workspace_cleanup_status() -> dict[str, Any]:
         """只查询已保存清理计划和结果，读取接口绝不触发删除。"""
 
+        return runtime.workspace_cleanup.snapshot()
+
+    @app.post("/api/runtime/storage/{action}", status_code=202)
+    async def storage_task(action: Literal["scan", "cleanup"]) -> dict[str, Any]:
+        """只接受固定操作，不能通过管理请求指定待删目录或绕过使用租约。"""
+
+        try:
+            runtime.workspace_cleanup.start_storage_task(action)
+        except CleanupSkipped as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return runtime.workspace_cleanup.snapshot()
 
     @app.get("/api/runtime/curl")

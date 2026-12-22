@@ -57,6 +57,7 @@ from .preflight import StepExecutionOutcome
 from .state import (
     CANCEL_SOURCE_ADMINISTRATOR,
     CANCEL_SOURCE_SERVICE_SHUTDOWN,
+    TERMINAL_WORKSPACE_PENDING,
     RunReservation,
     StateStore,
 )
@@ -1425,7 +1426,7 @@ class AgentExecutor:
                 reservation.run_id,
                 path=str(active_workspace),
                 status="retained",
-                reason="运行已结束，等待父子任务释放工作区后清理",
+                reason=TERMINAL_WORKSPACE_PENDING,
             )
         elif not workspace_prepared:
             await asyncio.to_thread(
