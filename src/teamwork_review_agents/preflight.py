@@ -118,7 +118,8 @@ class PreflightStepUpdate:
     error: str | None = None
 
 
-StepUpdateCallback = Callable[[PreflightStepUpdate], Awaitable[None]]
+# 申请运行名额时返回 False 表示仍需等待，原有无返回值的回调继续有效。
+StepUpdateCallback = Callable[[PreflightStepUpdate], Awaitable[bool | None]]
 OutputCallback = Callable[[str], Awaitable[None]]
 CancelCheck = Callable[[], bool]
 CommandWrapper = Callable[[list[str], Path], ProcessLaunch]
@@ -248,6 +249,132 @@ async def _read_bounded_stream(
     return latest.decode("utf-8", errors="ignore")
 
 
+async def _execute_parallel_checks(
+    config: PreflightConfig, *, cwd: Path, environment: dict[str, str],
+    on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
+    cancel_check: CancelCheck | None, unlimited: bool, command_wrapper: CommandWrapper | None,
+    operation_name: str, cancellation_message: str, redactor: SecretRedactor | None,
+) -> StepExecutionOutcome:
+    """按前置关系补充可运行的检查，所有分支共享总截止时间。"""
+
+    graph = config.check_dependencies()
+    loop = asyncio.get_running_loop()
+    deadline = None if unlimited else loop.time() + config.timeout_seconds
+    indices = {step.name: index for index, step in enumerate(config.steps)}
+    waiting = dict.fromkeys(graph)
+    active: dict[str, asyncio.Task[StepExecutionOutcome]] = {}
+    finished: asyncio.Queue[str] = asyncio.Queue()
+    succeeded: set[str] = set()
+    blocked: set[str] = set()
+    first_failure: StepExecutionOutcome | None = None
+    stopping = asyncio.Event()
+    output_lock = asyncio.Lock()
+    tail = bytearray()
+
+    def cancelled() -> bool:
+        """首个失败通知运行中的命令回收进程组，不能仅取消协程。"""
+
+        return stopping.is_set() or bool(cancel_check and cancel_check())
+
+    async def run_one(name: str) -> StepExecutionOutcome:
+        """复用单步执行器的超时、脱敏、进程组和容量处理。"""
+
+        nonlocal first_failure
+        index = indices[name]
+        step = config.steps[index]
+        remaining = config.timeout_seconds if deadline is None else deadline - loop.time()
+        single = config.model_copy(update={
+            "steps": [step], "parallel_enabled": False, "timeout_seconds": remaining,
+        })
+        label = redactor.text(name) if redactor else name
+        heading = True
+
+        async def record(update: PreflightStepUpdate) -> bool | None:
+            """恢复正式步骤的原始序号，并标明停止原因。"""
+
+            if on_step_update is None:
+                return None
+            if update.status == "cancelled" and stopping.is_set() and first_failure:
+                update = replace(update, error=f"快速失败，步骤 {first_failure.failed_step} 未通过")
+            return await on_step_update(replace(update, step_index=index))
+
+        async def log(text: str) -> None:
+            """按块标明来源，避免多个进程的半行互相拼接。"""
+
+            nonlocal heading
+            if heading:
+                heading = False
+                text = "开始执行"
+            tagged = f"[{label}] {text}" + ("" if text.endswith("\n") else "\n")
+            async with output_lock:
+                tail.extend(tagged.encode())
+                del tail[:-config.max_output_bytes]
+                if on_output:
+                    await on_output(tagged)
+
+        outcome = await execute_preflight_steps(
+            single, cwd=cwd, environment=environment, on_step_update=record, on_output=log,
+            cancel_check=cancelled, unlimited=unlimited, command_wrapper=command_wrapper,
+            operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
+        )
+
+        # 在通知调度器前就关闭启动入口，避免同时完成的成功分支抢先补位。
+        if outcome.status != "success":
+            if first_failure is None:
+                first_failure = outcome
+            if config.fail_fast or outcome.status == "cancelled":
+                stopping.set()
+        return outcome
+
+    async def skip(name: str, reason: str) -> None:
+        """下游被跳过后，其自身也无法再满足其他步骤的前置条件。"""
+
+        waiting.pop(name)
+        blocked.add(name)
+        await _emit_step_update(on_step_update, PreflightStepUpdate(indices[name], "skipped", error=reason))
+
+    try:
+        while waiting or active:
+            if cancelled():
+                stopping.set()
+            if stopping.is_set():
+                reason = "快速失败，停止调度后续步骤" if first_failure else cancellation_message
+                for name in list(waiting):
+                    await skip(name, reason)
+            else:
+                # 已校验无环。只要最后一个前置成功，即可调度该分支，无需等待其他分支。
+                for name in list(waiting):
+                    if graph[name] & blocked:
+                        await skip(name, "前置步骤未通过")
+                    elif len(active) < config.max_parallel_steps and graph[name] <= succeeded:
+                        waiting.pop(name)
+                        task = asyncio.create_task(run_one(name))
+                        active[name] = task
+                        task.add_done_callback(lambda _, key=name: finished.put_nowait(key))
+            if not active:
+                # 逆序声明的依赖可在下一轮继续传播跳过状态。
+                continue
+            name = await finished.get()
+            outcome = active.pop(name).result()
+            if outcome.status == "success":
+                succeeded.add(name)
+            else:
+                blocked.add(name)
+    finally:
+        # 外层任务退出或状态回写异常时，先等子进程结束，再允许清理工作区。
+        stopping.set()
+        if active:
+            await asyncio.gather(*active.values(), return_exceptions=True)
+
+    output = tail.decode("utf-8", errors="ignore")
+    if cancel_check and cancel_check():
+        return StepExecutionOutcome(status="cancelled", error=cancellation_message, output=output)
+    if first_failure:
+        # PR / MR 评论保留首个失败步骤的真实尾部，避免被其他分支的输出挤掉。
+        return first_failure
+    return StepExecutionOutcome(status="success", output=output)
+
+
 async def execute_preflight_steps(
     config: PreflightConfig | AgentWorkspaceConfig,
     *,
@@ -262,7 +389,14 @@ async def execute_preflight_steps(
     cancellation_message: str = "用户取消了手动 CI",
     redactor: SecretRedactor | None = None,
 ) -> StepExecutionOutcome:
-    """按配置顺序执行参数数组步骤，并支持目录、输出、取消和超时。"""
+    """按配置选择正式检查调度方式。准备阶段、Agent 和旧配置保留原执行顺序。"""
+
+    if isinstance(config, PreflightConfig) and config.parallel_enabled:
+        return await _execute_parallel_checks(
+            config, cwd=cwd, environment=environment, on_step_update=on_step_update, on_output=on_output,
+            cancel_check=cancel_check, unlimited=unlimited, command_wrapper=command_wrapper,
+            operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
+        )
 
     loop = asyncio.get_running_loop()
     deadline = None if unlimited else loop.time() + config.timeout_seconds
@@ -274,52 +408,61 @@ async def execute_preflight_steps(
     )
     resolved_cwd = cwd.resolve()
     for step_index, step in enumerate(steps):
-        if cancel_check is not None and cancel_check():
-            return StepExecutionOutcome(
-                status="cancelled",
-                failed_step=step.name,
-                output=output,
-                error=cancellation_message,
-            )
-        remaining = None if deadline is None else deadline - loop.time()
-        if remaining is not None and remaining <= 0:
-            error = f"{operation_name} 总运行时间超时"
-            await _emit_step_update(
-                on_step_update,
-                PreflightStepUpdate(
-                    step_index=step_index,
-                    status="timed_out",
-                    timeout_seconds=0,
-                    error=error,
-                ),
-            )
-            return StepExecutionOutcome(
-                status="timed_out",
-                failed_step=step.name,
-                output=output,
-                error=error,
-            )
-        step_timeout = (
-            None
-            if unlimited
-            else min(float(step.timeout_seconds or remaining), float(remaining))
-        )
         heading = f"\n[{step.name}]\n"
         if redactor:
             heading = redactor.text(heading)
+        # 全局名额和步骤状态在同一事务内申请。等待时仍检查取消及整次 CI 的截止时间。
+        while True:
+            if cancel_check is not None and cancel_check():
+                return StepExecutionOutcome(
+                    status="cancelled",
+                    failed_step=step.name,
+                    output=output,
+                    error=cancellation_message,
+                )
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                error = f"{operation_name} 总运行时间超时"
+                await _emit_step_update(
+                    on_step_update,
+                    PreflightStepUpdate(
+                        step_index=step_index,
+                        status="timed_out",
+                        timeout_seconds=0,
+                        error=error,
+                    ),
+                )
+                return StepExecutionOutcome(
+                    status="timed_out",
+                    failed_step=step.name,
+                    output=output,
+                    error=error,
+                )
+            step_timeout = (
+                None
+                if unlimited
+                else min(float(step.timeout_seconds or remaining), float(remaining))
+            )
+            update = PreflightStepUpdate(step_index, "running", timeout_seconds=step_timeout)
+            if isinstance(config, AgentWorkspaceConfig):
+                # Agent 准备日志先发送标题再发步骤开始事件，不参与 CI 名额调度。
+                if on_output is not None:
+                    await on_output(heading)
+                await _emit_step_update(on_step_update, update)
+                break
+            if on_step_update is None or await on_step_update(update) is not False:
+                break
+            await asyncio.sleep(0.2)
+        if cancel_check and cancel_check():
+            await _emit_step_update(
+                on_step_update, PreflightStepUpdate(step_index, "cancelled", error=cancellation_message),
+            )
+            return StepExecutionOutcome("cancelled", failed_step=step.name, output=output, error=cancellation_message)
         output = _append_bounded_output(
             output, heading.encode("utf-8"), config.max_output_bytes
         )
-        if on_output is not None:
+        if on_output is not None and isinstance(config, PreflightConfig):
             await on_output(heading)
-        await _emit_step_update(
-            on_step_update,
-            PreflightStepUpdate(
-                step_index=step_index,
-                status="running",
-                timeout_seconds=step_timeout,
-            ),
-        )
         try:
             configured_cwd = getattr(step, "cwd", ".")
             step_cwd = (resolved_cwd / configured_cwd).resolve()
@@ -387,6 +530,8 @@ async def execute_preflight_steps(
         step_deadline = (
             None if step_timeout is None else loop.time() + step_timeout
         )
+        if deadline is not None and step_deadline is not None:
+            step_deadline = min(deadline, step_deadline)
         while not (process_waiter.done() and output_reader.done()):
             if cancel_check is not None and cancel_check():
                 cancelled = True
@@ -534,10 +679,10 @@ async def run_ci_pipeline(
 
         offset = 0 if preparing else len(ci.prepare_steps)
 
-        async def record(update: PreflightStepUpdate) -> None:
+        async def record(update: PreflightStepUpdate) -> bool | None:
             """以全局编号回写步骤，保护可能含敏感值的启动错误。"""
 
-            await on_step_update(replace(
+            return await on_step_update(replace(
                 update, step_index=offset + update.step_index,
                 error=redactor.text(update.error) if update.error else None,
             ))
@@ -545,6 +690,8 @@ async def run_ci_pipeline(
         remaining = ci.timeout_seconds if deadline is None else deadline - time.monotonic()
         phase = ci.model_copy(update={
             "steps": ci.prepare_steps if preparing else ci.steps, "timeout_seconds": remaining,
+            # 依赖准备始终在同一个工作区内串行完成。
+            "parallel_enabled": ci.parallel_enabled and not preparing,
         })
         start = time.monotonic()
         try:
@@ -615,6 +762,12 @@ def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> s
     extra = repository.preflight.model_dump(exclude_defaults=True, include={
         "prepare_steps", "snapshot_enabled", "snapshot_paths", "snapshot_inputs", "environment",
     })
+    if repository.preflight.parallel_enabled:
+        extra["parallel"] = {
+            "max_parallel_steps": repository.preflight.max_parallel_steps,
+            "fail_fast": repository.preflight.fail_fast,
+            "dependencies": [step.depends_on for step in repository.preflight.steps],
+        }
     if repository.preflight.environment:
         extra["process_digest"] = stable_hash(_ci_variables(repository.preflight))
     return stable_hash(
@@ -626,7 +779,7 @@ def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> s
         ) if repository.preflight.cache_enabled else None,
         repository.preflight.model_dump(include={
             "enabled", "steps", "timeout_seconds", "max_output_bytes", "status_context",
-        }),
+        }, exclude={"steps": {"__all__": {"depends_on"}}}),
         *([extra] if extra else []),
     )
 
@@ -1360,16 +1513,17 @@ class PreflightExecutor:
                 ),
             )
 
-            async def record_step(update: PreflightStepUpdate) -> None:
+            async def record_step(update: PreflightStepUpdate) -> bool | None:
                 """把执行器产生的步骤变化写入共享状态库。"""
 
-                await asyncio.to_thread(
+                return await asyncio.to_thread(
                     self.store.update_preflight_step,
                     reservation.run_id,
                     update.step_index,
                     status=update.status,
                     timeout_seconds=update.timeout_seconds,
                     exit_code=update.exit_code,
+                    concurrency_limit=self.config.runtime.ci_step_concurrency_limit,
                     performance=performance if update.status == "running" and update.step_index in (
                         0, len(repository.preflight.prepare_steps),
                     ) else None,

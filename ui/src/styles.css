@@ -1216,3 +1216,21 @@ tbody tr:last-child td { border-bottom: 0; }
 .ci-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 14px; margin: 12px 0 0; }
 .ci-times dt { color: var(--muted); font-size: 11px; }
 .ci-times dd { margin: 5px 0 0; color: var(--bright); font: 600 13px var(--mono); }
+
+/* 前置条件紧跟命令，无依赖和等待前序两种选择都可一键恢复。 */
+.ci-fast-fail { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.ci-dependencies { margin-top: 12px; padding-top: 12px; border-top: 1px solid #243141; }
+.ci-dependency-heading, .ci-dependency-choices { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.ci-dependency-heading { font-size: 11px; color: var(--muted); }
+.ci-dependency-heading strong { color: var(--text); }
+.ci-dependency-heading .button-group { margin-left: auto; flex-wrap: wrap; }
+.ci-dependency-heading .link-button { border: none; padding: 4px; background: transparent; color: var(--accent); cursor: pointer; font: inherit; }
+.ci-dependency-heading .link-button:hover:not(:disabled) { text-decoration: underline; }
+.ci-dependency-heading .link-button:disabled { color: var(--muted); cursor: default; }
+.ci-dependency-choices { margin-top: 10px; }
+.ci-dependency-choices label { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; background: #0f1926; border: 1px solid #2a394b; border-radius: 6px; color: #a0aec0; font-size: 11px; overflow-wrap: anywhere; cursor: pointer; }
+.ci-dependency-choices label:has(:checked) { background: #11251c; border-color: #315a42; color: #b5dfc4; }
+.ci-dependency-choices input { margin: 0; accent-color: var(--accent); }
+.ci-history { display: block; color: #93a9be; font-size: 11px; margin-top: 10px; line-height: 1.5; }
+.ci-preview { margin: 9px 0; color: #99acbf; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.ci-preview strong { color: #7ed7aa; }

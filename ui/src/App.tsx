@@ -31,7 +31,7 @@ import { EnvironmentNameInput } from "./EnvironmentNameInput";
 import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnvironmentProps } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
-import { preflightDefaults, type RepositoryPreflightProps } from "./repositoryPreflight";
+import { inspectDependencies, preflightDefaults, renameCheck, stepDependencies, type RepositoryPreflightProps } from "./repositoryPreflight";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
@@ -2639,6 +2639,10 @@ function GlobalEnvironment(props: {
           <Field label="配置检测（秒）" type="number" value={Number(props.document.web.config_poll_seconds)} onChange={(value) => patchSection("web", "config_poll_seconds", Number(value))} />
           <Field label="日志保留（天）" type="number" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
           <Field label="全局并发上限" type="number" value={Number(props.document.runtime.max_concurrent_agents ?? 5)} onChange={(value) => patchSection("runtime", "max_concurrent_agents", Number(value))} help="默认 5；与运行时 Agent 并发数取较小值" />
+          <Field label="全局 CI 命令并发上限" type="number" placeholder="留空不额外限制"
+            value={props.document.runtime.ci_step_concurrency_limit ?? ""}
+            onChange={value => patchSection("runtime", "ci_step_concurrency_limit", value ? Number(value) : null)}
+            help="所有仓库的自动 CI、手动预热共用名额，包含依赖准备和正式检查。" />
           <Field label="Agent 运行并发数" type="number" value={Number(props.document.runtime.agent_concurrency_limit ?? 5)} onChange={(value) => patchSection("runtime", "agent_concurrency_limit", Number(value))} help="与全局并发上限取较小值" />
           <Field label="基础仓库初始化无进展超时（秒）" type="number" value={Number(props.document.runtime.repository_initialization_timeout_seconds ?? 1800)} onChange={(value) => patchSection("runtime", "repository_initialization_timeout_seconds", Number(value))} help="仅连续无有效进展才超时；持续下载不受总耗时限制。" />
           <Field label="Git 无进展超时（秒）" type="number" value={Number(props.document.runtime.git_timeout_seconds ?? 600)} onChange={(value) => patchSection("runtime", "git_timeout_seconds", Number(value))} help="用于 fetch、运行 clone 和工作区操作；仓库锁等待另行计时。" />
@@ -5190,15 +5194,49 @@ function SnapshotFiles(props: { label: string; placeholder: string; value: strin
   </label>;
 }
 
+// 每个检查只需声明它必须等待谁。清空前置条件后仍须等准备阶段完成。
+function CheckDependencies(props: {
+  steps: RepositoryPreflightStep[]; index: number; onChange: (names: string[] | undefined) => void;
+}) {
+  const { steps, index, onChange } = props;
+  const selected = stepDependencies(steps, index);
+  const implicit = steps[index].depends_on == null;
+  const choices = steps.filter((step, i) => i < index || selected.includes(step.name));
+  return <div className="ci-dependencies">
+    <div className="ci-dependency-heading">
+      <strong>前置步骤</strong>
+      <span>{!selected.length ? "准备完成即可运行" : implicit ? "等待前面全部通过" : `等待选中的 ${selected.length} 项通过`}</span>
+      {index > 0 && <div className="button-group">
+        <button type="button" className="link-button" disabled={implicit}
+          onClick={() => onChange(undefined)}>等待前面全部</button>
+        <button type="button" className="link-button" disabled={!selected.length}
+          onClick={() => onChange([])}>准备完成即可运行</button>
+      </div>}
+    </div>
+    {choices.length > 0 && <div className="ci-dependency-choices">
+      {choices.map((step, i) => <label key={i}>
+        <input type="checkbox" checked={selected.includes(step.name)}
+          onChange={event => onChange(event.target.checked
+            ? [...selected, step.name] : selected.filter(name => name !== step.name))} />
+        {step.name}
+      </label>)}
+    </div>}
+  </div>;
+}
+
 // 两类步骤共用参数编辑器，各自排序，避免把检查误移到可跳过的准备阶段。
 function PreflightSteps(props: {
-  preparing?: boolean; steps: RepositoryPreflightStep[]; onChange: (steps: RepositoryPreflightStep[]) => void;
+  preparing?: boolean; parallel?: boolean; limit?: number; steps: RepositoryPreflightStep[]; onChange: (steps: RepositoryPreflightStep[]) => void;
 }) {
   function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
     const steps = [...props.steps];
     steps[index] = { ...steps[index], ...patch };
     props.onChange(steps);
   }
+
+  // 可被其他步骤引用的名称不能在删除后悄悄变成无依赖。
+  const referenced = new Set(props.steps.flatMap(step => step.depends_on ?? []));
+  const analysis = props.parallel ? inspectDependencies(props.steps) : undefined;
 
   function movePreflightStep(index: number, offset: number) {
     const target = index + offset;
@@ -5212,16 +5250,26 @@ function PreflightSteps(props: {
     <div className="repository-preflight-steps-head">
       <div>
         <strong>{props.preparing ? "依赖准备步骤" : "CI 命令步骤"}</strong>
-        <p>{props.preparing ? "只放可重复的依赖安装命令。快照命中时跳过本组步骤。" : "始终按顺序执行全部检查。复杂流程可调用仓库内脚本。"}</p>
+        <p>{props.preparing ? "只放可重复的依赖安装命令。快照命中时跳过本组步骤。" : props.parallel ? "勾选必须先通过的检查。没有前置依赖的步骤会在有空闲名额时同时启动。" : "按顺序执行全部检查。复杂流程可调用仓库内脚本。"}</p>
       </div>
       <button
         type="button"
         className="button secondary compact"
-        onClick={() => props.onChange([...props.steps, props.preparing
-          ? { name: `prepare-${props.steps.length + 1}`, command: [""] }
-          : { name: `step-${props.steps.length + 1}`, command: ["bash", "ci/preflight.sh"] }])}
+        onClick={() => {
+          const prefix = props.preparing ? "prepare" : "step";
+          let id = props.steps.length + 1;
+          while (props.steps.some(step => step.name === `${prefix}-${id}`)) id++;
+          props.onChange([...props.steps, { name: `${prefix}-${id}`, command: props.preparing ? [""] : ["bash", "ci/preflight.sh"] }]);
+        }}
       >{props.preparing ? "+ 添加准备步骤" : "+ 添加步骤"}</button>
     </div>
+    {analysis && (analysis.error ? <p role="alert" className="error-text">{analysis.error}</p> :
+      <p className="ci-preview" role="status">
+        {props.steps.length < 2 ? "配置至少两项独立检查后才能并行。"
+          : props.limit === 1 ? "当前并发上限为 1，每次只会执行一个检查。"
+          : analysis.parallel ? <>最早可并行的检查有 <strong>{analysis.parallel.join("、")}</strong>。实际启动数量受空闲名额限制。</>
+          : "按当前依赖关系，检查仍会逐项执行。可为独立检查取消不需要的前置步骤。"}
+      </p>)}
     <div className="repository-preflight-steps">
       {props.steps.map((step, index) => (
         <article className="repository-preflight-step" key={index}>
@@ -5230,11 +5278,19 @@ function PreflightSteps(props: {
             <div className="button-group">
               <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
               <button type="button" className="icon-button" disabled={index === props.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
-              <button type="button" className="icon-button danger" title="删除步骤" onClick={() => props.onChange(props.steps.filter((_, itemIndex) => itemIndex !== index))}>×</button>
+              <button type="button" className="icon-button danger" disabled={referenced.has(step.name)}
+                title={referenced.has(step.name) ? "请先在并行设置中取消其他步骤对它的依赖" : "删除步骤"}
+                onClick={() => props.onChange(props.steps.filter((_, itemIndex) => itemIndex !== index))}>×</button>
             </div>
           </div>
           <div className="form-grid three">
-            <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />
+            {props.parallel || referenced.has(step.name) ?
+              <CommitField label="步骤名称" value={step.name} onCommit={name => {
+                if (!name || props.steps.some((other, i) => i !== index && other.name === name)) return false;
+                props.onChange(renameCheck(props.steps, index, name));
+                return true;
+              }} /> :
+              <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />}
             <Field
               label="执行程序"
               value={step.command[0] ?? ""}
@@ -5251,6 +5307,8 @@ function PreflightSteps(props: {
           </div>
           <PreflightArguments command={step.command}
             onChange={command => updatePreflightStep(index, { command })} />
+          {props.parallel && <CheckDependencies steps={props.steps} index={index}
+            onChange={depends_on => updatePreflightStep(index, { depends_on })} />}
         </article>
       ))}
       {!props.preparing && props.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
@@ -5380,7 +5438,24 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
                 description="仅供依赖准备和正式检查使用，不传给 Agent。平台凭据仍在仓库公共环境变量中管理。"
                 onChange={environment => updatePreflight({ environment })} />
             </details>
-            <PreflightSteps steps={preflight.steps} onChange={steps => updatePreflight({ steps })} />
+            <div className="repository-preflight-cache-option">
+              <Toggle label="并行执行检查" checked={preflight.parallel_enabled}
+                onChange={parallel_enabled => updatePreflight({ parallel_enabled })} />
+              <p>{preflight.parallel_enabled
+                ? "默认保留原顺序。请在每个步骤下选择前置条件。并行步骤共享工作区，有写入冲突的命令请保持串行。"
+                : "所有正式检查按列表顺序执行，首个失败会停止后续步骤。"}</p>
+              {preflight.parallel_enabled && <>
+                <Field label="单次 CI 并发上限" type="number" value={preflight.max_parallel_steps}
+                  onChange={value => updatePreflight({ max_parallel_steps: Number(value) })} />
+                <div className="ci-fast-fail">
+                  <Toggle label="快速失败" checked={preflight.fail_fast}
+                    onChange={fail_fast => updatePreflight({ fail_fast })} />
+                  <p>{preflight.fail_fast ? "首个失败会停止其他检查。" : "失败后继续独立检查，跳过依赖失败步骤的检查。"}</p>
+                </div>
+              </>}
+            </div>
+            <PreflightSteps parallel={preflight.parallel_enabled} limit={preflight.max_parallel_steps} steps={preflight.steps}
+              onChange={steps => updatePreflight({ steps })} />
           </div>
         </fieldset>
       )}
@@ -9561,10 +9636,13 @@ function PreflightRunDetailDrawer(props: {
     }
     return log.payload;
   }).join("");
-  const activeStep = detail?.steps.find((step) => step.status === "running");
-  const progressLabel = activeStep
-    ? `步骤 ${activeStep.step_index + 1}：${activeStep.name}`
+  // 阶段耗时使用墙钟时间，单步统计只比较同仓库、同名且命令相同的成功样本。
+  const activeSteps = detail?.steps.filter(step => step.status === "running") ?? [];
+  const progressLabel = activeSteps.length > 1 ? `${activeSteps.length} 个步骤并行中`
+    : activeSteps.length ? `步骤 ${activeSteps[0].step_index + 1}：${activeSteps[0].name}`
     : preflightPhaseLabel(detail?.phase);
+  const slowest = detail?.steps.filter(step => step.started_at && step.finished_at)
+    .sort((a, b) => (b.finished_at! - b.started_at!) - (a.finished_at! - a.started_at!))[0];
 
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)}>
@@ -9610,6 +9688,7 @@ function PreflightRunDetailDrawer(props: {
                   <div><span className="eyebrow">LIVE</span><h3>实时执行过程</h3></div>
                   <span className="event-detail-count">{detail.status === "running" ? progressLabel : preflightStatusLabel(detail.status)}</span>
                 </div>
+                {activeSteps.length > 1 && <p className="muted">{activeSteps.map(step => step.name).join(" · ")}</p>}
                 {streamError && <div className="alert error">{streamError}；步骤状态仍会继续刷新。</div>}
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
                 <pre ref={liveOutputRef} className="detail-pre preflight-live-output">{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
@@ -9660,6 +9739,7 @@ function PreflightRunDetailDrawer(props: {
                 </dl>
                 {detail.error && <><h4>错误信息</h4><pre className="detail-pre detail-error">{detail.error}</pre></>}
                 <h4>命令步骤</h4>
+                {slowest && detail.steps.length > 1 && <p className="muted">已结束步骤中用时最长的是 <strong>{slowest.name}</strong>，用时 {(slowest.finished_at! - slowest.started_at!).toFixed(2)} 秒。</p>}
                 {(detail.steps ?? []).length === 0 ? (
                   <div className="event-detail-empty">该记录没有步骤级快照，可能由旧版本服务创建。</div>
                 ) : (
@@ -9673,10 +9753,13 @@ function PreflightRunDetailDrawer(props: {
                         <pre className="preflight-step-command">{JSON.stringify(step.command, null, 2)}</pre>
                         <dl>
                           <div><dt>超时</dt><dd>{step.timeout_seconds === null || step.timeout_seconds === undefined ? "—" : `${step.timeout_seconds} 秒`}</dd></div>
-                          <div><dt>耗时</dt><dd>{step.started_at ? durationText(step.started_at, step.finished_at) : "—"}</dd></div>
+                          <div><dt>耗时</dt><dd>{step.started_at && step.finished_at ? `${(step.finished_at - step.started_at).toFixed(2)} 秒` : step.started_at ? durationText(step.started_at) : "—"}</dd></div>
                           <div><dt>退出码</dt><dd>{step.exit_code ?? "—"}</dd></div>
                           <div><dt>开始时间</dt><dd>{timeText(step.started_at)}</dd></div>
                         </dl>
+                        {step.history_average_seconds != null && <small className="ci-history">
+                          近期成功均值 {step.history_average_seconds.toFixed(2)} 秒 · 最近 10 次 CI 中有 {step.history_count} 个同命令样本
+                        </small>}
                         {step.error && <pre className="preflight-step-error">{step.error}</pre>}
                       </article>
                     ))}

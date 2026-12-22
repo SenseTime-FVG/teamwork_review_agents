@@ -279,6 +279,9 @@ class StateStore:
                     FOREIGN KEY(run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_preflight_steps_running
+                ON preflight_step_runs(status) WHERE status = 'running';
+
                 CREATE INDEX IF NOT EXISTS idx_preflight_step_runs_status
                 ON preflight_step_runs(run_id, status, step_index);
 
@@ -397,6 +400,10 @@ class StateStore:
                 """
             )
             self._migrate_preflight_runs_for_manual(connection)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preflight_repo_started "
+                "ON preflight_runs(repository_id, started_at DESC)"
+            )
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_log_deliveries (
                     run_id TEXT NOT NULL,
@@ -2408,8 +2415,9 @@ class StateStore:
         exit_code: int | None = None,
         error: str | None = None,
         performance: dict[str, str | float] | None = None,
-    ) -> None:
-        """在同一事务内更新步骤和已结束阶段的耗时。"""
+        concurrency_limit: int | None = None,
+    ) -> bool:
+        """原子申请全局 CI 名额并更新步骤及耗时，容量已满时由执行器稍后重试。"""
 
         now = time.time()
         terminal = status in {
@@ -2421,6 +2429,13 @@ class StateStore:
             "skipped",
         }
         with self.connect() as connection:
+            if status == "running" and concurrency_limit is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                active = connection.execute(
+                    "SELECT COUNT(*) FROM preflight_step_runs WHERE status = 'running'"
+                ).fetchone()[0]
+                if active >= concurrency_limit:
+                    return False
             connection.execute(
                 """
                 UPDATE preflight_step_runs
@@ -2453,6 +2468,8 @@ class StateStore:
                     "UPDATE preflight_runs SET performance = ? WHERE run_id = ? AND status = 'running'",
                     (json.dumps(performance), run_id),
                 )
+
+        return True
 
     def latest_event_preflight_key(
         self, repository_id: str, number: int, head_sha: str,
@@ -4505,7 +4522,9 @@ class StateStore:
             ).fetchall()
         return [{**dict(row), "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None} for row in rows]
 
-    def get_preflight_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_preflight_run(
+        self, run_id: str, *, include_history: bool = False,
+    ) -> dict[str, Any] | None:
         """按需返回单次本地 Preflight / CI 的完整结果与事件关联。"""
 
         with self.connect() as connection:
@@ -4565,9 +4584,30 @@ class StateStore:
                 """,
                 (run_id,),
             ).fetchall()
+            # 只在 UI 详情请求时聚合，实时日志轮询和附件导出不额外查询历史。
+            history = {}
+            if include_history and step_rows:
+                samples = connection.execute(
+                    """
+                    WITH recent AS (
+                        SELECT run_id FROM preflight_runs
+                        WHERE repository_id = ? AND started_at < ? AND finished_at IS NOT NULL
+                        ORDER BY started_at DESC LIMIT 10
+                    )
+                    SELECT step.name, step.command, COUNT(*) AS samples,
+                           AVG(step.finished_at - step.started_at) AS average_seconds
+                    FROM recent JOIN preflight_step_runs AS step ON step.run_id = recent.run_id
+                    WHERE step.status = 'success' AND step.finished_at >= step.started_at
+                    GROUP BY step.name, step.command
+                    """,
+                    (row["repository_id"], row["started_at"]),
+                ).fetchall()
+                history = {(item["name"], item["command"]): item for item in samples}
         steps: list[dict[str, Any]] = []
         for step_row in step_rows:
             step = dict(step_row)
+            if sample := history.get((step["name"], step["command"])):
+                step.update(history_count=sample["samples"], history_average_seconds=sample["average_seconds"])
             try:
                 command = json.loads(str(step["command"]))
             except (TypeError, ValueError):

@@ -9,12 +9,17 @@ export type EnvironmentVariable = {
 export type EnvironmentMap = Record<string, EnvironmentVariable | string | number | boolean | null>;
 
 export type RepositoryPreflightStep = {
+  // 正式步骤未指定时等待前面全部，空数组表示准备完毕即可调度。
+  depends_on?: string[] | null;
   name: string;
   command: string[];
   timeout_seconds?: number;
 };
 
 export type RepositoryPreflight = {
+  parallel_enabled?: boolean;
+  max_parallel_steps?: number;
+  fail_fast?: boolean;
   enabled?: boolean;
   cache_enabled?: boolean;
   publish_failure_comment?: boolean;
@@ -231,6 +236,7 @@ export type RuntimeConfig = Record<string, unknown> & {
   remote_ci_wait_timeout_seconds?: number;
   max_concurrent_agents?: number;
   agent_concurrency_limit?: number;
+  ci_step_concurrency_limit?: number | null;
   codex_binary?: string;
   codex_home?: string;
   expected_codex_version?: string;
@@ -827,6 +833,8 @@ export type PreflightRunSummary = {
 };
 
 export type PreflightStepRunDetail = {
+  history_count?: number;
+  history_average_seconds?: number;
   step_index: number;
   name: string;
   command: string[];

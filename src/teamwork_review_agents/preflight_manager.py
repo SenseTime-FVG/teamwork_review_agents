@@ -262,16 +262,17 @@ class ManualPreflightManager:
                     cache_path=cache_path,
                 )
 
-                async def record_step(update: PreflightStepUpdate) -> None:
+                async def record_step(update: PreflightStepUpdate) -> bool | None:
                     """持久化每个配置步骤的实时状态。"""
 
-                    await asyncio.to_thread(
+                    return await asyncio.to_thread(
                         store.update_preflight_step,
                         run_id,
                         update.step_index,
                         status=update.status,
                         timeout_seconds=update.timeout_seconds,
                         exit_code=update.exit_code,
+                        concurrency_limit=config.runtime.ci_step_concurrency_limit,
                         performance=performance if update.status == "running" and update.step_index in (
                             0, len(repository.preflight.prepare_steps),
                         ) else None,
