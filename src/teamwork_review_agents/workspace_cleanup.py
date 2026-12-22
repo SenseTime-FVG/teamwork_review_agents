@@ -133,7 +133,9 @@ def _check_expired(payload: dict, record: dict, days: int, now: float) -> None:
     try:
         retained_at = float(payload["retained_at"])
         finished_at = float(record["finished_at"])
-        started_at = float(record["started_at"])
+        # 重试可能在创建新工作区前失败，外部标记应与实际拥有目录的那次尝试比较。
+        origin = record.get("workspace_started_at")
+        started_at = float(record["started_at"] if origin is None else origin)
         if not all(math.isfinite(value) and value > 0 for value in (retained_at, finished_at, started_at)):
             raise ValueError
     except (KeyError, ValueError, TypeError):
@@ -214,11 +216,13 @@ async def _clean_terminal(
                 target, payload, record = _inspect_marker(root, marker, store)
                 if root_run_id is not None and record["root_run_id"] != root_run_id:
                     raise CleanupSkipped("工作区归属已变化")
+                # 重试提前失败时，即时回收也必须拒绝早于原目录所属尝试的标记。
+                if root_run_id is None or record["workspace_started_at"] is not None:
+                    _check_expired(payload, record, 0, time.time())
                 if root_run_id is None:
                     if (record["workspace_status"] != "retained"
                             or record["workspace_reason"] != TERMINAL_WORKSPACE_PENDING):
                         raise CleanupSkipped("工作区不再等待回收")
-                    _check_expired(payload, record, 0, time.time())
                     if float(payload["retained_at"]) > record["finished_at"]:
                         raise CleanupSkipped("异常保留标记由定时清理核验")
                 _check_inactive(store, target, record)
