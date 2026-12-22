@@ -1335,6 +1335,7 @@ function EnvironmentEditor(props: {
   value: EnvironmentMap;
   onChange: (value: EnvironmentMap) => void;
   compact?: boolean;
+  processOnly?: boolean;
   protectedNames?: ReadonlySet<string>;
   prompt?: PromptEnvironment;
   candidates?: string[];
@@ -1377,7 +1378,7 @@ function EnvironmentEditor(props: {
     }
     if (nextName) {
       const becameProviderCredential = !protectedNames.has(name) && protectedNames.has(nextName);
-      next[nextName] = protectProviderVariable(
+      next[nextName] = props.processOnly ? { ...variable, expose_to_prompt: false } : protectProviderVariable(
         nextName,
         becameProviderCredential
           ? { ...variable, expose_to_prompt: false, expose_to_process: true }
@@ -1548,14 +1549,14 @@ function EnvironmentEditor(props: {
                   />
                   Secret
                 </label>
-                <label className="mini-check">
+                {!props.processOnly && <label className="mini-check">
                   <input
                     type="checkbox"
                     checked={variable.expose_to_prompt ?? false}
                     onChange={(event) => changeExposure(name, variable, "prompt", event.target.checked)}
                   />
                   Prompt
-                </label>
+                </label>}
                 <label className="mini-check">
                   <input
                     type="checkbox"
@@ -1584,7 +1585,9 @@ function EnvironmentEditor(props: {
             );
           })}
         </div>
-        <p className="section-note">Secret 默认不会进入 Prompt，日志与配置历史中会显示为 ********。</p>
+        <p className="section-note">{props.processOnly
+          ? "只有勾选「进程」的变量才会传给 CI。仓库脚本能读取这些值，请勿向不可信代码提供密钥。"
+          : "Secret 默认不会进入 Prompt，日志与配置历史中会显示为 ********。"}</p>
         {entries.some(([name]) => protectedNames.has(name)) && (
           <p className="section-note credential-note">{props.prompt
             ? "Provider Token 始终按 Secret 脱敏。自动列出的凭据默认不勾选 Prompt 和进程，已有配置保持不变。"
@@ -5171,26 +5174,96 @@ function PreflightArguments(props: { command: string[]; onChange: (command: stri
   );
 }
 
+// 编辑中保留换行和光标，只将有内容的路径写入草稿。
+function SnapshotFiles(props: { label: string; placeholder: string; value: string[]; onChange: (paths: string[]) => void }) {
+  const [draft, setDraft] = useState<string>();
+  return <label className="field">
+    <span>{props.label}</span>
+    <textarea rows={2} className="mono" value={draft ?? props.value.join("\n")} placeholder={props.placeholder}
+      onChange={event => {
+        const text = event.target.value;
+        setDraft(text);
+        props.onChange(text.split("\n").map(path => path.trim()).filter(Boolean));
+      }}
+      onBlur={() => setDraft(undefined)} />
+    <small>每行一个仓库内相对路径</small>
+  </label>;
+}
+
+// 两类步骤共用参数编辑器，各自排序，避免把检查误移到可跳过的准备阶段。
+function PreflightSteps(props: {
+  preparing?: boolean; steps: RepositoryPreflightStep[]; onChange: (steps: RepositoryPreflightStep[]) => void;
+}) {
+  function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
+    const steps = [...props.steps];
+    steps[index] = { ...steps[index], ...patch };
+    props.onChange(steps);
+  }
+
+  function movePreflightStep(index: number, offset: number) {
+    const target = index + offset;
+    if (target < 0 || target >= props.steps.length) return;
+    const steps = [...props.steps];
+    [steps[index], steps[target]] = [steps[target], steps[index]];
+    props.onChange(steps);
+  }
+
+  return <>
+    <div className="repository-preflight-steps-head">
+      <div>
+        <strong>{props.preparing ? "依赖准备步骤" : "CI 命令步骤"}</strong>
+        <p>{props.preparing ? "只放可重复的依赖安装命令。快照命中时跳过本组步骤。" : "始终按顺序执行全部检查。复杂流程可调用仓库内脚本。"}</p>
+      </div>
+      <button
+        type="button"
+        className="button secondary compact"
+        onClick={() => props.onChange([...props.steps, props.preparing
+          ? { name: `prepare-${props.steps.length + 1}`, command: [""] }
+          : { name: `step-${props.steps.length + 1}`, command: ["bash", "ci/preflight.sh"] }])}
+      >{props.preparing ? "+ 添加准备步骤" : "+ 添加步骤"}</button>
+    </div>
+    <div className="repository-preflight-steps">
+      {props.steps.map((step, index) => (
+        <article className="repository-preflight-step" key={index}>
+          <div className="repository-preflight-step-title">
+            <strong>步骤 {index + 1}</strong>
+            <div className="button-group">
+              <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
+              <button type="button" className="icon-button" disabled={index === props.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
+              <button type="button" className="icon-button danger" title="删除步骤" onClick={() => props.onChange(props.steps.filter((_, itemIndex) => itemIndex !== index))}>×</button>
+            </div>
+          </div>
+          <div className="form-grid three">
+            <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />
+            <Field
+              label="执行程序"
+              value={step.command[0] ?? ""}
+              placeholder="bash"
+              onChange={(program) => updatePreflightStep(index, { command: [program, ...step.command.slice(1)] })}
+              help="例如 bash、python、npm"
+            />
+            <Field
+              label="单步超时（秒，可选）"
+              type="number"
+              value={step.timeout_seconds ?? ""}
+              onChange={(value) => updatePreflightStep(index, { timeout_seconds: value ? Number(value) : undefined })}
+            />
+          </div>
+          <PreflightArguments command={step.command}
+            onChange={command => updatePreflightStep(index, { command })} />
+        </article>
+      ))}
+      {!props.preparing && props.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
+    </div>
+  </>;
+}
+
 // 仓库详情与一键配置共用同一套本地 CI 选项、命令编辑与排序逻辑。
 function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
   const preflight = preflightDefaults(props.value);
 
   function updatePreflight(patch: Partial<RepositoryPreflight>) {
     props.onChange({ ...preflight, ...patch });
-  }
-
-  function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
-    const steps = [...preflight.steps];
-    steps[index] = { ...steps[index], ...patch };
-    updatePreflight({ steps });
-  }
-
-  function movePreflightStep(index: number, offset: number) {
-    const target = index + offset;
-    if (target < 0 || target >= preflight.steps.length) return;
-    const steps = [...preflight.steps];
-    [steps[index], steps[target]] = [steps[target], steps[index]];
-    updatePreflight({ steps });
   }
 
   function togglePreflight(enabled: boolean) {
@@ -5246,7 +5319,7 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
               <Toggle
                 label={preflight.cache_enabled ? "仓库级依赖缓存已启用" : "仓库级依赖缓存已停用"}
                 checked={preflight.cache_enabled}
-                onChange={(cache_enabled) => updatePreflight({ cache_enabled })}
+                onChange={(cache_enabled) => updatePreflight({ cache_enabled, snapshot_enabled: cache_enabled && preflight.snapshot_enabled })}
               />
               <p>同一仓库的不同分支和 MR / PR 共享下载缓存；每次 CI 的工作区与安装结果仍保持隔离。覆盖 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer 和常见浏览器缓存。</p>
             </div>
@@ -5273,49 +5346,41 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
                 {!props.agents[preflight.failure_diagnosis_agent] && <p className="error-text">指定的 Agent 不存在或已删除，当前仓库将跳过失败诊断。</p>}
               </>}
             </div>
-            <div className="repository-preflight-steps-head">
-              <div><strong>CI 命令步骤</strong><p>按顺序直接执行参数数组，不隐式经过 shell；复杂流程建议调用仓库内脚本。</p></div>
-              <button
-                type="button"
-                className="button secondary compact"
-                onClick={() => updatePreflight({
-                  steps: [...preflight.steps, { name: `step-${preflight.steps.length + 1}`, command: ["bash", "ci/preflight.sh"] }],
-                })}
-              >+ 添加步骤</button>
+            <div className="repository-preflight-cache-option">
+              <Toggle label="新提交自动取消旧 CI" checked={preflight.cancel_superseded}
+                onChange={cancel_superseded => updatePreflight({ cancel_superseded })} />
+              <p>扫描到同一 MR / PR 的新提交后停止旧检查。手动预热不受影响。</p>
             </div>
-            <div className="repository-preflight-steps">
-              {preflight.steps.map((step, index) => (
-                <article className="repository-preflight-step" key={index}>
-                  <div className="repository-preflight-step-title">
-                    <strong>步骤 {index + 1}</strong>
-                    <div className="button-group">
-                      <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
-                      <button type="button" className="icon-button" disabled={index === preflight.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
-                      <button type="button" className="icon-button danger" title="删除步骤" onClick={() => updatePreflight({ steps: preflight.steps.filter((_, itemIndex) => itemIndex !== index) })}>×</button>
-                    </div>
-                  </div>
-                  <div className="form-grid three">
-                    <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />
-                    <Field
-                      label="执行程序"
-                      value={step.command[0] ?? ""}
-                      placeholder="bash"
-                      onChange={(program) => updatePreflightStep(index, { command: [program, ...step.command.slice(1)] })}
-                      help="例如 bash、python、npm"
-                    />
-                    <Field
-                      label="单步超时（秒，可选）"
-                      type="number"
-                      value={step.timeout_seconds ?? ""}
-                      onChange={(value) => updatePreflightStep(index, { timeout_seconds: value ? Number(value) : undefined })}
-                    />
-                  </div>
-                  <PreflightArguments command={step.command}
-                    onChange={command => updatePreflightStep(index, { command })} />
-                </article>
-              ))}
-              {preflight.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
-            </div>
+            <details className="ci-options">
+              <summary>依赖准备与快照 <span>{preflight.prepare_steps.length} 个准备步骤 · 快照{preflight.snapshot_enabled ? "已启用" : "未启用"}</span></summary>
+              <PreflightSteps preparing steps={preflight.prepare_steps}
+                onChange={prepare_steps => updatePreflight({ prepare_steps })} />
+              <div className="repository-preflight-cache-option">
+                <Toggle label="复用依赖快照" disabled={!preflight.cache_enabled} checked={preflight.snapshot_enabled}
+                  onChange={snapshot_enabled => updatePreflight({ snapshot_enabled })} />
+                <p>{preflight.cache_enabled
+                  ? "配置后可手动执行默认分支 CI 预热。依赖清单或准备命令变化时重新安装。"
+                  : "请先开启仓库级依赖缓存。"}</p>
+              </div>
+              {preflight.snapshot_enabled && <>
+                <div className="form-grid">
+                  <SnapshotFiles label="产物目录（必填）" placeholder="node_modules" value={preflight.snapshot_paths}
+                    onChange={snapshot_paths => updatePreflight({ snapshot_paths })} />
+                  <SnapshotFiles label="额外输入文件（可选）" placeholder="ci/install.sh" value={preflight.snapshot_inputs}
+                    onChange={snapshot_inputs => updatePreflight({ snapshot_inputs })} />
+                </div>
+                <p className="section-note">只保存可迁移的依赖目录，请勿包含凭据。自动识别常用依赖清单和锁文件，其他影响安装的文件请逐行补充。</p>
+                {(!preflight.prepare_steps.length || !preflight.snapshot_paths.length) &&
+                  <p className="error-text">请添加准备步骤并填写产物目录。</p>}
+              </>}
+            </details>
+            <details className="ci-options repository-environment">
+              <summary>CI 独立环境变量 <span>{Object.keys(preflight.environment).length} 个变量</span></summary>
+              <EnvironmentEditor title="CI 进程变量" compact processOnly value={preflight.environment}
+                description="仅供依赖准备和正式检查使用，不传给 Agent。平台凭据仍在仓库公共环境变量中管理。"
+                onChange={environment => updatePreflight({ environment })} />
+            </details>
+            <PreflightSteps steps={preflight.steps} onChange={steps => updatePreflight({ steps })} />
           </div>
         </fieldset>
       )}
@@ -8759,6 +8824,7 @@ function preflightStatusLabel(status?: string | null): string {
     error: "执行异常",
     cancelled: "已取消",
     superseded: "Head 已更新，已跳过",
+    skipped: "已跳过",
     waiting_for_space: "等待磁盘空间恢复",
   };
   return status ? labels[status] ?? status : "未执行";
@@ -8768,7 +8834,7 @@ function preflightStatusClass(status: string): string {
   if (status === "success") return "completed";
   if (status === "running") return "processing";
   if (status === "waiting_for_space") return "queued";
-  if (status === "superseded") return "unmatched";
+  if (status === "superseded" || status === "skipped") return "unmatched";
   if (status === "cancelled") return "cancelled";
   return "failed";
 }
@@ -9352,6 +9418,28 @@ function EventDetailDrawer(props: {
   );
 }
 
+// 历史记录不补零，未执行的阶段不占用详情空间。
+function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["performance"]> }) {
+  const labels = {
+    disabled: "未开启", hit: "命中", miss: "未命中", fallback: "已回退", interrupted: "已中断", save_failed: "保存失败",
+  };
+  const phases = [
+    ["工作区与状态准备", value.setup_seconds], ["查找与恢复", value.restore_seconds],
+    ["依赖安装", value.prepare_seconds], ["快照保存", value.save_seconds],
+    ["正式检查", value.check_seconds], ["清理", value.cleanup_seconds],
+  ] as const;
+  return <section className="event-detail-section">
+    <div className="event-detail-section-title">
+      <h3>CI 阶段耗时</h3>
+      {value.snapshot && <span className={value.snapshot === "hit" ? "status-pill status-completed" : "event-detail-count"}>
+        依赖快照 · {labels[value.snapshot]}
+      </span>}
+    </div>
+    <dl className="ci-times">{phases.map(([name, seconds]) => seconds != null &&
+      <div key={name}><dt>{name}</dt><dd>{seconds < 0.01 ? "< 0.01" : seconds.toFixed(2)} 秒</dd></div>)}</dl>
+  </section>;
+}
+
 function PreflightRunDetailDrawer(props: {
   runId: string;
   depth: number;
@@ -9516,6 +9604,7 @@ function PreflightRunDetailDrawer(props: {
           {!detail && !error && <div className="empty tall">正在加载本地 CI 详情…</div>}
           {detail && (
             <>
+              {detail.performance && <CIPerformance value={detail.performance} />}
               <section className="event-detail-section preflight-live-section">
                 <div className="event-detail-section-title">
                   <div><span className="eyebrow">LIVE</span><h3>实时执行过程</h3></div>

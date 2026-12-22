@@ -470,7 +470,30 @@ class PreflightConfig(BaseModel):
     status_context: str = Field(default="teamwork/local-ci", min_length=1)
     timeout_seconds: PositiveInt = 1800
     max_output_bytes: PositiveInt = 1_000_000
+    # 只有显式分离的准备步骤允许命中快照，原有 steps 始终执行。
+    prepare_steps: list[PreflightStepConfig] = Field(default_factory=list)
     steps: list[PreflightStepConfig] = Field(default_factory=list)
+    snapshot_enabled: bool = False
+    snapshot_paths: list[str] = Field(default_factory=list)
+    snapshot_inputs: list[str] = Field(default_factory=list)
+    cancel_superseded: bool = False
+    environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
+
+    @field_validator("snapshot_paths", "snapshot_inputs")
+    @classmethod
+    def validate_snapshot_paths(cls, values: list[str]) -> list[str]:
+        """只接受独立的仓库内路径，禁止覆盖工作区本身或 Git 元数据。"""
+
+        paths: list[PurePosixPath] = []
+        for value in values:
+            path = PurePosixPath(value.strip().replace("\\", "/"))
+            if (not path.parts or path.is_absolute() or PureWindowsPath(value.strip()).drive
+                    or ".." in path.parts or any(part.lower() == ".git" for part in path.parts)):
+                raise ValueError("CI 快照必须使用仓库内相对路径，禁止 .git 和上级目录")
+            if any(path.is_relative_to(other) or other.is_relative_to(path) for other in paths):
+                raise ValueError("CI 快照路径不能重复或嵌套")
+            paths.append(path)
+        return [path.as_posix() for path in paths]
 
     @model_validator(mode="after")
     def validate_enabled_steps(self) -> "PreflightConfig":
@@ -478,6 +501,15 @@ class PreflightConfig(BaseModel):
 
         if self.enabled and not self.steps:
             raise ValueError("启用 Preflight 时必须配置至少一个步骤")
+        if self.snapshot_enabled and not (self.cache_enabled and self.prepare_steps and self.snapshot_paths):
+            raise ValueError("CI 依赖快照需要启用仓库缓存并指定准备步骤和产物目录")
+        for name, variable in self.environment.items():
+            variable.expose_to_prompt = False
+            if name.upper() in {
+                "CI", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PYTHONUNBUFFERED",
+                "PYTHONUTF8", "PYTHONIOENCODING", "GITHUB_TOKEN", "GITLAB_TOKEN",
+            } or name.upper().startswith(("GIT_", "TEAMWORK_")):
+                raise ValueError(f"CI 独立变量不能覆盖平台保留变量 {name}")
         return self
 
 
@@ -934,6 +966,9 @@ class AppConfig(BaseModel):
         environment_maps = [self.environment.global_variables]
         for repository in self.repositories:
             environment_maps.append(repository.environment)
+            environment_maps.append(repository.preflight.environment)
+            if {name.upper() for name in repository.preflight.environment} & {name.upper() for name in provider_token_names}:
+                raise ValueError("CI 独立变量不能覆盖 Provider 凭据")
             environment_maps.extend(repository.agent_environment.values())
         environment_maps.extend(agent.environment for agent in self.agents.values())
         for environment_map in environment_maps:
@@ -1086,7 +1121,7 @@ def _resolve_path(base_dir: Path, value: str | Path) -> Path:
 
 
 def document_environment_maps(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """统一遍历原始配置的四层变量，确保保存与加载时的凭据保护范围一致。"""
+    """统一遍历原始配置各作用域的变量，确保保存与加载时的凭据保护范围一致。"""
 
     maps: list[Any] = []
     environment = data.get("environment", {})
@@ -1098,6 +1133,9 @@ def document_environment_maps(data: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(repository, dict):
                 continue
             maps.append(repository.get("environment", {}))
+            preflight = repository.get("preflight", {})
+            if isinstance(preflight, dict):
+                maps.append(preflight.get("environment", {}))
             overrides = repository.get("agent_environment", {})
             if isinstance(overrides, dict):
                 maps.extend(overrides.values())

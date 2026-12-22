@@ -558,6 +558,7 @@ class StateStore:
                 "TEXT NOT NULL DEFAULT 'queued'",
             )
             self._ensure_column(connection, "preflight_runs", "cache_path", "TEXT")
+            self._ensure_column(connection, "preflight_runs", "performance", "TEXT")
             self._ensure_column(connection, "preflight_runs", "remote_status_target", "TEXT")
             self._ensure_column(
                 connection,
@@ -1458,6 +1459,17 @@ class StateStore:
             connection.commit()
         return inserted
 
+    def newer_source_head(self, repository_id: str, number: int, generation: int) -> str | None:
+        """只返回同一变更请求中代次更高的提交，忽略同一提交上的状态或标签变化。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT head_sha FROM change_request_source_generations
+                   WHERE repository_id = ? AND number = ? AND generation > ?""",
+                (repository_id, number, generation),
+            ).fetchone()
+        return row["head_sha"] if row else None
+
     def source_generation(self, repository_id: str, number: int) -> int | None:
         """读取 MR / PR 当前已观察到的源版本代次。"""
 
@@ -2213,7 +2225,7 @@ class StateStore:
                 SET status = 'running', attempts = ?, event_id = ?,
                     source_generation = ?, config_revision = ?,
                     trigger_source = 'event', phase = 'preparing',
-                    branch = NULL, cache_path = NULL, cancel_requested = 0,
+                    branch = NULL, cache_path = NULL, performance = NULL, cancel_requested = 0,
                     remote_status_target = NULL, status_published = 0,
                     failed_step = NULL, exit_code = NULL, output = '', error = NULL,
                     started_at = ?, finished_at = NULL
@@ -2395,8 +2407,9 @@ class StateStore:
         timeout_seconds: float | None = None,
         exit_code: int | None = None,
         error: str | None = None,
+        performance: dict[str, str | float] | None = None,
     ) -> None:
-        """更新单个 CI 步骤的实时状态与最终结果。"""
+        """在同一事务内更新步骤和已结束阶段的耗时。"""
 
         now = time.time()
         terminal = status in {
@@ -2434,6 +2447,12 @@ class StateStore:
                     step_index,
                 ),
             )
+
+            if performance:
+                connection.execute(
+                    "UPDATE preflight_runs SET performance = ? WHERE run_id = ? AND status = 'running'",
+                    (json.dumps(performance), run_id),
+                )
 
     def latest_event_preflight_key(
         self, repository_id: str, number: int, head_sha: str,
@@ -2502,7 +2521,9 @@ class StateStore:
                 (target.model_dump_json(), run_id),
             )
 
-    def finish_preflight_run(self, result: PreflightResult) -> None:
+    def finish_preflight_run(
+        self, result: PreflightResult, *, performance: dict[str, str | float] | None = None,
+    ) -> None:
         """保存一次 CI 运行的终态与有界输出。"""
 
         finished_at = time.time()
@@ -2513,7 +2534,8 @@ class StateStore:
                 UPDATE preflight_runs
                 SET status = ?, failed_step = ?, exit_code = ?, output = ?,
                     error = ?, status_published = ?, phase = 'finished',
-                    finished_at = ?, remote_status_target = COALESCE(?, remote_status_target)
+                    finished_at = ?, performance = COALESCE(?, performance),
+                    remote_status_target = COALESCE(?, remote_status_target)
                 WHERE run_id = ?
                 """,
                 (
@@ -2524,6 +2546,7 @@ class StateStore:
                     result.error,
                     int(result.status_published),
                     finished_at,
+                    json.dumps(performance) if performance else None,
                     result.remote_status_target.model_dump_json() if result.remote_status_target else None,
                     result.run_id,
                 ),
@@ -4492,7 +4515,7 @@ class StateStore:
                        preflight.repository_id, preflight.number,
                        preflight.head_sha, preflight.config_revision,
                        preflight.trigger_source, preflight.branch,
-                       preflight.phase, preflight.cache_path,
+                       preflight.phase, preflight.cache_path, preflight.performance,
                        preflight.cancel_requested,
                        preflight.status, preflight.attempts,
                        (SELECT payload FROM preflight_disk_waits WHERE run_id = preflight.run_id) AS disk_wait,
@@ -4553,6 +4576,7 @@ class StateStore:
             steps.append(step)
         return {
             **dict(row),
+            "performance": json.loads(row["performance"]) if row["performance"] else None,
             "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None,
             "linked_events": [dict(event_row) for event_row in event_rows],
             "steps": steps,

@@ -23,7 +23,14 @@ export type RepositoryPreflight = {
   status_context?: string;
   timeout_seconds?: number;
   max_output_bytes?: number;
+  // 准备步骤可由快照替代，正式步骤每次都执行。
+  prepare_steps?: RepositoryPreflightStep[];
   steps?: RepositoryPreflightStep[];
+  snapshot_enabled?: boolean;
+  snapshot_paths?: string[];
+  snapshot_inputs?: string[];
+  cancel_superseded?: boolean;
+  environment?: EnvironmentMap;
 };
 
 export type RepositoryAgentWorkspacePrepareStep = {
@@ -832,6 +839,16 @@ export type PreflightStepRunDetail = {
 };
 
 export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" | "reused_event_count"> & {
+  // 兼容旧记录及未进入执行阶段的运行。
+  performance?: {
+    snapshot?: "disabled" | "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
+    setup_seconds?: number;
+    restore_seconds?: number;
+    prepare_seconds?: number;
+    save_seconds?: number;
+    check_seconds?: number;
+    cleanup_seconds?: number;
+  } | null;
   diagnosis?: PreflightDiagnosis | null;
   // 已发布 CI 终态后，附件仍可独立排队、上传或重试补链。
   log_delivery?: {

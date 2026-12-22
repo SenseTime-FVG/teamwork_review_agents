@@ -23,7 +23,13 @@ export function preflightDefaults(value?: RepositoryPreflight): Required<Reposit
     status_context: value?.status_context ?? "teamwork/local-ci",
     timeout_seconds: value?.timeout_seconds ?? 1800,
     max_output_bytes: value?.max_output_bytes ?? 1_000_000,
+    prepare_steps: value?.prepare_steps ?? [],
     steps: value?.steps ?? [],
+    snapshot_enabled: value?.snapshot_enabled ?? false,
+    snapshot_paths: value?.snapshot_paths ?? [],
+    snapshot_inputs: value?.snapshot_inputs ?? [],
+    cancel_superseded: value?.cancel_superseded ?? false,
+    environment: value?.environment ?? {},
   };
 }
 
@@ -35,11 +41,16 @@ export function preflightError(value?: Required<RepositoryPreflight>): string | 
   if (!positive(value.timeout_seconds)) return "CI 总超时必须是正整数。";
   if (!positive(value.max_output_bytes)) return "最大日志字节数必须是正整数。";
   if (!value.steps.length) return "启用本地 CI 时至少需要一个命令步骤。";
-  for (const [index, step] of value.steps.entries()) {
-    if (!step.name.trim()) return `请填写 CI 步骤 ${index + 1} 的名称。`;
-    if (!step.command[0]?.trim()) return `请填写 CI 步骤 ${index + 1} 的执行程序。`;
-    if (step.timeout_seconds != null && !positive(step.timeout_seconds)) {
-      return `CI 步骤 ${index + 1} 的超时必须是正整数或留空。`;
+  if (value.snapshot_enabled && !(value.cache_enabled && value.prepare_steps.length && value.snapshot_paths.length)) {
+    return "启用依赖快照需要开启仓库缓存，添加准备步骤并填写产物目录。";
+  }
+  for (const [label, steps] of [["准备步骤", value.prepare_steps], ["步骤", value.steps]] as const) {
+    for (const [index, step] of steps.entries()) {
+      if (!step.name.trim()) return `请填写 CI ${label} ${index + 1} 的名称。`;
+      if (!step.command[0]?.trim()) return `请填写 CI ${label} ${index + 1} 的执行程序。`;
+      if (step.timeout_seconds != null && !positive(step.timeout_seconds)) {
+        return `CI ${label} ${index + 1} 的超时必须是正整数或留空。`;
+      }
     }
   }
 }

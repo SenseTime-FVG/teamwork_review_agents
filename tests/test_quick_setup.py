@@ -510,7 +510,9 @@ def test_setup_preflight_preview_and_save(setup_manager, kind, base_url, remote)
     assert saved.status_code == 200, saved.text
     config = ConfigManager(manager.path).config
     repository = config.repository_map()[preview.json()["repository_id"]]
-    assert repository.preflight.model_dump(exclude_none=True) == ci
+    # 旧客户端提交的字段不扩写新开关，运行时默认禁用快照及替代取消。
+    assert repository.preflight.model_dump(exclude_none=True, exclude_unset=True) == ci
+    assert not repository.preflight.snapshot_enabled and not repository.preflight.cancel_superseded
     assert repository.environment["CI_MODE"].value == "test"
     assert [rule.run_preflight for rule in config.rules] == [False, True, False]
     assert not config.repository_map()["old-a"].preflight.enabled
@@ -555,3 +557,22 @@ def test_invalid_setup_preflight_rejected_before_probe_or_save(setup_manager, ba
         assert response.status_code == 422
         assert "private-arg" not in response.text and payload["token"] not in response.text
     assert setup_manager.path.read_bytes() == original
+
+
+def test_setup_ci_environment_keeps_own_masked_secret(setup_manager):
+    """快速配置只从同一 CI 作用域还原 Secret，摘要和配置预览不包含明文。"""
+
+    manager = setup_manager
+    ci = {
+        "enabled": True, "steps": [{"name": "checks", "command": ["make", "test"]}],
+        "environment": {"BUILD_KEY": {"secret": True, "value": "ci-private-value"}},
+    }
+    config, key = manager.prepare_setup(draft(manager, preflight=ci), persist=True)
+    assert "ci-private-value" not in str(manager.document())
+    assert "ci-private-value" not in str(quick_setup.setup_summary(config, key))
+    ci["environment"]["BUILD_KEY"]["value"] = "********"
+    config, _ = manager.prepare_setup(draft(
+        manager, existing_repository_id=key, token_source="existing", scheduled_rules=["all"], preflight=ci,
+        environment={"BUILD_KEY": "shared"},
+    ), persist=True)
+    assert config.repository_map()[key].preflight.environment["BUILD_KEY"].value == "ci-private-value"
