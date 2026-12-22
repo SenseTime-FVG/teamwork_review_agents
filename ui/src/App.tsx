@@ -4307,6 +4307,70 @@ function CodexAccountCard(props: {
   );
 }
 
+// 维护操作只使用已保存的配置，独立于上方配置编辑器和定时计划。
+function WorkspaceStorage(props: {
+  status: WorkspaceCleanupStatus | null;
+  onStarted: (status: WorkspaceCleanupStatus) => void;
+}) {
+  const [starting, setStarting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState("");
+  const storage = props.status?.storage;
+  const last = storage?.last_recovery;
+  const usage = storage?.usage;
+  const busy = starting || !!props.status?.running;
+  if (!storage) return null;
+
+  // 点击后立即进入忙碌状态，任务结束由后台轮询同步，避免重复提交。
+  async function start(action: "scan" | "cleanup") {
+    setStarting(true);
+    setConfirming(false);
+    setError("");
+    try {
+      props.onStarted(await api<WorkspaceCleanupStatus>(`/api/runtime/storage/${action}`, { method: "POST" }));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "存储操作启动失败");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  return <section className="nested-section" aria-label="存储占用">
+    <div className="section-title-row">
+      <div><h2>存储占用</h2><p>按需统计文件大小。每 10 分钟重试已结束任务的工作区清理，定时清理开启时也检查过期 CI 目录。</p></div>
+      <div className="storage-actions">
+        <button type="button" className="button secondary" disabled={busy} onClick={() => void start("scan")}>
+          {storage.action === "scan" ? "统计中…" : "统计占用"}
+        </button>
+        <button type="button" className="button secondary" disabled={busy || confirming} onClick={() => setConfirming(true)}>
+          {storage.action === "cleanup" || storage.action === "retry" ? "清理中…" : "安全清理"}
+        </button>
+      </div>
+    </div>
+    {confirming && <div className="storage-confirm">
+      <p>按已保存的配置清理已结束且等待回收的 Agent 工作区和过期 CI 临时目录。未提交文件和未推送提交也会删除。保留活动任务、基础仓库、依赖缓存和历史记录。</p>
+      <div className="storage-actions">
+        <button type="button" className="button secondary" onClick={() => setConfirming(false)}>取消</button>
+        <button type="button" className="button danger" disabled={busy} onClick={() => void start("cleanup")}>确认清理</button>
+      </div>
+    </div>}
+    <div aria-live="polite">
+      {(error || storage.error) && <div className="alert error">{error || storage.error}</div>}
+      {usage && <dl className="workspace-cleanup-summary">
+        <div><dt>Agent 工作区</dt><dd>{gitBytesText(usage.worktrees)}</dd></div>
+        <div><dt>CI 临时目录</dt><dd>{gitBytesText(usage.preflight)}</dd></div>
+        <div><dt>基础仓库</dt><dd>{gitBytesText(usage.repositories)}</dd></div>
+        <div><dt>依赖缓存</dt><dd>{gitBytesText(usage.dependencies)}</dd></div>
+        <div><dt>数据库</dt><dd>{gitBytesText(usage.database)}</dd></div>
+      </dl>}
+      {last && <p className="section-note">{last.finished_text} · 已清理 {last.removed} 个 Agent 工作区和 {last.ci_removed} 个 CI 临时目录 · 跳过 {last.skipped} 个 · 失败 {last.failed} 个</p>}
+      {last && last.details.length > 0 && <details className="workspace-cleanup-details"><summary>查看跳过及失败原因</summary>
+        {last.details.map((item, index) => <div className="workspace-cleanup-result" key={index}><code>{item.path}</code><span>{item.reason}</span></div>)}
+      </details>}
+    </div>
+  </section>;
+}
+
 function WorkspaceCleanupPanel(props: {
   document: ConfigDocument;
   savedDocument: ConfigDocument | null;
@@ -4335,9 +4399,9 @@ function WorkspaceCleanupPanel(props: {
       }
     };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 10000);
+    const timer = window.setInterval(() => void refresh(), status?.running ? 2000 : 10000);
     return () => { disposed = true; window.clearInterval(timer); };
-  }, [props.revision]);
+  }, [props.revision, status?.running]);
 
   function updateSchedule(change: Partial<WorkspaceCleanupSchedule>) {
     props.onChange({ ...props.document, runtime: { ...props.document.runtime, workspace_cleanup: { ...schedule, ...change } } });
@@ -4396,6 +4460,7 @@ function WorkspaceCleanupPanel(props: {
         {last.dependency_cache.scanned > last.dependency_cache.details.length && <p>仅显示前 {last.dependency_cache.details.length} 条缓存结果。</p>}
         {!last.dependency_cache.details.length && <p>本次没有待检查的依赖缓存。</p>}
       </details>}
+      <WorkspaceStorage status={status} onStarted={setStatus} />
     </section>
   );
 }

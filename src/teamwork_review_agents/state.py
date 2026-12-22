@@ -24,6 +24,8 @@ from .sqlite_diagnostics import log_sqlite_failure
 
 CANCEL_SOURCE_ADMINISTRATOR = "administrator"
 CANCEL_SOURCE_SERVICE_SHUTDOWN = "service_shutdown"
+# 兼容历史终态记录，仅此等待状态可以在异常保留期前重新尝试清理。
+TERMINAL_WORKSPACE_PENDING = "运行已结束，等待父子任务释放工作区后清理"
 LEGACY_CANCELLED_RETRY_ERROR = (
     "幂等任务已经达到重试上限，当前状态：cancelled"
 )
@@ -67,9 +69,14 @@ class StateStore:
         operation_error: BaseException | None = None
         phase = "open"
         try:
+            new_database = not self.path.exists() or self.path.stat().st_size == 0
             connection = sqlite3.connect(self.path, timeout=30)
             phase = "row_factory"
             connection.row_factory = sqlite3.Row
+            # 新库须在开启 WAL 之前设置增量回收，旧库复用空页，避免在线重写整个库。
+            if new_database:
+                phase = "enable_incremental_vacuum"
+                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             phase = "enable_wal"
             connection.execute("PRAGMA journal_mode=WAL")
             phase = "enable_foreign_keys"
@@ -465,6 +472,7 @@ class StateStore:
             self._ensure_column(connection, "agent_runs", "workspace_path", "TEXT")
             self._ensure_column(connection, "agent_runs", "workspace_status", "TEXT")
             self._ensure_column(connection, "agent_runs", "workspace_reason", "TEXT")
+            self._ensure_workspace_indexes(connection)
             self._ensure_column(connection, "agent_runs", "repository_id", "TEXT")
             self._ensure_column(
                 connection,
@@ -3477,13 +3485,24 @@ class StateStore:
                 (path, status, reason, run_id),
             )
 
+    @staticmethod
+    def _ensure_workspace_indexes(connection: sqlite3.Connection) -> None:
+        """避免批量清理逐目录扫描包含原始事件和 Prompt 的运行大表。"""
+
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_agent_workspace_path ON agent_runs(workspace_path)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_agent_workspace_status ON agent_runs(workspace_status)")
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_agent_workspace_users ON agent_runs(status)
+            WHERE status IN ('queued', 'preparing', 'running')
+        """)
+
     def workspace_cleanup_record(self, run_id: str) -> dict[str, Any] | None:
         """仅返回清理归属核验需要的元数据，不读取 Prompt 或凭据。"""
 
         with self.connect() as connection:
             row = connection.execute(
                 "SELECT run_id, root_run_id, repository_id, status, workspace_path, "
-                "workspace_status, started_at, finished_at FROM agent_runs WHERE run_id = ?",
+                "workspace_status, workspace_reason, started_at, finished_at FROM agent_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -3497,6 +3516,48 @@ class StateStore:
                 "WHERE status IN ('queued', 'preparing', 'running')",
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def pending_workspace_retries(self) -> list[dict[str, Any]]:
+        """只取已结束且等待回收的自有工作区，保留其他异常现场。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT run_id, repository_id FROM agent_runs WHERE workspace_status='retained' "
+                "AND workspace_reason=? AND status IN ('completed','failed','cancelled','timed_out') "
+                "AND finished_at IS NOT NULL AND repository_id IS NOT NULL ORDER BY finished_at",
+                (TERMINAL_WORKSPACE_PENDING,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def expired_preflight_checkout(self, repository_id: str, head: str, cutoff: float) -> bool:
+        """确认有对应的旧 CI 记录，并保护同仓库尚未结束的门禁及预热任务。"""
+
+        with self.connect() as connection:
+            return bool(connection.execute(
+                "SELECT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=? AND head_sha=? "
+                "AND status IN ('success','failure','error','timed_out','cancelled') AND finished_at < ?) "
+                "AND NOT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=? "
+                "AND (status='running' OR finished_at IS NULL))",
+                (repository_id, head, cutoff, repository_id),
+            ).fetchone()[0])
+
+    def trim_expired_event_copies(self, older_than: float) -> int:
+        """小批释放过期日志的事件副本，任务详情、结论和去重信息始终保留。"""
+
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE agent_runs SET events=NULL WHERE run_id IN ("
+                "SELECT run_id FROM agent_runs WHERE finished_at < ? "
+                "AND status IN ('completed','failed','cancelled','timed_out') "
+                "AND events IS NOT NULL LIMIT 100)",
+                (older_than,),
+            )
+            count = cursor.rowcount
+        # 对已支持增量回收的库限制单批耗时，大库的剩余空页供后续写入复用。
+        with self.connect() as connection:
+            if connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+                connection.execute("PRAGMA incremental_vacuum(256)").fetchall()
+        return count
 
     def run_workspace_cleanup_records(self, root_run_id: str) -> list[dict[str, Any]]:
         """只读取任务树自有工作区元数据，不加载 Prompt、环境或日志。"""

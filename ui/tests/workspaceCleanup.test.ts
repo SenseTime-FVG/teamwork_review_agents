@@ -69,3 +69,14 @@ test("依赖缓存使用独立保留期并区分两类清理结果", () => {
   assert.equal(cleanupReleasedBytes(old), 100);
   assert.equal(cleanupReleasedBytes({ ...old, dependency_cache: { ...old, reclaimed_bytes: 200 } }), 300);
 });
+
+// 存储操作必须经用户点击，避免只读页面轮询导致磁盘扫描或目录回收。
+test("存储统计与手动回收独立于日历计划，清理需要确认", () => {
+  const storage = app.slice(app.indexOf("function WorkspaceStorage("), app.indexOf("function WorkspaceCleanupPanel("));
+  assert.match(storage, /\/api\/runtime\/storage\/\$\{action\}/);
+  assert.match(storage, /onClick=\{\(\) => setConfirming\(true\)\}/);
+  assert.match(storage, /确认清理/);
+  assert.match(storage, /gitBytesText\(usage.worktrees\)/);
+  assert.match(storage, /last.ci_removed/);
+  assert.match(panel, /<WorkspaceStorage status=\{status\}/);
+});

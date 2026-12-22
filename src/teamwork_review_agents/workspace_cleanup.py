@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import stat
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 import uuid
 
 from .config import AppConfig
@@ -19,8 +19,9 @@ from .dependency_cache import cleanup_dependency_caches
 from .filesystem import _is_junction
 from .locks import LockCancelledError, LockTimeoutError, ResourceLease
 from .models import stable_hash
+from .preflight_cleanup import preflight_candidates, recover_preflight
 from .scheduler import next_workspace_cleanup_at
-from .state import StateStore
+from .state import StateStore, TERMINAL_WORKSPACE_PENDING
 from .workspace import (
     WorkspaceError,
     cleanup_run_worktree,
@@ -32,6 +33,7 @@ from .workspace import (
 
 STATE_KEY = "workspace_cleanup"
 MAX_DETAILS = 200
+RETRY_SECONDS = 600
 LOGGER = logging.getLogger(__name__)
 
 
@@ -176,51 +178,119 @@ async def cleanup_terminal_run_workspaces(config: AppConfig, store: StateStore, 
     except Exception as exc:
         LOGGER.warning("终态工作区清理元数据不可用（%s）", type(exc).__name__)
         return
-    root = config.database.path.parent.resolve() / "worktrees"
     for candidate in records:
-        run_id = candidate["run_id"]
-        outcome: dict[str, Any] = {"path": candidate["workspace_path"]}
-        try:
-            repository = next((repo for repo in config.repositories if repo.id == candidate["repository_id"]), None)
-            if repository is None:
-                raise CleanupSkipped("仓库配置已变化，交由定时清理核验")
-            marker = root / stable_hash(repository.id)[:16] / f".{run_id}.retained.json"
-            target, payload, record = await asyncio.to_thread(_inspect_marker, root, marker, store)
-            keys = [workspace_usage_lock_key(target), repository_git_lock_key(repository)]
-            # 不使用根运行身份重入，仍持有租约的父子任务必须阻止删除。
-            async with ResourceLease(
-                store, keys, f"terminal-cleanup:{uuid.uuid4()}",
-                ttl_seconds=config.runtime.lock_ttl_seconds, timeout_seconds=0,
-            ) as lease:
-                def perform() -> dict[str, Any]:
-                    """取得互斥租约后再次校验，避免使用旧快照删除活动目录。"""
+        await _clean_terminal(config, store, candidate, root_run_id=root_run_id)
 
-                    target, payload, record = _inspect_marker(root, marker, store)
-                    if record["root_run_id"] != root_run_id or lease.lost:
-                        raise CleanupSkipped("任务归属或工作区租约已变化，暂不清理")
-                    _check_inactive(store, target, record)
-                    result = cleanup_run_worktree(
-                        repository.workspace, target, run_status=record["status"],
-                        starting_head=str(payload.get("starting_head") or ""),
-                        retention_days=config.runtime.worktree_retention_days,
-                        git_timeout_seconds=config.runtime.git_timeout_seconds,
-                    )
-                    return {"path": str(target), "status": result.status, "reason": result.reason}
 
-                outcome = await asyncio.to_thread(perform)
-                # 共享目录的所有记录在持锁期间同步，避免新尝试创建后被旧结果覆盖。
-                await asyncio.to_thread(store.record_workspace_cleanup, run_id, outcome["path"], outcome)
-            continue
-        except (CleanupSkipped, LockTimeoutError, LockCancelledError) as exc:
-            reason = str(exc) if isinstance(exc, CleanupSkipped) else "工作区资源正在使用，暂不清理"
-            outcome.update(status="skipped", reason=reason)
-        except Exception as exc:
-            outcome.update(status="failed", reason=f"终态工作区清理失败（{type(exc).__name__}），等待定时检查")
+async def _clean_terminal(
+    config: AppConfig, store: StateStore, candidate: dict, *,
+    root_run_id: str | None = None, interrupted: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
+    """即时清理与补偿共用同一套校验。补偿仅接管正常终态等待回收的目录。"""
+
+    run_id = candidate["run_id"]
+    root = config.database.path.parent.resolve() / "worktrees"
+    outcome: dict[str, Any] = {"path": candidate.get("workspace_path", "")}
+    clone_only = False
+    try:
+        repository = next((repo for repo in config.repositories if repo.id == candidate["repository_id"]), None)
+        if repository is None:
+            raise CleanupSkipped("仓库配置已变化，交由定时清理核验")
+        marker = root / stable_hash(repository.id)[:16] / f".{run_id}.retained.json"
+        target, _, _ = await asyncio.to_thread(_inspect_marker, root, marker, store)
+        outcome["path"] = str(target)
+        # 独立 clone 只删除自身。共享工作树需要 Git 修改基础仓库登记，仍申请仓库锁。
+        clone_only = (target / ".git").is_dir()
+        keys = [workspace_usage_lock_key(target)]
+        if not clone_only:
+            keys.append(repository_git_lock_key(repository))
+        async with ResourceLease(
+            store, keys, f"terminal-cleanup:{uuid.uuid4()}",
+            ttl_seconds=config.runtime.lock_ttl_seconds, timeout_seconds=0,
+        ) as lease:
+            def perform() -> dict[str, Any]:
+                """持锁后复查任务树、路径、时间和目录类型，拒绝旧记录覆盖新尝试。"""
+
+                target, payload, record = _inspect_marker(root, marker, store)
+                if root_run_id is not None and record["root_run_id"] != root_run_id:
+                    raise CleanupSkipped("工作区归属已变化")
+                if root_run_id is None:
+                    if (record["workspace_status"] != "retained"
+                            or record["workspace_reason"] != TERMINAL_WORKSPACE_PENDING):
+                        raise CleanupSkipped("工作区不再等待回收")
+                    _check_expired(payload, record, 0, time.time())
+                    if float(payload["retained_at"]) > record["finished_at"]:
+                        raise CleanupSkipped("异常保留标记由定时清理核验")
+                _check_inactive(store, target, record)
+                if clone_only:
+                    _plain_directory(target / ".git")
+                if lease.lost or interrupted():
+                    raise CleanupSkipped("服务维护或租约已失效，暂不清理")
+                result = cleanup_run_worktree(
+                    repository.workspace, target, run_status=record["status"],
+                    starting_head=str(payload.get("starting_head") or ""),
+                    retention_days=config.runtime.worktree_retention_days,
+                    git_timeout_seconds=config.runtime.git_timeout_seconds, clone_only=clone_only,
+                )
+                return {"path": str(target), "status": result.status, "reason": result.reason}
+
+            outcome = await asyncio.to_thread(perform)
+            # 共享目录的所有记录在持锁期间同步，避免重试重新创建后被旧结果覆盖。
+            await asyncio.to_thread(store.record_workspace_cleanup, run_id, outcome["path"], outcome)
+            return outcome
+    except (LockTimeoutError, LockCancelledError):
+        resource = "工作区" if clone_only else "工作区或基础仓库"
+        outcome.update(status="skipped", reason=f"{resource}正在使用，将自动重试")
+    except CleanupSkipped as exc:
+        outcome.update(status="skipped", reason=str(exc))
+    except Exception as exc:
+        outcome.update(status="failed", reason=f"终态工作区清理失败（{type(exc).__name__}），等待定时检查")
+    # 避免反复等待时每十分钟给同一任务追加相同的跳过日志。
+    if root_run_id is not None:
         try:
             await asyncio.to_thread(store.append_run_log, run_id, stream="system",
                                     event_type=f"workspace.cleanup.{outcome['status']}", payload=outcome)
         except Exception as exc:
             LOGGER.warning("终态工作区清理日志写入失败（%s）", type(exc).__name__)
+    return outcome
+
+
+def storage_usage(config: AppConfig, interrupted: Callable[[], bool]) -> dict[str, int]:
+    """按需统计普通文件逻辑字节数，跳过链接与遍历期间已经消失的文件。"""
+
+    def measure(folder: Path) -> int:
+        """遍历大仓库时允许后台退出，不因活动任务删除单个文件而丢失整次统计。"""
+
+        if interrupted():
+            raise InterruptedError
+        total = 0
+        try:
+            _plain_directory(folder)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode):
+                            total += info.st_size
+                        elif stat.S_ISDIR(info.st_mode) and not _is_junction(info):
+                            total += measure(Path(entry.path))
+                    except FileNotFoundError:
+                        continue
+        except (FileNotFoundError, CleanupSkipped):
+            return 0
+        return total
+
+    database = config.database.path
+    data = database.parent
+    sources = {repo.workspace for repo in config.repositories}
+    checkouts = {path for repo in config.repositories for path in preflight_candidates(repo)}
+    return {
+        "worktrees": measure(data / "worktrees"),
+        "dependencies": measure(data / "preflight-cache"),
+        "repositories": sum(measure(path) for path in sources),
+        "preflight": sum(measure(path) for path in checkouts - sources),
+        "database": database.stat().st_size,
+    }
 
 
 class WorkspaceCleanupManager:
@@ -231,6 +301,8 @@ class WorkspaceCleanupManager:
         self.store = store
         self.state = store.get_service_state(STATE_KEY) or {}
         self.running = False
+        self.storage: dict[str, Any] = {}
+        self._manual_task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -255,6 +327,86 @@ class WorkspaceCleanupManager:
         if self._task is not None:
             await self._task
             self._task = None
+        if self._manual_task is not None:
+            await self._manual_task
+
+    def start_storage_task(self, action: Literal["scan", "cleanup"]) -> None:
+        """手动扫描与安全清理共用互斥入口，不改写日历计划或触发缓存删除。"""
+
+        if self.running or self.maintenance_check() or self._stop.is_set():
+            raise CleanupSkipped("后台正在清理或维护，请稍后再试")
+        self.running = True
+        self.storage["action"] = action
+        self.storage.pop("error", None)
+        self._manual_task = asyncio.create_task(self._storage_task(action), name="teamwork-storage")
+
+    async def _storage_task(self, action: Literal["scan", "cleanup", "retry"]) -> None:
+        """大目录扫描或批量回收在后台执行，前端复用只读轮询。"""
+
+        self.storage.pop("error", None)
+        try:
+            async with ResourceLease(
+                self.store, [STATE_KEY], f"storage:{uuid.uuid4()}", ttl_seconds=120, timeout_seconds=0,
+            ) as lease:
+                config = self.get_config().model_copy(deep=True)
+
+                def interrupted() -> bool:
+                    """停止、迁移、切换配置或失去互斥租约后停止处理后续目录。"""
+
+                    return (self._stop.is_set() or lease.lost or self.maintenance_check()
+                            or self.get_config().revision != config.revision)
+
+                if interrupted():
+                    raise InterruptedError
+                if action == "scan":
+                    self.storage["usage"] = await asyncio.to_thread(storage_usage, config, interrupted)
+                elif action in {"cleanup", "retry"}:
+                    await self._recover(config, interrupted, manual=action == "cleanup")
+        except LockTimeoutError:
+            self.storage["error"] = "其他服务实例正在清理，已跳过"
+        except Exception as exc:
+            self.storage["error"] = f"存储检查未完成（{type(exc).__name__}）"
+            LOGGER.warning(self.storage["error"])
+        finally:
+            self.storage.pop("action", None)
+            self.running = False
+            self._wake.set()
+
+    async def _recover(self, config: AppConfig, interrupted: Callable[[], bool], *, manual: bool) -> None:
+        """只补偿终态等待目录和过期 CI 工作树，独立于每日缓存与异常目录清理。"""
+
+        result: dict[str, Any] = {"removed": 0, "ci_removed": 0, "skipped": 0, "failed": 0, "details": []}
+
+        def record(item: dict, *, ci: bool = False) -> None:
+            """摘要和问题详情分开计数，防止大量正常目录淹没失败原因。"""
+
+            if item["status"] == "removed":
+                result["ci_removed" if ci else "removed"] += 1
+                self.storage.pop("usage", None)
+            else:
+                result["failed" if item["status"] == "failed" else "skipped"] += 1
+                if len(result["details"]) < MAX_DETAILS:
+                    result["details"].append(item)
+
+        for candidate in await asyncio.to_thread(self.store.pending_workspace_retries):
+            if interrupted():
+                raise InterruptedError
+            record(await _clean_terminal(config, self.store, candidate, interrupted=interrupted))
+
+        # 关闭定时计划仍允许完成正常的终态回收，异常 CI 仅在明确手动操作时处理。
+        if manual or config.runtime.workspace_cleanup.enabled:
+            days = config.runtime.worktree_retention_days
+            for repo in config.repositories:
+                if interrupted():
+                    raise InterruptedError
+                candidates = await asyncio.to_thread(list, preflight_candidates(repo))
+                for path in candidates:
+                    if interrupted():
+                        raise InterruptedError
+                    record(await recover_preflight(self.store, repo, path, days, interrupted), ci=True)
+        if manual or any(result[key] for key in ("removed", "ci_removed", "skipped", "failed")):
+            result["finished_text"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            self.storage["last_recovery"] = result
 
     def _signature(self) -> str:
         """只有计划或本机时区变化才重排，修改保留期不推迟原计划。"""
@@ -290,7 +442,7 @@ class WorkspaceCleanupManager:
         last = self.state.get("last_run")
         format_time = lambda value: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(value)) if value else None
         return {
-            "running": self.running, "next_run_at": next_run, "next_run_text": format_time(next_run),
+            "running": self.running, "storage": dict(self.storage), "next_run_at": next_run, "next_run_text": format_time(next_run),
             "scheduler_error": self.state.get("scheduler_error"),
             "last_run": {**last, "started_text": format_time(last.get("started_at")),
                          "finished_text": format_time(last.get("finished_at"))} if last else None,
@@ -300,6 +452,7 @@ class WorkspaceCleanupManager:
         """周期不重叠，配置变化及时生效；失败只记录结果，不紧密重试。"""
 
         startup = True
+        retry_at = time.monotonic() + RETRY_SECONDS
         while not self._stop.is_set():
             self._wake.clear()
             try:
@@ -308,6 +461,10 @@ class WorkspaceCleanupManager:
                 if self.state.pop("scheduler_error", None) is not None:
                     self._persist()
                 due = self.state.get("next_run_at")
+                if self.running:
+                    # 手动任务结束会唤醒循环，不提前消耗已到期的计划。
+                    await self._wake.wait()
+                    continue
                 if due is not None and due <= time.time():
                     self.state["next_run_at"] = next_workspace_cleanup_at(
                         self.get_config().runtime.workspace_cleanup, time.time(),
@@ -315,7 +472,15 @@ class WorkspaceCleanupManager:
                     self._persist()
                     await self.run_once(due)
                     continue
+                if time.monotonic() >= retry_at:
+                    retry_at = time.monotonic() + RETRY_SECONDS
+                    if not self.maintenance_check():
+                        self.running = True
+                        self.storage["action"] = "retry"
+                        await self._storage_task("retry")
+                    continue
                 delay = min(60.0, max(0.1, due - time.time())) if due is not None else 60.0
+                delay = min(delay, max(0.1, retry_at - time.monotonic()))
             except Exception as exc:
                 # 数据库短暂不可用不能让后台循环永久退出，也不能紧密重试删除。
                 message = f"清理调度暂不可用（{type(exc).__name__}），稍后重新检查计划"
@@ -330,6 +495,10 @@ class WorkspaceCleanupManager:
     async def run_once(self, scheduled_at: float) -> None:
         """单批按目录让出事件循环，跨进程租约防止同一计划重复删除。"""
 
+        if self.running:
+            return
+        # 申请批次租约之前就阻止重复操作，保持忙碌状态直到租约已释放。
+        self.running = True
         owner = f"workspace-cleanup:{uuid.uuid4()}"
         try:
             async with ResourceLease(self.store, [STATE_KEY], owner, ttl_seconds=120, timeout_seconds=0) as lease:
@@ -340,11 +509,13 @@ class WorkspaceCleanupManager:
         except LockTimeoutError:
             # 另一服务实例正在清理，由它负责写入本批结果。
             return
+        finally:
+            self.running = False
+            self._wake.set()
 
     async def _run_batch(self, scheduled_at: float, owner: str, batch_lease: ResourceLease) -> None:
         """记录本批所有统计，单个目录失败不阻断其他目录。"""
 
-        self.running = True
         config = self.get_config().model_copy(deep=True)
         report: dict[str, Any] = {
             "signature": self._signature(), "scheduled_at": scheduled_at,
@@ -388,6 +559,11 @@ class WorkspaceCleanupManager:
                     maintenance_check=self.maintenance_check, measure_bytes=_directory_bytes,
                 )
                 report["dependency_cache"] = cache_report
+                # 仅在日历计划中回收过期日志副本，手动清理不会删改历史记录。
+                if not (self._stop.is_set() or batch_lease.lost or self.maintenance_check() or cache_report.get("interrupted")):
+                    report["trimmed_events"] = await asyncio.to_thread(
+                        self.store.trim_expired_event_copies, time.time() - config.web.log_retention_days * 86400,
+                    )
                 report["status"] = (
                     "interrupted" if cache_report.get("interrupted")
                     else "partial" if report["failed"] or cache_report["failed"] else "completed"
@@ -400,7 +576,6 @@ class WorkspaceCleanupManager:
         except Exception as exc:
             report.update(status="failed", reason=f"清理检查失败（{type(exc).__name__}）")
         finally:
-            self.running = False
             report["finished_at"] = time.time()
             self._persist()
 
@@ -415,7 +590,9 @@ class WorkspaceCleanupManager:
             _check_expired(payload, record, config.runtime.worktree_retention_days, time.time())
             source = next((repo.workspace for repo in config.repositories if stable_hash(repo.id)[:16] == target.parent.name), None)
             keys = [workspace_usage_lock_key(target)]
-            if source is not None:
+            # 遍历过期独立副本可能很慢，无需阻塞基础仓库的其他 PR。
+            clone_only = (target / ".git").is_dir()
+            if source is not None and not clone_only:
                 keys.append(f"git_repository:{source.resolve()}")
             async with ResourceLease(self.store, keys, owner, ttl_seconds=120, timeout_seconds=0) as lease:
                 def perform() -> int:
@@ -443,7 +620,7 @@ class WorkspaceCleanupManager:
                         raise CleanupSkipped("清理配置已变化，等待下次计划")
                     if (target / ".git").is_dir():
                         _plain_directory(target / ".git")
-                    remove_expired_run_workspace(source, target)
+                    remove_expired_run_workspace(source, target, clone_only=clone_only)
                     return size
 
                 size = await asyncio.to_thread(perform)
