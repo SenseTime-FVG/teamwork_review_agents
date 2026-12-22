@@ -856,3 +856,83 @@ async def test_clients_preserve_context_length_error(mode, monkeypatch, mock_cod
         await client.create_response({"model": "gpt-a"})
     assert raised.value.context_length_exceeded is True
     assert raised.value.quota_exhausted is False
+
+
+async def test_measured_prefix_saves_compaction_and_resets_after_summary():
+    """历史超过字节阈值但实际仍有余量时不归纳，后续新增内容触发时完整交接。"""
+
+    context = _context()
+    summaries = []
+
+    async def summarize(payload):
+        """整段原始历史都应包含在摘要请求中。"""
+
+        summaries.append(payload)
+        return "保留原始证据"
+
+    options = dict(model="m", provider_id="a", request_fields={}, window=20000, summarize=summarize)
+    assert await context.ensure_budget(**options) is None
+    context.append_round(_turn(1, 12000))
+    history = context.history()
+    context.observe_input(history, {"input_tokens": 3100})
+    context.append_round(_turn(2, 4000))
+    payload = {"input": context.history()}
+    assert estimate_tokens(payload) > 14000
+    assert 7000 < context.request_cost(payload) < 9000
+    assert await context.ensure_budget(**options) is None
+    assert not summaries
+    context.append_round(_turn(3, 6900))
+    before = context.history()
+    detail = await context.ensure_budget(**options)
+    assert detail["estimator"] == "measured_input_prefix"
+    assert summaries[0]["input"][:-1] == before
+    assert context.request_cost(payload) == estimate_tokens(payload)
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"input_tokens": True}, {"input_tokens": 1}, {"input_tokens": -1}, {"input_tokens": 40000}])
+async def test_usage_calibration_isolated_and_conservative(invalid):
+    """异常用量、前缀变更和同名模型更换供应商都不能沿用历史折扣。"""
+
+    context = _context()
+    options = dict(model="m", request_fields={}, window=24000, summarize=None)
+    await context.ensure_budget(provider_id="a", **options)
+    context.append_round(_turn(1, 8000))
+    history = context.history()
+    payload = {"input": history}
+    context.observe_input(history, {"input_tokens": 2200})
+    assert context.request_cost(payload) < estimate_tokens(payload)
+    changed = {"input": _turn(2, 8000)}
+    assert context.request_cost(changed) == estimate_tokens(changed)
+    context.observe_input(history, invalid)
+    assert context.request_cost(payload) == estimate_tokens(payload)
+    context.observe_input(history, {"input_tokens": 2200})
+    await context.ensure_budget(provider_id="b", **options)
+    assert context.request_cost(payload) == estimate_tokens(payload)
+
+
+async def test_runner_measures_input_per_request_without_skipping_duplicate_commands(run_context):
+    """模拟真实适配器返回输入用量，确认重复执行的结果只传一次全文且计量不累加。"""
+
+    requests = []
+
+    async def handler(request):
+        """三次相同大结果在校准后可继续推理，首份仍完整可读。"""
+
+        body = json.loads(request.content)
+        requests.append(body)
+        assert not _is_summary(body)
+        if len(requests) == 4:
+            return _response("完成")
+        return httpx.Response(200, json={
+            "output": [_turn(len(requests))[0]], "usage": {"input_tokens": estimate_tokens(body) // 4},
+        })
+
+    outcome = await run_context(handler, output_size=10500, window=20000)
+    assert outcome.result.status == "completed", outcome.result.error
+    assert outcome.calls == [1, 2, 3]
+    outputs = [json.loads(item["output"]) for item in requests[-1]["input"] if item.get("type") == "function_call_output"]
+    assert len(outputs[0]["stdout"]) == 10502
+    assert outputs[1]["output_file"] == outputs[2]["output_file"]
+    details = [data for name, data in outcome.logs if name == "model.request_completed"]
+    assert [item["input_tokens"] for item in details] == [estimate_tokens(body) // 4 for body in requests[:-1]] + [2]
+    assert all(item["context_window_tokens"] == 20000 for item in details)

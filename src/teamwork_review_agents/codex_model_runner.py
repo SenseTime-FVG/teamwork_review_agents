@@ -33,7 +33,6 @@ from .environment import SecretRedactor
 from .context_compaction import (
     ContextCompactionError,
     ConversationContext,
-    estimate_tokens,
     summary_payload,
 )
 from .model_provider_client import ExternalModelClient, ModelProviderRequestError
@@ -918,7 +917,10 @@ class CodexModelRunner:
             invoke_agent_callback=self.invoke_agent_callback,
             codex_runtime_directory=codex_runtime_directory,
         )
-        tool_results = ToolResultStore(codex_runtime_directory, redactor)
+        tool_results = ToolResultStore(
+            codex_runtime_directory, redactor,
+            diagnosis=context is not None and context.preflight_run_id is not None,
+        )
         if managed_sandbox and current_sandbox_git() is not None:
             await emit("system", "run.git_https_started", {"ssl_backend": "openssl"})
             diagnostic = await tool_executor.check_git_https()
@@ -1020,6 +1022,7 @@ class CodexModelRunner:
                     **details, "request_round": request_round, "request_attempt": request_attempt,
                     "provider_id": current_selection.provider_id if current_selection else self.provider_id,
                     "model": model, "phase": phase,
+                    "context_window_tokens": current_selection.context_window_tokens if current_selection else None,
                     "idle_timeout_seconds": idle_seconds, "request_timeout_seconds": total_seconds,
                 })
 
@@ -1155,7 +1158,7 @@ class CodexModelRunner:
                     window = current_selection.context_window_tokens
                     window_source = current_selection.context_window_source
                     compacted = await conversation.ensure_budget(
-                        model=model,
+                        model=model, provider_id=current_selection.provider_id,
                         request_fields={key: value for key, value in payload.items() if key != "input"},
                         window=window, summarize=summarize, force=force_compaction,
                         diagnostic_callback=report_summary_rewrite,
@@ -1310,6 +1313,8 @@ class CodexModelRunner:
                 break
             response_id = str(response.get("id") or response_id or "") or None
             response_usage = response.get("usage")
+            # 先记录单轮实测值，再合并计费用量；摘要和失败请求不进入预算校准。
+            conversation.observe_input(payload["input"], response_usage)
             if isinstance(response_usage, dict):
                 usage = _merge_usage(usage, response_usage)
             output = response.get("output")
@@ -1441,14 +1446,14 @@ class CodexModelRunner:
                     "input": conversation.history() + round_items + [result_shell],
                 }
                 settings = self.config.runtime.context_compaction
-                request_cost = estimate_tokens(result_request)
+                request_cost = conversation.request_cost(result_request)
                 if settings.enabled:
                     fork = summary_payload(
                         model, result_request["input"],
                         {key: value for key, value in result_request.items() if key != "input"},
                         settings.summary_target_bytes, shortening=True,
                     )
-                    request_cost = max(request_cost, estimate_tokens(fork))
+                    request_cost = max(request_cost, conversation.request_cost(fork))
                 # 另留少量余量，避免文件引用的结构开销立即占满下一次摘要请求。
                 available = window - settings.reserved_output_tokens - request_cost - 512
                 # 同回合多工具给后续结果留出位置，不能让首个正文挤掉后续文件引用。

@@ -680,7 +680,18 @@ export type AgentModelSnapshot = {
   context_compactions?: Array<Record<string, unknown>>;
 };
 
+// 耗时按单次尝试互斥统计，旧记录没有逐轮 Token 时不推算历史百分比。
+export type AgentPerformance = {
+  seconds: Partial<Record<"startup" | "workspace" | "dependencies" | "provider_queue" | "inference" | "compaction" | "tools" | "other", number>>;
+  snapshot_status?: string | null;
+  requests: { inference: number; compaction: number };
+  tool_calls: number;
+  latest_context: { input_tokens: number; window_tokens: number } | null;
+  peak_utilization: number | null;
+};
+
 export type RunDetail = RunSummary & {
+  performance?: AgentPerformance | null;
   waits?: Array<{ kind: string; wait_key: string; started_at: number; deadline: number; status: string; detail: Record<string, unknown> }>;
   prompt: string;
   environment: Record<string, string>;

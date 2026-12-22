@@ -102,6 +102,41 @@ class ConversationContext:
         self.rounds: list[list[dict[str, Any]]] = []
         self.summary = ""
         self.compaction_count = 0
+        # 同一对话只追加完整回合。仅抵扣上次实测的输入前缀，新增内容一律按原字节预算计算。
+        self._candidate: tuple[str, str, int] | None = None
+        self._measured_prefix: list[dict[str, Any]] = []
+        self._credit = 0
+
+    def _clear_measurement(self) -> None:
+        """切换模型、提交摘要或缺失用量时释放历史样本。"""
+
+        self._credit = 0
+        self._measured_prefix = []
+
+    def observe_input(self, history: list[dict[str, Any]], usage: Any) -> None:
+        """只接收成功推理的单轮总输入，累计用量、摘要和缺失用量都不能充当样本。"""
+
+        self._clear_measurement()
+        if not self.settings.enabled or not self._candidate or not isinstance(usage, dict):
+            return
+        tokens = usage.get("input_tokens")
+        if type(tokens) is not int or not 0 < tokens < self._candidate[2]:
+            return
+        size = estimate_tokens(history)
+        # 极端偏小的用量可能仅统计未缓存增量。实测另留 10% 余量，最多折算到原字节的四分之一。
+        if tokens * 16 < size:
+            return
+        self._credit = max(0, min(size * 3 // 4, size - (tokens * 11 + 9) // 10))
+        if self._credit:
+            self._measured_prefix = copy.deepcopy(history)
+
+    def request_cost(self, payload: dict[str, Any]) -> int:
+        """普通请求、交接副本与工具预算共用同一前缀校验。系统指令和工具定义始终全额计入。"""
+
+        size = estimate_tokens(payload)
+        if self._credit and payload["input"][:len(self._measured_prefix)] == self._measured_prefix:
+            return size - self._credit
+        return size
 
     def history(self) -> list[dict[str, Any]]:
         """重新组装请求副本，固定任务绝不被摘要替换。"""
@@ -128,11 +163,16 @@ class ConversationContext:
         self, *, model: str, request_fields: dict[str, Any], window: int,
         summarize: SummaryCallback, force: bool = False,
         diagnostic_callback: DiagnosticCallback | None = None,
+        provider_id: str = "",
     ) -> dict[str, Any] | None:
         """先生成完整候选摘要再原子替换；异常或取消时不丢弃原历史。"""
 
         if not self.settings.enabled:
             return None
+        candidate_key = (provider_id, model, window)
+        if self._candidate != candidate_key:
+            self._candidate = candidate_key
+            self._clear_measurement()
         settings = self.settings
         hard_limit = window - settings.reserved_output_tokens
         source_history = self.history()
@@ -143,7 +183,8 @@ class ConversationContext:
 
             return estimate_tokens({**source_fields, "input": history}) + 256
 
-        before = cost(source_history)
+        # 替换历史后的候选没有实测值，继续用 cost 做保守验收。
+        before = self.request_cost({**source_fields, "input": source_history}) + 256
         fixed_cost = cost(self.fixed_messages)
         if fixed_cost >= hard_limit:
             raise ContextCompactionError(
@@ -159,7 +200,7 @@ class ConversationContext:
             return summary_payload(model, source_history, source_fields, summary_target, shortening=shortening)
 
         # 除输出预留外，还为末尾交接及可能的收短提示留出空间。
-        summary_headroom = max(0, estimate_tokens(make_payload(shortening=True)) + 256 - before)
+        summary_headroom = max(0, self.request_cost(make_payload(shortening=True)) + 256 - before)
         trigger_threshold = min(int(window * settings.trigger_ratio), max(0, hard_limit - summary_headroom))
         if not force and before < trigger_threshold:
             return None
@@ -194,14 +235,15 @@ class ConversationContext:
                 "trigger_ratio": settings.trigger_ratio, "trigger_threshold": trigger_threshold,
                 "summary_context_mode": "fork", "summary_reference_preserved": True,
                 "summary_prompt_headroom": summary_headroom,
-                "summary_request_estimated_tokens": estimate_tokens(make_payload(shortening=bool(rewrites))) + 256,
+                "summary_request_estimated_tokens": self.request_cost(make_payload(shortening=bool(rewrites))) + 256,
                 "before_estimated_tokens": before,
                 "after_estimated_tokens": cost(self._history(candidate, tail)),
                 "summary_bytes": len(candidate.encode("utf-8")),
                 "summary_target_bytes": summary_target,
                 "summary_requests": requests, "summary_rewrites": rewrites,
                 "summary_material_complete": True,
-                "estimator": "utf8_bytes_conservative", "fixed_content_preserved": True,
+                "estimator": "measured_input_prefix" if self._credit else "utf8_bytes_conservative",
+                "fixed_content_preserved": True,
             }
 
         def failure(message: str, code: str, candidate: str) -> ContextCompactionError:
@@ -222,9 +264,10 @@ class ConversationContext:
             if requests >= settings.max_compaction_requests:
                 raise failure("压缩请求已达到本次上限", "context_compaction_request_limit", draft)
             payload = make_payload(shortening=shortening)
-            if estimate_tokens(payload) + 256 > hard_limit:
+            summary_cost = self.request_cost(payload) + 256
+            if summary_cost > hard_limit:
                 raise failure(
-                    f"完整原对话副本及交接消息无法装入当前模型窗口（请求估算 {estimate_tokens(payload) + 256}）；"
+                    f"完整原对话副本及交接消息无法装入当前模型窗口（请求估算 {summary_cost}）；"
                     "不会截断或分片，请检查模型窗口配置或使用可容纳该对话的模型",
                     "context_summary_request_too_large", draft,
                 )
@@ -264,11 +307,13 @@ class ConversationContext:
                 # 主动摘要没有产生可用替代时，仍安全的原请求可以继续，不提交失败草稿。
                 return None
             await shorten("context_summary_context_overflow" if after > hard_limit else "context_summary_not_reduced")
+        detail = diagnostics(draft)
         self.summary = draft
         self.rounds = tail
         self.compaction_count += 1
+        self._clear_measurement()
         return {
-            **diagnostics(draft),
+            **detail,
             "summary_above_target": len(draft.encode("utf-8")) > summary_target,
             "summarized_rounds": len(prefix), "retained_rounds": len(tail),
             "compaction_count": self.compaction_count, "summary": draft,

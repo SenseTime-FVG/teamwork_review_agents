@@ -446,6 +446,28 @@ def test_log_search_spans_chunks_and_paginates_original_line_numbers(diagnosis_c
     assert not second["has_more"]
 
 
+async def test_diagnosis_extracts_redacted_errors_and_groups_log_matches(diagnosis_case):
+    """跨块异常自动带入诊断，批量检索合并重叠邻行并保持下一页连续。"""
+
+    case = diagnosis_case
+    for chunk in ["启动\nTraceba", "ck (most recent call last):\n  at abc\nValueError: diagnosis-test-", "secret\n退出\n结束"]:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=chunk)
+    assert await diagnose(case)
+    excerpt = case.executor.execute.await_args.kwargs["extra_context"]["failure_excerpt"]
+    assert excerpt[3] == {"line": 4, "text": "ValueError: ********"}
+    args = {"searches": ["Traceback", "valueerror"], "context_lines": 1, "limit": 3}
+    context = diagnosis_context(case)
+    page = execute_ci_diagnosis_tool(case.config, context, "read_ci_log", args, None)
+    assert [row["line"] for row in page["lines"]] == [1, 2, 3]
+    args["offset"] = page["next_offset"]
+    page = execute_ci_diagnosis_tool(case.config, context, "read_ci_log", args, None)
+    assert [row["line"] for row in page["lines"]] == [4, 5]
+    assert not page["has_more"]
+    for bad in [{"searches": [""]}, {"searches": ["a"] * 9}, {"context_lines": 9}]:
+        with pytest.raises(ValueError):
+            execute_ci_diagnosis_tool(case.config, context, "read_ci_log", bad, None)
+
+
 def test_historical_log_fallback_and_result_file_boundaries(diagnosis_case, tmp_path):
     """旧 CI 输出仍可检索，补读大结果只允许当前运行的受管文件。"""
 
@@ -486,7 +508,8 @@ def test_source_is_read_from_failure_commit_not_current_checkout(diagnosis_case)
     git("config", "user.email", "ci-test@example.com")
     git("config", "user.name", "CI 测试")
     (root / "test.ts").write_text("失败提交的原始断言\n", encoding="utf-8")
-    git("add", "test.ts")
+    (root / "source.ts").write_text("第一行\n第二行\n", encoding="utf-8")
+    git("add", "test.ts", "source.ts")
     git("commit", "-m", "初始测试")
     sha = git("rev-parse", "HEAD")
     (root / "test.ts").write_text("最新分支的新断言\n", encoding="utf-8")
@@ -498,7 +521,14 @@ def test_source_is_read_from_failure_commit_not_current_checkout(diagnosis_case)
     output = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"path": "test.ts"}, None)
     assert output["sha"] == sha
     assert output["lines"][0]["text"] == "失败提交的原始断言"
-    assert execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {}, None)["lines"][0]["text"] == "test.ts"
+    assert execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {}, None)["lines"][0]["text"] == "source.ts"
+    ranges = [{"path": "test.ts"}, {"path": "source.ts", "offset": 1}, {"path": "source.ts", "limit": 1}]
+    batch = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"ranges": ranges}, None)
+    assert batch["sha"] == sha
+    assert [page["lines"][0]["text"] for page in batch["ranges"]] == ["失败提交的原始断言", "第二行", "第一行"]
+    for bad in [[], ranges * 3, [{"path": "../secret"}], [{"path": "test.ts", "sha": sha}], [{"path": "test.ts", "offset": -1}]]:
+        with pytest.raises(ValueError):
+            execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"ranges": bad}, None)
     with pytest.raises(ValueError):
         execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"path": "../auth.json"}, None)
     assert (root / "test.ts").read_text(encoding="utf-8") == "最新分支的新断言\n"
