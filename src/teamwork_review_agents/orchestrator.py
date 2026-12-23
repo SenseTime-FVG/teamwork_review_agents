@@ -96,7 +96,9 @@ def _event_batch_key(event: ChangeEvent) -> str:
     return event.batch_id or f"event:{event.id}"
 
 
-def _event_dedup_keys(rule: RuleConfig, event: ChangeEvent) -> list[tuple[str, ...]]:
+def _event_dedup_keys(
+    rule: RuleConfig, event: ChangeEvent, *, across_only: bool = False,
+) -> list[tuple[str, ...]]:
     """每个维度独立选择范围。手动重放即使选择跨轮也只合并本次点击。"""
 
     snapshot = event.current_snapshot
@@ -108,9 +110,30 @@ def _event_dedup_keys(rule: RuleConfig, event: ChangeEvent) -> list[tuple[str, .
     ):
         if mode and value:
             across = mode == "across_scans" and event.origin == "scanner"
+            if across_only and not across:
+                continue
             scope = "" if across else _event_batch_key(event)
             keys.append((event.origin, scope, event.provider, event.repository_id, kind, value))
     return keys
+
+
+def _post_ci_check(rule: RuleConfig, event: ChangeEvent) -> Callable[[ChangeEvent], bool] | None:
+    """只复查自动扫描中开启跨轮的维度，单轮条件和手动批次不能替代旧审核。"""
+
+    keys = set(_event_dedup_keys(rule, event, across_only=True))
+    if not keys:
+        return None
+
+    def matches(candidate: ChangeEvent) -> bool:
+        """同轮其余平台活动以及未通过本规则条件的事件不构成替代。"""
+
+        return (
+            _event_batch_key(candidate) != _event_batch_key(event)
+            and not keys.isdisjoint(_event_dedup_keys(rule, candidate, across_only=True))
+            and rule_matches(rule, candidate)
+        )
+
+    return matches
 
 
 def _deduplicated_matches(
@@ -1057,11 +1080,20 @@ class Orchestrator:
                     preflight_event_ids = tuple(
                         dict.fromkeys(item[0] for item in preflight_dispatches)
                     )
+                    # 只有实际通过或复用成功门禁后才复查。未配置 CI 的规则仍直接调度。
+                    checks = {}
+                    if preflight_result is not None and preflight_result.status == "success":
+                        for invocation in ready_preflight_invocations:
+                            for event in invocation.events:
+                                check = _post_ci_check(invocation.rule, event)
+                                if check is not None:
+                                    checks[event.id, invocation.rule.name] = check
                     try:
-                        await asyncio.to_thread(
+                        skipped = await asyncio.to_thread(
                             self.store.record_event_dispatches,
                             preflight_event_ids,
                             preflight_dispatches,
+                            post_ci_checks=checks,
                         )
                     except Exception as exc:
                         for invocation in ready_preflight_invocations:
@@ -1070,12 +1102,14 @@ class Orchestrator:
                                 errors_by_event[event.id].append(str(exc))
                                 retryable_by_event[event.id] = True
                     else:
+                        # 跳过的规则已经执行过 CI，仍属于已处理事件，不创建虚假的 Agent 关联。
                         matched_event_ids.update(item[0] for item in preflight_dispatches)
                         task_items.extend(
                             (invocation, asyncio.create_task(self._run_agent(
                                 invocation, preflight_result=preflight_result,
                             )))
                             for invocation in ready_preflight_invocations
+                            if (invocation.events[0].id, invocation.rule.name) not in skipped
                         )
             except Exception as exc:
                 for event in claimed_events:

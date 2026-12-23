@@ -560,8 +560,8 @@ rules:
     # 留空表示不限制仓库，也不附加快照字段条件。
     conditions: {}
     # 三项独立选择 false（关闭）、true（单轮）、across_scans（跨轮合并排队事件）。
-    # 跨轮不会取消在途任务。日常审查可按 MR / PR 设置 across_scans。
-    deduplicate_per_scan: true
+    # 审核按 MR / PR 跨轮去重。CI 通过后有更新的匹配事件时，跳过本轮审核。
+    deduplicate_per_scan: across_scans
     # 同一仓库内按源分支合并，可能覆盖不同 MR / PR。
     deduplicate_source_branch_per_scan: false
     # 同一仓库内按目标分支合并，可能覆盖不同 MR / PR。
@@ -579,7 +579,8 @@ rules:
     conditions: {}
     deduplicate_per_scan: false
     deduplicate_source_branch_per_scan: false
-    deduplicate_target_branch_per_scan: true
+    # 同一目标分支多次合并时，只为最新的排队事件更新依赖和文档。
+    deduplicate_target_branch_per_scan: across_scans
     # 合并后文档更新不需要执行 PR Head 的本地 CI。
     run_preflight: false
     # sub-agent 复用入口 Agent 的 Git 工作区、分支、暂存区和未提交文件。

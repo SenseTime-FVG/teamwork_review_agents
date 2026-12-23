@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,10 +149,11 @@ class StateStore:
                 ON event_inbox(json_extract(payload, '$.batch_id'))
                 WHERE json_extract(payload, '$.origin') = 'manual';
 
-                -- 仅记录部分规则被合并的事件，保留其他规则的独立执行和重试机会。
+                -- 按规则记录去重，保留其他规则的独立执行和重试机会。
                 CREATE TABLE IF NOT EXISTS event_rule_suppressions (
                     event_id TEXT NOT NULL REFERENCES event_inbox(event_id) ON DELETE CASCADE,
                     rule_name TEXT NOT NULL,
+                    post_ci_replacement TEXT,
                     PRIMARY KEY(event_id, rule_name)
                 );
 
@@ -425,6 +427,8 @@ class StateStore:
                     FOREIGN KEY(run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
                 )
             """)
+            # 旧记录的替代事件为空，沿用入队去重的展示方式。
+            self._ensure_column(connection, "event_rule_suppressions", "post_ci_replacement", "TEXT")
             self._ensure_column(connection, "preflight_log_deliveries", "revision", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(connection, "preflight_log_deliveries", "cleanup_only", "INTEGER NOT NULL DEFAULT 0")
             connection.execute("""
@@ -1526,23 +1530,36 @@ class StateStore:
         with self.connect() as connection:
             return self._inbox_tip(connection)
 
+    @staticmethod
+    def _pending_scan_rows(
+        connection: sqlite3.Connection, *, after_event: str | None = None,
+    ) -> list[sqlite3.Row]:
+        """排队合并和门禁后复查共用候选范围，复查只读同仓库后入队的扫描事件。"""
+
+        return connection.execute(
+            """
+            SELECT event_id, payload,
+                (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
+                 WHERE s.event_id = e.event_id) AS suppressed
+            FROM event_inbox e
+            WHERE status = 'pending' AND attempts = 0
+              AND (:after IS NULL OR (
+                  e.rowid > (SELECT rowid FROM event_inbox WHERE event_id = :after)
+                  AND e.repository_id = (SELECT repository_id FROM event_inbox WHERE event_id = :after)
+              ))
+              AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
+              AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id = e.event_id)
+              AND NOT EXISTS (SELECT 1 FROM event_preflight_links l WHERE l.event_id = e.event_id)
+            ORDER BY e.rowid
+            """,
+            {"after": after_event},
+        ).fetchall()
+
     def pending_scan_candidates(self) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
         """只合并未领取的自动扫描事件，手动批次、已启动的任务和重试保持原上下文。"""
 
         with self.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT event_id, payload,
-                    (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
-                     WHERE s.event_id = e.event_id) AS suppressed
-                FROM event_inbox e
-                WHERE status = 'pending' AND attempts = 0
-                  AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
-                  AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id = e.event_id)
-                  AND NOT EXISTS (SELECT 1 FROM event_preflight_links l WHERE l.event_id = e.event_id)
-                ORDER BY e.rowid
-                """
-            ).fetchall()
+            rows = self._pending_scan_rows(connection)
         return (
             [ChangeEvent.model_validate_json(row["payload"]) for row in rows],
             {row["event_id"]: set(json.loads(row["suppressed"])) for row in rows if row["suppressed"] != "[]"},
@@ -1767,19 +1784,63 @@ class StateStore:
             )
         return claimed
 
+    def _recheck_after_ci(
+        self,
+        connection: sqlite3.Connection,
+        checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]],
+    ) -> set[tuple[str, str]]:
+        """在登记调度的写事务内按规则复查，已登记的运行及其重试不受影响。"""
+
+        skipped: set[tuple[str, str]] = set()
+        for event_id in dict.fromkeys(key[0] for key in checks):
+            dispatched = {
+                row["rule_name"] for row in connection.execute(
+                    "SELECT rule_name FROM event_agent_dispatches WHERE event_id = ?", (event_id,),
+                )
+            }
+            remaining = {
+                name: matches for (source, name), matches in checks.items()
+                if source == event_id and name not in dispatched
+            }
+            if not remaining:
+                continue
+            for row in reversed(self._pending_scan_rows(connection, after_event=event_id)):
+                candidate = ChangeEvent.model_validate_json(row["payload"])
+                suppressed = json.loads(row["suppressed"])
+                for name in tuple(remaining):
+                    if name in suppressed or not remaining[name](candidate):
+                        continue
+                    connection.execute(
+                        """INSERT INTO event_rule_suppressions (event_id, rule_name, post_ci_replacement)
+                           VALUES (?, ?, ?)""",
+                        (event_id, name, candidate.id),
+                    )
+                    skipped.add((event_id, name))
+                    del remaining[name]
+                if not remaining:
+                    break
+        return skipped
+
     def record_event_dispatches(
         self,
         event_ids: Iterable[str],
         dispatches: Iterable[tuple[str, str, str, str]],
-    ) -> None:
-        """记录事件到 Agent 调度的关系，并区分未触发与已触发事件。"""
+        *,
+        post_ci_checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]] | None = None,
+    ) -> set[tuple[str, str]]:
+        """原子记录调度关系，返回 CI 通过后被更新事件替代的事件与规则。"""
 
         ids = tuple(dict.fromkeys(event_ids))
         items = tuple(dispatches)
-        matched_ids = {event_id for event_id, *_ in items}
         now = time.time()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            skipped = self._recheck_after_ci(connection, post_ci_checks) if post_ci_checks else set()
+            if skipped:
+                items = tuple(item for item in items if (item[0], item[2]) not in skipped)
+                # 已通过 CI 的事件由编排器正常结算，不覆盖其他直接触发的规则状态。
+                ids = tuple(dict.fromkeys(item[0] for item in items))
+            matched_ids = {event_id for event_id, *_ in items}
             connection.executemany(
                 """
                 INSERT OR IGNORE INTO event_agent_dispatches (
@@ -1803,6 +1864,7 @@ class StateStore:
                     ),
                 )
             connection.commit()
+        return skipped
 
     def finish_event(
         self,
@@ -4267,6 +4329,10 @@ class StateStore:
                        event_inbox.error, event_inbox.error_code,
                        event_inbox.retryable, event_inbox.queue_reason,
                        event_inbox.unmatched_reason,
+                       (SELECT json_group_array(s.rule_name)
+                        FROM event_rule_suppressions s
+                        WHERE s.event_id = event_inbox.event_id AND s.post_ci_replacement IS NOT NULL
+                       ) AS post_ci_skipped_rules,
                        event_inbox.created_at,
                        event_inbox.updated_at,
                        json_extract(event_inbox.payload, '$.occurred_at')
@@ -4369,7 +4435,12 @@ class StateStore:
                 """,
                 parameters,
             ).fetchall()
-        return [{**dict(row), "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None} for row in rows]
+        # 列表和详情复用同一组规则，部分跳过不能掩盖其他 Agent 的真实执行状态。
+        return [{
+            **dict(row),
+            "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None,
+            "post_ci_skipped_rules": sorted(json.loads(row["post_ci_skipped_rules"])),
+        } for row in rows]
 
     def count_events(
         self,

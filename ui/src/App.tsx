@@ -7860,7 +7860,7 @@ function RulesEditor(props: {
                     onChange={value => update(index, { [key]: dedupSetting(value) })} />
                 ))}
               </div>
-              <p>单轮只在同一扫描周期或一次批量手动触发中保留最新匹配事件。跨轮还会合并多次扫描中排队的事件，已开始的 CI 和 Agent 继续执行。手动触发不会跨批次合并。</p>
+              <p>单轮只在同一扫描周期或一次批量手动触发中保留最新匹配事件。跨轮还会合并排队事件，CI 通过后若有更新的匹配事件，会跳过本轮审核。已启动的 Agent 继续运行，手动触发不会跨批次合并。</p>
               {(rule.deduplicate_source_branch_per_scan || rule.deduplicate_target_branch_per_scan) &&
                 <p>分支去重会合并同仓库不同 MR / PR 的事件。启用多个维度时，任一维度相同即可合并。</p>}
             </section>
@@ -8978,7 +8978,7 @@ function preflightStepStatusClass(status: string): string {
   return "failed";
 }
 
-function eventStatusExplanation(event: EventRecord): string {
+function eventStatusExplanation(event: EventDetailRecord): string {
   if (event.status === "waiting_for_space") {
     return "本地 CI 因磁盘空间不足暂停，每分钟检查一次，空间恢复后自动重跑。等待不消耗重试次数，也不会启动审核或失败诊断。";
   }
@@ -8986,7 +8986,7 @@ function eventStatusExplanation(event: EventRecord): string {
     return "事件处理已结束，但向平台回写状态时失败。";
   }
   if (event.preflight_status === "running") {
-    return "本地 Preflight / CI 正在执行，受该门禁约束的 Agent 将在检查通过后启动。";
+    return "本地 Preflight / CI 正在执行，检查通过后将按规则决定是否启动 Agent。";
   }
   if (event.preflight_status === "superseded") {
     return "事件记录的 Head 已被后续提交取代且无法再获取，本次检查已跳过；同一 MR / PR 的后续事件会继续处理。";
@@ -9012,6 +9012,7 @@ function eventStatusExplanation(event: EventRecord): string {
   }
   if (event.status === "cancelled") return "事件关联的运行已被取消。";
   if (event.trigger_count > 0) return "事件已完成规则匹配，关联的 Agent 调度已经结束。";
+  if (event.post_ci_skipped_rules?.length) return "本地 CI 已通过。审核已跨轮去重，检查结果保留在本事件中。";
   return "事件处理流程已结束，本次没有产生 Agent 调度或本地 CI 记录。";
 }
 
@@ -9501,9 +9502,16 @@ function EventDetailDrawer(props: {
                   <div><span className="eyebrow">AGENT</span><h3>规则与运行</h3></div>
                   <span className="event-detail-count">{agentRows.length}</span>
                 </div>
-                {agentRows.length === 0 ? (
+                {/* 跳过的规则没有实际运行，单独说明，不计入 Agent 数量。 */}
+                {!!detail.post_ci_skipped_rules?.length && (
+                  <p className="event-detail-explanation">
+                    已有更新事件，跳过本轮审核。涉及规则 {detail.post_ci_skipped_rules.join("、")}
+                  </p>
+                )}
+                {agentRows.length === 0 && !detail.post_ci_skipped_rules?.length && (
                   <div className="event-detail-empty">本事件没有产生 Agent 调度。</div>
-                ) : (
+                )}
+                {agentRows.length > 0 && (
                   <div className="event-dispatch-list">
                     {agentRows.map((run) => {
                       const indent = Math.min(run.depth, 6) * 18;

@@ -192,9 +192,12 @@ def test_example_config_is_valid() -> None:
         "依赖更新&增量文档更新",
     ]
     assert all(not rule.enabled for rule in config.rules)
-    assert config.rules[0].deduplicate_per_scan is True
+    assert config.rules[0].deduplicate_per_scan == "across_scans"
     assert config.rules[0].deduplicate_source_branch_per_scan is False
     assert config.rules[0].deduplicate_target_branch_per_scan is False
+    assert config.rules[1].deduplicate_per_scan is False
+    assert config.rules[1].deduplicate_source_branch_per_scan is False
+    assert config.rules[1].deduplicate_target_branch_per_scan == "across_scans"
     assert config.rules[1].inherit_workspace is True
     assert config.database.path.is_absolute()
     assert config.scanner.interval_seconds == 300

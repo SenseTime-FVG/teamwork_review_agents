@@ -738,6 +738,8 @@ export type EventRecord = {
   retryable?: number | boolean | null;
   queue_reason?: string | null;
   unmatched_reason?: string | null;
+  // 已通过 CI，但在正式调度前被更新扫描替代的规则。历史记录可缺省。
+  post_ci_skipped_rules?: string[];
   trigger_count: number;
   sub_agent_count: number;
   agent_queued_count: number;
