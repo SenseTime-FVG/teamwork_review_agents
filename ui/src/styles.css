@@ -893,8 +893,29 @@ tbody tr:last-child td { border-bottom: 0; }
 .run-result-summary > div > span { margin-bottom: 9px; color: #66748a; font-size: 9px; }
 .run-result-summary strong { color: #c5d0df; font: 500 10px "SFMono-Regular", Consolas, monospace; }
 .run-context-panel { max-width: 100%; }
-/* 运行详情中的单轮输入与阶段耗时，窄抽屉允许数值换行。 */
-.agent-timing { margin-bottom: 10px; }
+/* 总计时独立于阶段采样，使用等宽数字减少每秒更新时的跳动。 */
+.agent-timing { margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+.agent-timing-header, .agent-timing-total { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.agent-timing-header { align-items: center; justify-content: space-between; }
+.agent-timing-total { align-items: baseline; }
+.agent-timing-total h3 { margin: 0; color: #b3c2d6; font-size: 13px; font-weight: 500; }
+.agent-timing-total strong { color: var(--bright); font-size: 22px; line-height: 1.3; font-weight: 650; }
+/* 横条按实际比例分段，极短阶段也能在下方图例中查看。 */
+.agent-timing [data-phase="startup"] { --phase-color: #a0abbf; }
+.agent-timing [data-phase="workspace"] { --phase-color: #b399ed; }
+.agent-timing [data-phase="dependencies"] { --phase-color: #59cbd5; }
+.agent-timing [data-phase="provider_queue"] { --phase-color: var(--orange); }
+.agent-timing [data-phase="inference"] { --phase-color: var(--blue); }
+.agent-timing [data-phase="compaction"] { --phase-color: #e58bb1; }
+.agent-timing [data-phase="tools"] { --phase-color: var(--accent); }
+.agent-timing [data-phase="other"] { --phase-color: #5b6c85; }
+.agent-phase-bar { display: flex; height: 9px; margin-top: 14px; overflow: hidden; border-radius: 5px; }
+.agent-phase-bar span { background: var(--phase-color); }
+.agent-phases { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 14px; margin: 16px 0 0; }
+.agent-phases dt { display: flex; align-items: center; gap: 6px; color: #a5b4c8; font-size: 11px; }
+.agent-phases dt::before { width: 8px; height: 8px; border-radius: 2px; background: var(--phase-color); content: ""; }
+.agent-phases dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; margin: 5px 0 0; color: var(--bright); font-size: 13px; font-weight: 600; }
+.agent-phases dd span { color: #a5b4c8; font-size: 11px; font-weight: 400; }
 .agent-timing-note, .agent-context-usage { margin-top: 14px; color: var(--muted); font-size: 11px; }
 .agent-context-usage { border-top: 1px solid var(--line-soft); padding-top: 12px; }
 .agent-context-usage > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }

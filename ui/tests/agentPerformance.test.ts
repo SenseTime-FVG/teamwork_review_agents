@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPhases, contextUsage } from "../src/agentPerformance.ts";
+import { agentPhases, agentTimingLive, agentTotalDuration, contextUsage } from "../src/agentPerformance.ts";
 import type { AgentPerformance } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -14,6 +14,49 @@ test("耗时按运行顺序展示并跳过缺失阶段", () => {
   const phases = agentPhases(report);
   assert.deepEqual(phases.map(item => item.key), ["startup", "inference", "tools"]);
   assert.equal(phases[0].duration, "< 0.01 秒");
+});
+
+// 使用同一批运行明细，检查横条宽度不受文字占比四舍五入影响。
+test("长阶段显示分秒，极短阶段保留占比提示", () => {
+  const phases = agentPhases({ ...report, seconds: {
+    startup: 0.21, workspace: 36.74, dependencies: 5.79, provider_queue: 0.06,
+    inference: 533.91, tools: 156.41, other: 1.19,
+  } });
+  assert.deepEqual(phases.map(item => item.share), ["< 0.1%", "5.0%", "0.8%", "< 0.1%", "72.7%", "21.3%", "0.2%"]);
+  assert.equal(phases[4].duration, "8 分 53.91 秒");
+  assert.equal(phases[5].duration, "2 分 36.41 秒");
+  assert.ok(Math.abs(phases.reduce((sum, item) => sum + item.percent, 0) - 100) < 1e-8);
+});
+
+test("没有记录或总采样为零时不虚构占比", () => {
+  assert.deepEqual(agentPhases({ ...report, seconds: {} }), []);
+  const [phase] = agentPhases({ ...report, seconds: { startup: 0 } });
+  assert.equal(phase.duration, "0 秒");
+  assert.equal(phase.percent, 0);
+  assert.equal(phase.share, "—");
+});
+
+// 总计时与阶段数据是否已到达无关，结束时间优先于尚未刷新的状态。
+test("排队到运行按当前时间计时，结束后固定为本次起止时间差", () => {
+  const run = { status: "running", started_at: 10 };
+  for (const status of ["queued", "preparing", "running"]) {
+    assert.equal(agentTimingLive({ ...run, status }), true);
+  }
+  assert.equal(agentTotalDuration(run, 9), "0 秒");
+  assert.equal(agentTotalDuration(run, 69.9), "59 秒");
+  assert.equal(agentTotalDuration(run, 70.9), "1 分 0 秒");
+  const ended = { ...run, finished_at: 744.31 };
+  assert.equal(agentTimingLive(ended), false);
+  assert.equal(agentTotalDuration(ended, 750), "12 分 14.31 秒");
+  assert.equal(agentTotalDuration({ ...ended, status: "completed" }, 1000), "12 分 14.31 秒");
+  assert.equal(agentTotalDuration({ ...run, status: "failed" }, 1000), "—");
+});
+
+test("分钟和小时边界按百分之一秒进位", () => {
+  const run = { status: "completed", started_at: 0 };
+  assert.equal(agentTotalDuration({ ...run, finished_at: 59.999 }, 100), "1 分 0 秒");
+  assert.equal(agentTotalDuration({ ...run, finished_at: 3599.999 }, 4000), "1 小时 0 分 0 秒");
+  assert.equal(agentTotalDuration({ ...run, finished_at: 3661.25 }, 4000), "1 小时 1 分 1.25 秒");
 });
 
 test("单轮实测和峰值分开，历史数据缺失时不显示利用率", () => {
