@@ -17,15 +17,22 @@ from .state import StateStore
 from .subprocess_utils import WINDOWS_REQUIRED_ENVIRONMENT_NAMES, selected_environment
 
 
-def ci_diagnosis_tools() -> list[dict[str, Any]]:
-    """诊断模型只获得证据读取能力，不提供命令、写入或远端操作。"""
+def _source_fields() -> dict[str, Any]:
+    """顶层单次查询和批量子项共用字段声明及运行时白名单。"""
 
-    page = {
-        "offset": {"type": "integer", "minimum": 0},
+    return {
+        "path": {"type": "string", "description": "仓库内相对文件路径，空字符串表示列出固定提交中的文件。"},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 100_000_000},
         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
         "search": {"type": "string", "maxLength": 500},
     }
-    source = {**page, "path": {"type": "string"}}
+
+
+def ci_diagnosis_tools() -> list[dict[str, Any]]:
+    """诊断模型只获得证据读取能力，不提供命令、写入或远端操作。"""
+
+    source = _source_fields()
+    page = {key: value for key, value in source.items() if key != "path"}
     return [
         {"type": "function", "name": name, "description": description, "parameters": {
             "type": "object", "properties": properties, "additionalProperties": False,
@@ -36,10 +43,12 @@ def ci_diagnosis_tools() -> list[dict[str, Any]]:
                                      "items": {"type": "string", "minLength": 1, "maxLength": 500}},
                 "context_lines": {"type": "integer", "minimum": 0, "maximum": 8},
             }),
-            ("read_ci_source", "读取 CI 固定 SHA 源码。用 ranges 同时读取多个文件或区间，每项指定 path 和零基 offset、limit 或字面 search。单次查询留空 path 列文件。", {
-                **source, "ranges": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
-                    "type": "object", "required": ["path"], "properties": source, "additionalProperties": False,
-                }},
+            ("read_ci_source", "读取 CI 固定 SHA 源码。单次查询用顶层字段，批量查询只传 ranges。offset 从 0 开始，search 为字面搜索。", {
+                **source, "ranges": {
+                    "type": "array", "minItems": 1, "maxItems": 6,
+                    "description": "提供 ranges 时仅执行数组内的查询，忽略顶层 path、offset、limit、search，不继承它们。",
+                    "items": {"type": "object", "required": ["path"], "properties": source, "additionalProperties": False},
+                },
             }),
             ("read_ci_tool_result", "分段补读当前运行返回的完整工具结果文件；仅能读取当前运行 tool-results 中的 JSON 文件。", {
                 "filename": {"type": "string"},
@@ -118,14 +127,21 @@ def failure_excerpt(store: StateStore, run_id: str, redactor: SecretRedactor) ->
     return [*first, *last]
 
 
-def _page(lines: Iterable[str], arguments: dict[str, Any]) -> dict[str, Any]:
-    """返回完整原始行及续读位置，大结果交由工具结果存储器分页补读。"""
+def _page_options(arguments: dict[str, Any]) -> tuple[int, int, str]:
+    """检查单次与批量查询共用的分页和搜索参数。"""
 
     offset = _integer(arguments, "offset", 0, 100_000_000)
     limit = _integer(arguments, "limit", 30, 100)
     search = arguments.get("search", "")
     if not isinstance(search, str) or len(search) > 500:
         raise ValueError("search 必须是不超过 500 字符的字面文本")
+    return offset, limit, search
+
+
+def _page(lines: Iterable[str], arguments: dict[str, Any]) -> dict[str, Any]:
+    """返回完整原始行及续读位置，大结果交由工具结果存储器分页补读。"""
+
+    offset, limit, search = _page_options(arguments)
     searches = arguments.get("searches", [])
     if "searches" in arguments and (
         not isinstance(searches, list) or not 1 <= len(searches) <= 8
@@ -212,22 +228,32 @@ def execute_ci_diagnosis_tool(
             raise ValueError(f"无法读取本次提交 {sha} 的源码，本地对象可能不存在；请基于日志说明限制")
         return result.stdout.decode("utf-8", errors="replace")
 
-    if "ranges" not in arguments and arguments.get("path", "") == "":
-        text = git("ls-tree", "-r", "--name-only", sha)
-        return {"sha": sha, "path": "", **_page(text.splitlines(), arguments)}
+    fields = _source_fields().keys()
+    if arguments.keys() - fields - {"ranges"}:
+        raise ValueError("源码查询包含未声明的参数")
+    # 部分模型会补齐顶层单次查询字段。校验这些字段，但批量模式下不执行或继承它们。
+    ranges = arguments.get("ranges", [])
+    if "ranges" in arguments and (
+        not isinstance(ranges, list) or not 1 <= len(ranges) <= 6
+        or any(not isinstance(item, dict) or "path" not in item or item.keys() - fields for item in ranges)
+    ):
+        raise ValueError("ranges 需要 1 到 6 个指定 path 的源码区间，只允许 path、offset、limit、search")
+    for query in [arguments, *ranges]:
+        path = query.get("path", "")
+        if (not isinstance(path, str) or "\\" in path or "\0" in path
+                or (path and any(part in {"", "..", "."} for part in path.split("/")))):
+            raise ValueError("path 必须是仓库内相对文件路径，或留空列出文件")
+        _page_options(query)
 
     # 批量查询同一文件的多个区间时，只读取一次这个固定提交中的对象。
     sources: dict[str, str] = {}
 
     def read(query: dict[str, Any]) -> dict[str, Any]:
-        """单文件和批量区间统一校验，不允许额外的运行、提交或越界路径。"""
+        """同一批次只读取一次文件内容或固定提交的文件列表。"""
 
-        path = query.get("path")
-        if (not isinstance(path, str) or not path or "\\" in path or "\0" in path
-                or any(part in {"", "..", "."} for part in path.split("/"))):
-            raise ValueError("path 必须是仓库内相对文件路径")
+        path = query.get("path", "")
         if path not in sources:
-            sources[path] = read_blob(path)
+            sources[path] = read_blob(path) if path else git("ls-tree", "-r", "--name-only", sha)
         return {"path": path, **_page(sources[path].splitlines(), query)}
 
     def read_blob(path: str) -> str:
@@ -245,8 +271,4 @@ def execute_ci_diagnosis_tool(
 
     if "ranges" not in arguments:
         return {"sha": sha, **read(arguments)}
-    ranges = arguments["ranges"]
-    if (set(arguments) != {"ranges"} or not isinstance(ranges, list) or not 1 <= len(ranges) <= 6
-            or any(not isinstance(item, dict) or item.keys() - {"path", "search", "offset", "limit"} for item in ranges)):
-        raise ValueError("ranges 需要单独提供 1 到 6 个源码区间")
     return {"sha": sha, "ranges": [read(query) for query in ranges]}

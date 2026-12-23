@@ -12,10 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from teamwork_review_agents.builtin_agents import CI_DIAGNOSIS_AGENT
 from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
-from teamwork_review_agents.ci_diagnosis_tools import execute_ci_diagnosis_tool
+from teamwork_review_agents.ci_diagnosis_tools import ci_diagnosis_tools, execute_ci_diagnosis_tool
 from teamwork_review_agents.config_manager import ConfigManager
 from teamwork_review_agents.config import RuleConfig
 from teamwork_review_agents.events import detect_events
@@ -94,6 +95,18 @@ def test_ci_diagnosis_default_and_explicit_choice_survive_reload(configured_app_
         assert settings.enabled is enabled
         assert settings.failure_diagnosis_enabled is expected
         assert settings.failure_diagnosis_agent == CI_DIAGNOSIS_AGENT
+
+
+def test_diagnosis_round_limit_preserves_saved_overrides(configured_app_factory):
+    """提高首次安装的诊断限额，同时保留已保存的独立轮数和全局配置。"""
+
+    manager = ConfigManager(configured_app_factory().config_path)
+    assert manager.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds == 64
+    assert manager.config.runtime.max_tool_rounds == 256
+    document = manager.document()
+    document["agents"][CI_DIAGNOSIS_AGENT]["max_tool_rounds"] = 32
+    manager.save(document)
+    assert ConfigManager(manager.config.config_path).config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds == 32
 
 
 @pytest.mark.parametrize("explicit_reference", [False, True])
@@ -526,9 +539,28 @@ def test_source_is_read_from_failure_commit_not_current_checkout(diagnosis_case)
     batch = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"ranges": ranges}, None)
     assert batch["sha"] == sha
     assert [page["lines"][0]["text"] for page in batch["ranges"]] == ["失败提交的原始断言", "第二行", "第一行"]
-    for bad in [[], ranges * 3, [{"path": "../secret"}], [{"path": "test.ts", "sha": sha}], [{"path": "test.ts", "offset": -1}]]:
+    # 重现模型自动填充顶层字段的请求，顶层路径即使不存在也不应被读取。
+    schema = next(tool["parameters"] for tool in ci_diagnosis_tools() if tool["name"] == "read_ci_source")
+    validator = Draft202012Validator(schema)
+    for top in [
+        {"path": "", "offset": 0, "limit": 100, "search": ""},
+        {"path": "missing.ts", "offset": 50, "limit": 1, "search": "无匹配"},
+    ]:
+        arguments = {**top, "ranges": ranges}
+        validator.validate(arguments)
+        assert execute_ci_diagnosis_tool(case.config, context, "read_ci_source", arguments, None) == batch
+    listing = {"ranges": [{"path": "", "search": "test.ts"}, {"path": "source.ts"}]}
+    validator.validate(listing)
+    pages = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", listing, None)["ranges"]
+    assert pages[0]["lines"] == [{"line": 2, "text": "test.ts"}]
+    assert pages[1]["lines"][0]["text"] == "第一行"
+    for bad in [None, [], ranges * 3, [{}], [{"path": "../secret"}], [{"path": "test.ts", "sha": sha}],
+                [{"path": "test.ts", "offset": -1}], [{"path": "source.ts", "limit": True}]]:
         with pytest.raises(ValueError):
             execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"ranges": bad}, None)
+    for bad in [{"sha": sha}, {"path": "/secret"}, {"limit": 101}, {"offset": -1}, {"search": 2}]:
+        with pytest.raises(ValueError):
+            execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {**bad, "ranges": ranges}, None)
     with pytest.raises(ValueError):
         execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"path": "../auth.json"}, None)
     assert (root / "test.ts").read_text(encoding="utf-8") == "最新分支的新断言\n"
@@ -566,6 +598,74 @@ async def test_end_to_end_model_uses_only_diagnosis_tools_and_redacted_evidence(
     assert record["status"] == "completed", record
     assert "具体根因待源码核对" in record["report"]
     assert len(payloads) == 2
+
+
+@pytest.mark.parametrize(("limit", "rounds", "reason"), [
+    (64, [[-1, -1, -1], [-1], [-1]], "连续 3 轮"),
+    (64, [[-1], [-1], [-1, 0], [-1], [-1], [-1]], "连续 3 轮"),
+    (64, [[-1], [-1], [101], [101], [101]], "连续 3 轮"),
+    (3, [[0], [0]], "仅剩最后一轮"),
+])
+async def test_diagnosis_reserves_report_round(
+    diagnosis_case, monkeypatch, mock_codex_client_version, limit, rounds, reason,
+):
+    """同轮并发失败只计一次，成功或错误变化中断连续失败，最后一轮只生成报告。"""
+
+    from teamwork_review_agents.codex_model_client import CodexResponsesClient
+
+    case = diagnosis_case
+    case.config.runtime.managed_sandbox.enabled = False
+    case.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds = limit
+    case.executor = AgentExecutor(case.config, case.store)
+    payloads = []
+
+    async def respond(_self, payload, **_kwargs):
+        """用非法页码、非法页长和正常查询模拟真实的工具结果。"""
+
+        index = len(payloads)
+        payloads.append(payload)
+        if index < len(rounds):
+            calls = [{
+                "type": "function_call", "call_id": f"call-{index}-{i}", "name": "read_ci_log",
+                "arguments": json.dumps({"limit": value} if value == 101 else {"offset": value}),
+            } for i, value in enumerate(rounds[index])]
+            return {"id": f"resp-{index}", "output": calls}
+        return {"id": "final", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "## 失败原因\n部分证据缺失，具体原因待验证。"},
+        ]}]}
+
+    monkeypatch.setattr(CodexResponsesClient, "create_response", respond)
+    assert await diagnose(case)
+    record = case.store.get_preflight_diagnosis(case.result.run_id)
+    assert record["status"] == "completed", record
+    assert "证据缺失" in record["report"]
+    assert [payload["tool_choice"] for payload in payloads] == ["auto"] * len(rounds) + ["none"]
+    assert payloads[-1]["parallel_tool_calls"] is False
+    assert reason in payloads[-1]["instructions"]
+    assert case.store.get_preflight_run(case.result.run_id)["status"] == "failure"
+
+
+async def test_diagnosis_rejects_calls_during_report(diagnosis_case, monkeypatch, mock_codex_client_version):
+    """即使上游忽略禁用工具的要求，最后一轮也不会再执行工具或追加轮次。"""
+
+    from teamwork_review_agents.codex_model_client import CodexResponsesClient
+    from teamwork_review_agents.model_tools import ModelToolExecutor
+
+    case = diagnosis_case
+    case.config.runtime.managed_sandbox.enabled = False
+    case.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds = 1
+    case.executor = AgentExecutor(case.config, case.store)
+    respond = AsyncMock(return_value={"id": "resp", "output": [{
+        "type": "function_call", "call_id": "call", "name": "read_ci_log", "arguments": "{}",
+    }]})
+    execute = AsyncMock()
+    monkeypatch.setattr(CodexResponsesClient, "create_response", respond)
+    monkeypatch.setattr(ModelToolExecutor, "execute", execute)
+    assert await diagnose(case)
+    record = case.store.get_preflight_diagnosis(case.result.run_id)
+    assert record["status"] == "failed" and "已禁用工具" in record["error"]
+    respond.assert_awaited_once()
+    execute.assert_not_awaited()
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])
