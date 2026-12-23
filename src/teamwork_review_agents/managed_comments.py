@@ -364,6 +364,7 @@ class ManagedCommentService:
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
+            retrying = False
             if preflight_run_id is not None:
                 # 在同一评论锁内核对，避免成功清理后迟到的诊断重建旧失败评论。
                 latest = await asyncio.to_thread(self.store.latest_preflight_run_id, repository_id, number)
@@ -382,6 +383,7 @@ class ManagedCommentService:
                     environment = resolve_repository_process_environment(self.config, repository, preflight_run_id)
                     token = resolve_provider_token(self.config, self.config.providers[repository.provider], repository)
                     diagnosis = current_run.get("diagnosis") or {}
+                    retrying = diagnosis.get("attempt", 1) > 1
                     upload = current_run.get("log_upload") or {}
                     github = self.config.providers[repository.provider].kind == "github"
                     normalized_body = build_failure_comment_body(
@@ -403,6 +405,13 @@ class ManagedCommentService:
                 namespace=namespace,
                 slot=slot,
             )
+            # 手动诊断只补写原失败评论，过期、已清理或被用户删除的评论都不再创建。
+            if retrying and (
+                not update_existing or not records
+                or records[-1]["source_generation"] != source_generation
+                or records[-1]["source_head_sha"] != source_head_sha
+            ):
+                return {"action": "obsolete", "comment_id": None, "source_generation": source_generation}
             if records and not replace_existing and not update_existing:
                 current = records[-1]
                 return {
@@ -431,6 +440,8 @@ class ManagedCommentService:
                             source_head_sha=source_head_sha, content_hash=stable_hash(normalized_body),
                         )
                         return {"action": "updated", "comment_id": comment_id, "source_generation": source_generation}
+                    if retrying:
+                        return {"action": "obsolete", "comment_id": None, "source_generation": source_generation}
                 for record in records:
                     await remote.delete_change_request_comment(
                         repository,

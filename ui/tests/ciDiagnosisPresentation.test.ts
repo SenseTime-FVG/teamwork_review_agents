@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "../src/ciDiagnosisPresentation.ts";
+import { canRetryDiagnosis, diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "../src/ciDiagnosisPresentation.ts";
 import type { PreflightRunDetail } from "../src/types.ts";
 
 // 仅构造此逻辑读取的字段，覆盖 CI 与诊断跨阶段的刷新边界。
@@ -11,6 +11,16 @@ function detail(status: string, diagnosis?: string, processing = false): Preflig
     linked_events: [{ status: processing ? "processing" : "completed" }],
   } as PreflightRunDetail;
 }
+
+test("只给诊断失败、超时或取消的失败 CI 提供重试入口", () => {
+  for (const status of ["failed", "timed_out", "cancelled"] as const) {
+    for (const ci of ["failure", "timed_out", "error"]) assert.equal(canRetryDiagnosis(ci, status), true);
+    for (const ci of ["success", "running", "cancelled"]) assert.equal(canRetryDiagnosis(ci, status), false);
+  }
+  for (const status of [undefined, null, "queued", "running", "completed", "skipped"] as const) {
+    assert.equal(canRetryDiagnosis("failure", status), false);
+  }
+});
 
 test("CI 结束后等待诊断占位、模型执行和评论写回时继续刷新", () => {
   assert.equal(shouldRefreshPreflight(detail("running")), true);

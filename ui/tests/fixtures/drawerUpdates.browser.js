@@ -6,6 +6,7 @@ async (page) => {
   let version = original;
   let releases = 0;
   const writes = [];
+  const retries = [];
   const check = (ok, message) => { if (!ok) throw new Error(message); };
   const change = {
     snapshot_key: "demo-42", repository_id: "demo", number: 42, state: "opened", title: "仅用于渲染的标题",
@@ -60,10 +61,30 @@ async (page) => {
     "/api/runs/root/logs": logs, "/api/runs/child/logs": logs,
     "/api/preflight-runs": [ci], "/api/preflight-runs/ci": ci,
   };
+  // 重试只允许提交老 CI 的诊断序号，两层详情都使用同一份模拟状态。
+  const oldCheck = responses["/api/events/evt"].preflights[1];
+  oldCheck.diagnosis_attempt = 1;
+  const oldCI = { ...ci, run_id: "old-ci", diagnosis_history: [] };
+  responses["/api/preflight-runs/old-ci"] = oldCI;
+  const setDiagnosis = (status, error = null) => {
+    oldCheck.diagnosis_status = status;
+    oldCheck.diagnosis_error = error;
+    oldCI.diagnosis = { status, agent_name: "reviewer", agent_run_id: "child", error,
+      report: status === "completed" ? "重试报告" : "", attempt: oldCheck.diagnosis_attempt };
+  };
   await page.addInitScript(() => { window.__savedPosition = history.state?.teamworkUpdate; });
   await page.route("**/api/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && path === "/api/preflight-runs/old-ci/diagnosis/retry") {
+      const { attempt } = request.postDataJSON();
+      retries.push(attempt);
+      if (attempt !== oldCheck.diagnosis_attempt) return route.fulfill({ status: 409, json: { detail: "重复请求" } });
+      oldCI.diagnosis_history.unshift(oldCI.diagnosis);
+      oldCheck.diagnosis_attempt++;
+      setDiagnosis("running");
+      return route.fulfill({ status: 202, json: { accepted: true, attempt: oldCheck.diagnosis_attempt } });
+    }
     if (request.method() !== "GET") { writes.push(path); return route.abort(); }
     if (path.endsWith("/stream")) return route.fulfill({ contentType: "text/event-stream", body: "event: end\ndata: {}\n\n" });
     if (path === "/api/status") return route.fulfill({ json: {
@@ -133,8 +154,7 @@ async (page) => {
       last.finished_at);
     check(await total.innerText() === "17 分 14.76 秒", "未按最晚子运行结束时间停表");
     const reused = responses["/api/events/evt"].preflights[1];
-    reused.diagnosis_status = "failed";
-    reused.diagnosis_error = "诊断达到轮数上限";
+    setDiagnosis("failed", "诊断达到轮数上限");
     const failed = cards.nth(1).getByText("诊断失败");
     await failed.waitFor();
     check(await failed.getAttribute("title") === reused.diagnosis_error, "缺少诊断失败原因");
@@ -149,6 +169,25 @@ async (page) => {
     check(await cards.evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)), "窄屏卡片溢出");
     check(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "窄屏事件总耗时溢出");
     await page.setViewportSize({ width: 1280, height: 580 });
+    // 从事件重试后不应误开抽屉，随后从详情再次重试，两个入口都应停止展示旧错误。
+    const retry = dialogs.last().getByRole("button", { name: "重新诊断" });
+    await retry.click();
+    await cards.nth(1).getByText("正在诊断").waitFor();
+    check(await dialogs.count() === 2 && await retry.count() === 0, "重试误开详情或仍可重复提交");
+    setDiagnosis("timed_out", "本轮诊断超时");
+    await cards.nth(1).getByText("诊断超时").click();
+    await retry.click();
+    await dialogs.last().getByText("正在诊断").waitFor();
+    setDiagnosis("completed");
+    await dialogs.last().getByText("重试报告").waitFor();
+    const history = dialogs.last().locator(".diagnosis-history");
+    await history.locator("summary").click();
+    check(await history.getByRole("button", { name: "查看诊断运行" }).count() === 2, "历史运行入口丢失");
+    check(await history.getByText("诊断达到轮数上限").isVisible(), "历史错误丢失");
+    await close();
+    await cards.nth(1).getByText("报告已生成").waitFor();
+    check(retries.join(",") === "1,2" && await retry.count() === 0, "诊断序号或终态错误");
+    check(await total.innerText() === "17 分 14.76 秒", "重新诊断影响原事件耗时");
     // 点击诊断标签仍进入同一次 CI 的详情。
     await cards.first().getByText("报告已生成").click();
     await dialogs.last().getByText("模拟诊断").waitFor();
