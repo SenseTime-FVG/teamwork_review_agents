@@ -13,6 +13,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
+from .agent_reads import ordered_tools, repository_reader
 from .agent_home import TemporaryAgentHome, cleanup_stale_agent_homes_once
 from .codex_executable import CodexRuntimeError
 from .codex_model_client import (
@@ -917,6 +918,14 @@ class CodexModelRunner:
             invoke_agent_callback=self.invoke_agent_callback,
             codex_runtime_directory=codex_runtime_directory,
         )
+        if context is not None and context.preflight_run_id is None:
+            tools = [*tools, repository_reader()]
+            if tool_executor.can_read_platform():
+                tools.append({
+                    "type": "function", "name": "read_review_status",
+                    "description": "只读本轮 PR/MR 的最新状态、描述和源提交 CI 概况，不能代替最终门禁校验。",
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                })
         tool_results = ToolResultStore(
             codex_runtime_directory, redactor,
             diagnosis=context is not None and context.preflight_run_id is not None,
@@ -1080,6 +1089,8 @@ class CodexModelRunner:
                 "request_round": request_round,
             }))
 
+        # 不支持并行参数的候选只在本次运行中降级，不影响其他候选。
+        serial_candidates: set[tuple[str, str]] = set()
         for round_index in range(max_tool_rounds):
             check_stop()
             request_round = round_index + 1
@@ -1130,7 +1141,10 @@ class CodexModelRunner:
                     "input": conversation.history(),
                     "tools": tools,
                     "tool_choice": "auto",
-                    "parallel_tool_calls": False,
+                    "parallel_tool_calls": bool(
+                        current_selection and current_selection.provider.driver in {"openai_responses", "codex_cli"}
+                        and (current_selection.provider_id, model) not in serial_candidates
+                    ),
                     "stream": True,
                     "store": False,
                 }
@@ -1212,6 +1226,12 @@ class CodexModelRunner:
                         failure_payload.update({**exc.details, "error_code": exc.error_code})
                     attempts.append(failure_payload)
                     await emit("system", "model.attempt_failed", failure_payload)
+                    if (request_phase == "inference" and failed_selection and payload["parallel_tool_calls"]
+                            and isinstance(exc, (ModelProviderRequestError, CodexUpstreamError))
+                            and exc.status_code in {400, 422} and "parallel_tool_calls" in str(exc).lower()
+                            and not quota_exhausted and not exc.context_length_exceeded):
+                        serial_candidates.add((failed_selection.provider_id, model))
+                        continue
                     if quota_exhausted and failed_selection is not None:
                         exhausted_models.add((failed_selection.provider_id, failed_selection.model))
                         await emit("system", "model.quota_exhausted", {
@@ -1353,13 +1373,19 @@ class CodexModelRunner:
                     events=events,
                 )
 
-            for call_index, call in enumerate(calls):
+            # 先校验全部调用标识和参数，避免已执行写操作后才发现配对无效。
+            call_ids = [str(call.get("call_id") or call.get("id") or "") for call in calls]
+            if not all(call_ids) or len(set(call_ids)) != len(calls) or any(not call.get("name") for call in calls):
+                raise RuntimeError("工具调用缺少名称、调用编号或编号重复")
+            parsed = {key: _function_arguments(call.get("arguments")) for key, call in zip(call_ids, calls)}
+
+            async def execute_one(call: dict[str, Any]) -> tuple[str, str]:
+                """每个并发任务拥有独立调用上下文，结束日志按实际完成时刻记录。"""
+
                 check_stop()
                 name = str(call.get("name") or "")
                 call_id = str(call.get("call_id") or call.get("id") or "")
-                if not name or not call_id:
-                    raise RuntimeError("Codex 函数调用缺少 name 或 call_id")
-                arguments = _function_arguments(call.get("arguments"))
+                arguments = parsed[call_id]
                 started_item = _tool_log_item(
                     name,
                     arguments,
@@ -1439,6 +1465,10 @@ class CodexModelRunner:
                         redactor.data({"type": "item.completed", **completed_event})
                     )
                 await emit("stdout", "item.completed", completed_event)
+                return call_id, output_text
+
+            async for call_index, call_id, output_text in ordered_tools(calls, execute_one):
+                check_stop()
                 # 工具结果也要为完整对话 fork 留出位置；大结果继续保存在可补读文件中。
                 result_shell = {"type": "function_call_output", "call_id": call_id, "output": ""}
                 result_request = {
@@ -1691,6 +1721,8 @@ def _instructions(
             "execute_command 用于检查和运行命令；apply_patch 只接受标准 unified diff；"
             "invoke_agent 只能调用配置白名单中的 sub-agent。"
         ),
+        "互不依赖的只读取证应在同一轮发起，最多四个并行。优先使用可用的结构化只读工具；"
+        "依赖前一步结果的操作须等得到证据再决定，写入与发布逐步执行。",
         "完成前应验证实际改动，并在最终消息中明确结果、验证和阻断项。",
     ]
     if personality and personality != "none":

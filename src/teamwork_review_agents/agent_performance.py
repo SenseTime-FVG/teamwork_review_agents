@@ -38,6 +38,7 @@ def agent_performance(connection: sqlite3.Connection, run: sqlite3.Row) -> dict[
     latest = None
     peak = None
     tool_calls = 0
+    active_tools = 0
     requests = {"inference": 0, "compaction": 0}
 
     def switch(phase: str, at: float) -> None:
@@ -83,9 +84,13 @@ def agent_performance(connection: sqlite3.Connection, run: sqlite3.Row) -> dict[
                 peak = max(peak or 0, tokens / window)
         elif kind == "item.started":
             tool_calls += 1
+            active_tools += 1
             switch("tools", at)
         elif kind == "item.completed" and current == "tools":
-            switch("other", at)
+            # 同一批的重叠时间只计算一次，最后一个工具返回后才结束该阶段。
+            active_tools -= 1
+            if not active_tools:
+                switch("other", at)
     if not seconds:
         # 日志过期时不把整段耗时误报为排队。
         return None
