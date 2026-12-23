@@ -416,6 +416,7 @@ async def test_report_and_attachment_updates_preserve_each_other(delivery_case, 
     assert "诊断结论：测试断言错误" in body
     assert "仅有界末尾摘要" in body
     assert "<summary>✅ CI 失败诊断报告</summary>" in body
+    assert body.count("<summary>📋 复制诊断报告（Markdown）</summary>") == 1
 
 
 def test_legacy_log_fallback_is_explicit_and_attachment_survives_diagnosis(upload_case):

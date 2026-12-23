@@ -569,6 +569,7 @@ async def test_github_diagnosis_and_log_keep_each_others_content(github_logs, di
     report = case.comments[url.rsplit("-", 1)[-1]]
     assert "诊断结论：业务断言失败" in report
     assert "<summary>✅ CI 失败诊断报告</summary>" in report
+    assert report.count("<summary>📋 复制诊断报告（Markdown）</summary>") == 1
     assert "失败末尾输出" in report
     assert "/artifacts/1" in report and case.created == ["1"]
 
