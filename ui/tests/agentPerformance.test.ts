@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPhases, agentTimingLive, agentTotalDuration, contextUsage } from "../src/agentPerformance.ts";
+import { agentPhases, agentTimingLive, agentTotalDuration, contextUsage, eventDuration, eventTimingLive } from "../src/agentPerformance.ts";
 import type { AgentPerformance } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -57,6 +57,30 @@ test("分钟和小时边界按百分之一秒进位", () => {
   assert.equal(agentTotalDuration({ ...run, finished_at: 59.999 }, 100), "1 分 0 秒");
   assert.equal(agentTotalDuration({ ...run, finished_at: 3599.999 }, 4000), "1 小时 0 分 0 秒");
   assert.equal(agentTotalDuration({ ...run, finished_at: 3661.25 }, 4000), "1 小时 1 分 1.25 秒");
+});
+
+// 等待调度的 Agent 可能已有入队时间，不能把它当作正在执行。
+test("事件卡片跳过排队、缺少起止时间和等待空间的记录", () => {
+  for (const run of [
+    { status: "queued", started_at: 10 }, { status: "waiting_for_space", started_at: 10 },
+    { status: "running" }, { status: "completed", started_at: 10 }, { status: "failure", finished_at: 20 },
+  ]) {
+    assert.equal(eventTimingLive(run), false);
+    assert.equal(eventDuration(run, 100), "—");
+  }
+});
+
+test("事件耗时按整秒递增，结束后固定并使用原运行时间", () => {
+  const run = { status: "running", started_at: 10 };
+  assert.equal(eventTimingLive({ ...run, status: "preparing" }), true);
+  assert.equal(eventDuration(run, 69.9), "59 秒");
+  assert.equal(eventDuration(run, 70.9), "1 分 0 秒");
+  const ended = { ...run, finished_at: 455.46 };
+  assert.equal(eventTimingLive(ended), false);
+  assert.equal(eventDuration(ended, 500), "7 分 25 秒");
+  const reused = { ...ended, status: "success", reused: 1, linked_at: 900 };
+  assert.equal(eventDuration(reused, 1100), "7 分 25 秒");
+  assert.equal(eventDuration({ ...ended, finished_at: 10.4 }, 2000), "< 1 秒");
 });
 
 test("单轮实测和峰值分开，历史数据缺失时不显示利用率", () => {

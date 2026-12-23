@@ -15,7 +15,7 @@ import {
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
 import { agentTimingLive } from "./agentPerformance";
-import { AgentElapsed, AgentTiming } from "./AgentTiming";
+import { AgentElapsed, AgentTiming, EventElapsed } from "./AgentTiming";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
@@ -8818,7 +8818,8 @@ function EventAgentProgress({ event }: { event: EventRecord }) {
   );
 }
 
-type EventAgentTreeRow = {
+// 将各层运行自身的时间传给卡片，包括找不到父节点的历史记录。
+type EventAgentTreeRow = Pick<EventDispatchDetail, "started_at" | "finished_at"> & {
   key: string;
   agentName: string;
   description: string;
@@ -8851,6 +8852,8 @@ function buildEventAgentTreeRows(
         description: `sub-agent · 由 ${parentAgentName} 触发`,
         runId: child.run_id,
         status: child.run_status,
+        started_at: child.started_at,
+        finished_at: child.finished_at,
         depth: depth + 1,
       });
       appendChildren(child.run_id, child.agent_name, depth + 1);
@@ -8865,6 +8868,8 @@ function buildEventAgentTreeRows(
       description: `根 Agent · 规则 ${dispatch.rule_name}`,
       runId: dispatch.run_id,
       status: dispatch.run_status ?? "queued",
+      started_at: dispatch.started_at,
+      finished_at: dispatch.finished_at,
       depth: 0,
     });
     if (dispatch.run_id) appendChildren(dispatch.run_id, dispatch.agent_name, 0);
@@ -8879,6 +8884,8 @@ function buildEventAgentTreeRows(
       description: run.parent_run_id ? "sub-agent · 父运行未找到" : "根 Agent",
       runId: run.run_id,
       status: run.run_status,
+      started_at: run.started_at,
+      finished_at: run.finished_at,
       depth: run.parent_run_id ? 1 : 0,
     });
   }
@@ -8963,7 +8970,7 @@ function preflightStepStatusClass(status: string): string {
 
 function eventDetailNeedsRefresh(detail: EventDetailRecord): boolean {
   if (["pending", "processing", "waiting_for_space"].includes(detail.status)) return true;
-  if (detail.preflights.some((preflight) => preflight.status === "running")) return true;
+  if (detail.preflights?.some((preflight) => preflight.status === "running") || detail.preflight?.status === "running") return true;
   if (detail.agent_queued_count + detail.agent_preparing_count + detail.agent_running_count > 0) return true;
   if (detail.dispatches.some((dispatch) => ["queued", "preparing", "running"].includes(dispatch.run_status ?? ""))) return true;
   return (detail.agent_runs ?? []).some((run) => ["queued", "preparing", "running"].includes(run.run_status));
@@ -9455,11 +9462,12 @@ function EventDetailDrawer(props: {
                 ) : (
                   <div className="event-dispatch-list">
                     {preflights.map((preflight) => (
-                      <button type="button" className="event-record-card" key={preflight.run_id} onClick={() => onOpenPreflight(preflight.run_id)}>
+                      <button type="button" className="event-record-card event-execution-card" key={preflight.run_id} onClick={() => onOpenPreflight(preflight.run_id)}>
                         <span>
                           <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
                           <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
                         </span>
+                        <EventElapsed run={preflight} active={active} reused={!!preflight.reused} />
                         <span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>
                         <span className="run-row-arrow" aria-hidden="true">›</span>
                       </button>
@@ -9481,13 +9489,13 @@ function EventDetailDrawer(props: {
                       return (
                       <button
                         type="button"
-                        className={`event-record-card${run.depth > 0 ? " event-record-card-sub-agent" : ""}`}
+                        className={`event-record-card event-execution-card${run.depth > 0 ? " event-record-card-sub-agent" : ""}`}
                         key={run.key}
                         disabled={!run.runId}
-                        style={{ marginLeft: indent, width: `calc(100% - ${indent}px)` }}
                         onClick={() => { if (run.runId) onOpenAgent(run.runId); }}
                       >
-                        <span><strong>{run.depth > 0 ? "↳ " : ""}{run.agentName}</strong><small>{run.description}</small></span>
+                        <span style={{ paddingLeft: indent }}><strong>{run.depth > 0 ? "↳ " : ""}{run.agentName}</strong><small>{run.description}</small></span>
+                        <EventElapsed run={run} active={active} />
                         <StatusPill value={run.status} />
                         <span className="run-row-arrow" aria-hidden="true">›</span>
                       </button>
@@ -9942,7 +9950,8 @@ function AgentRunDetailDrawer(props: {
   const [error, setError] = useState("");
   const [cancelling, setCancelling] = useState(false);
   const [cancelConfirmationOpen, setCancelConfirmationOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = usePageLocation<RunDrawerTab>(`agentTab:${drawerKey}`, "messages");
+  // 新打开的运行先展示详情，自动更新时优先恢复用户正在阅读的页签。
+  const [drawerTab, setDrawerTab] = usePageLocation<RunDrawerTab>(`agentTab:${drawerKey}`, "context");
   const [childRunId, setChildRunId] = usePageLocation<string | null>(`child:${drawerKey}`, null);
   const drawer = useDrawerPosition(`agent:${drawerKey}`, !!detail);
   const visibleMessageCount = useMemo(() => presentRunLogs(logs).length, [logs]);
@@ -9980,7 +9989,8 @@ function AgentRunDetailDrawer(props: {
       }
       if (!controller.signal.aborted) timer = window.setTimeout(refreshTiming, 5000);
     }
-    void refreshTiming();
+    // 默认页签打开时已经拿到首份详情，等下个采样周期再请求。
+    timer = window.setTimeout(refreshTiming, 5000);
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [selectedId, watchTiming]);
 
@@ -10095,9 +10105,9 @@ function AgentRunDetailDrawer(props: {
               </div>
             </header>
             <nav className="run-drawer-tabs" aria-label="运行详情分类">
-              <button className={drawerTab === "messages" ? "active" : ""} onClick={() => setDrawerTab("messages")}>消息 <span>{visibleMessageCount}</span></button>
-              <button className={drawerTab === "result" ? "active" : ""} onClick={() => setDrawerTab("result")}>最终结果</button>
               <button className={drawerTab === "context" ? "active" : ""} onClick={() => setDrawerTab("context")}>运行详情</button>
+              <button className={drawerTab === "result" ? "active" : ""} onClick={() => setDrawerTab("result")}>最终结果</button>
+              <button className={drawerTab === "messages" ? "active" : ""} onClick={() => setDrawerTab("messages")}>消息 <span>{visibleMessageCount}</span></button>
             </nav>
             <div className="run-drawer-body">
               {error && <div className="alert error">{error}</div>}

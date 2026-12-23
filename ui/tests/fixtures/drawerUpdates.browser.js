@@ -37,7 +37,23 @@ async (page) => {
     "/api/config": { revision: "test", document: { repositories: [], providers: {}, agents: {}, rules: [], scheduled_rules: [] } },
     "/api/options": {events: []}, "/api/codex/runtime-options": { models: [], inherited_model: {}, inherited_settings: {} },
     "/api/change-request-detail": { ...change, events: [event] },
-    "/api/events/evt": { ...event, dispatches: [{ ...run, rule_name: "test", run_status: "completed" }] },
+    // 覆盖新执行、复用、尚未开始、嵌套子任务和没有父节点的运行。
+    "/api/events/evt": {
+      ...event,
+      preflights: [
+        { ...ci, finished_at: 588, reused: 0 },
+        { ...ci, run_id: "old-ci", finished_at: 85, reused: 1, linked_at: 1000 },
+      ],
+      dispatches: [
+        { ...run, rule_name: "test", run_status: "completed", finished_at: 455.46 },
+        { agent_name: "pending", rule_name: "wait", run_status: "queued" },
+      ],
+      agent_runs: [
+        { ...child, run_status: "completed", finished_at: 146 },
+        { ...child, run_id: "orphan", agent_name: "orphan", parent_run_id: "missing",
+          run_status: "running", started_at: Date.now() / 1000 - 120, finished_at: null },
+      ],
+    },
     "/api/runs": [run], "/api/runs/root": { ...run, status: "running", finished_at: null, children: [child] }, "/api/runs/child": child,
     "/api/runs/root/logs": logs, "/api/runs/child/logs": logs,
     "/api/preflight-runs": [ci], "/api/preflight-runs/ci": ci,
@@ -78,14 +94,34 @@ async (page) => {
   const dialogs = page.locator("aside[data-update-drawer]");
   const agents = page.locator(".layered-detail-drawer");
   const close = async () => dialogs.last().locator(".run-drawer-close").click();
+  // 主运行、子运行和诊断入口都应默认展示详情，消息角标仍在最后一项。
+  const checkTabs = async agent => {
+    await agent.locator(".agent-timing-total").waitFor();
+    const tabs = await agent.locator(".run-drawer-tabs button").allTextContents();
+    check(tabs.length === 3 && tabs[0] === "运行详情" && tabs[1] === "最终结果" && /^消息\s*[1-9]/.test(tabs[2]), "页签顺序或角标错误 " + tabs);
+  };
   try {
     await page.setViewportSize({ width: 1280, height: 580 });
     await page.reload();
     await page.locator(".overview-detail-row").filter({hasText: change.title}).first().click();
     await dialogs.last().locator(".event-record-card").first().click();
-    await dialogs.last().locator(".event-record-card").filter({hasText:"reviewer"}).click();
-    await agents.first().getByRole("button", {name:"运行详情", exact:true}).click();
+    const cards = page.locator(".event-execution-card");
+    await cards.nth(5).waitFor();
+    const elapsed = cards.locator(".event-elapsed strong");
+    const durations = await elapsed.allTextContents();
+    // 运行树中子 Agent 紧跟父节点，随后才是下一条尚未调度的根任务。
+    check(durations.slice(0, 5).join(",") === "9 分 38 秒,1 分 15 秒,7 分 25 秒,2 分 16 秒,—", "卡片耗时错误 " + durations);
+    check(await cards.nth(1).getByText("原始耗时").isVisible(), "复用 CI 缺少标记");
+    await page.waitForFunction(before => document.querySelectorAll(".event-elapsed strong")[5]?.textContent !== before, durations[5]);
+    const columns = await cards.locator(".event-elapsed").evaluateAll(nodes => nodes.map(el => el.getBoundingClientRect().left));
+    check(Math.max(...columns) - Math.min(...columns) < 1, "耗时列未对齐");
+    await page.setViewportSize({ width: 360, height: 580 });
+    check(await cards.evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)), "窄屏卡片溢出");
+    await page.setViewportSize({ width: 1280, height: 580 });
+    await cards.nth(2).click();
+    await checkTabs(agents.first());
     await agents.first().locator(".children-list button").click();
+    await checkTabs(agents.last());
     await agents.last().getByRole("button", {name:"最终结果"}).click();
     await agents.last().getByText("模拟运行结果").waitFor();
     const bodies = dialogs.locator(".run-drawer-body");
@@ -96,11 +132,11 @@ async (page) => {
     await agents.last().getByText("模拟运行结果").waitFor();
     await agents.first().locator(".children-list button").waitFor();
     await dialogs.first().locator(".event-record-card").waitFor();
-    await dialogs.nth(1).locator(".event-record-card").waitFor();
+    await dialogs.nth(1).locator(".event-record-card").first().waitFor();
     const after = await bodies.evaluateAll(nodes => nodes.map(el => el.scrollTop));
     check(JSON.stringify(after) === JSON.stringify(offsets), "嵌套位置不一致 " + offsets + " → " + after);
     await close();
-    await agents.first().locator(".run-drawer-tabs button").first().click();
+    await agents.first().getByRole("button", { name: /^消息/ }).click();
     const messages = agents.first().locator(".run-message-viewport");
     await messages.locator("article").first().waitFor();
     await scroll(messages, 150);
@@ -113,13 +149,15 @@ async (page) => {
     const output = page.locator(".preflight-live-output");
     await scroll(output, 230);
     await page.getByRole("button", {name:"查看诊断运行"}).click();
-    await agents.getByRole("button", {name:"运行详情", exact:true}).click();
+    await checkTabs(agents);
     await publish();
     await agents.locator(".agent-timing-total").waitFor();
     await output.waitFor();
     check(await top(output) === 230, "CI 阅读位置丢失");
     await close(); await close();
     await page.locator(".run-row").filter({hasText:"reviewer"}).click();
+    await checkTabs(agents);
+    await agents.getByRole("button", { name: /^消息/ }).click();
     await messages.locator("article").first().waitFor();
     await publish();
     await messages.locator("article").first().waitFor();

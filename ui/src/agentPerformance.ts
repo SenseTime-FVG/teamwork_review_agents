@@ -1,6 +1,8 @@
 import type { AgentPerformance, RunSummary } from "./types";
 
 type Attempt = Pick<RunSummary, "started_at" | "finished_at" | "status">;
+// 事件可能只有调度记录，关联的运行尚未创建。
+export type EventTiming = { status: string; started_at?: number | null; finished_at?: number | null };
 
 // 先转换成百分之一秒再进位，避免在分钟边界显示 60.00 秒。
 function durationLabel(seconds: number) {
@@ -25,6 +27,20 @@ export function agentTotalDuration(run: Attempt, now: number) {
   if (run.started_at == null) return "—";
   if (run.finished_at != null) return durationLabel(run.finished_at - run.started_at);
   return agentTimingLive(run) ? durationLabel(Math.floor(now - run.started_at)) : "—";
+}
+
+// Agent 入队时就写入开始时间，事件卡片等到实际准备或执行时才显示计时。
+export function eventTimingLive(run: EventTiming) {
+  return run.started_at != null && run.finished_at == null && (run.status === "preparing" || run.status === "running");
+}
+
+// 列表按整秒显示，复用 CI 也只读取原运行的起止时间。
+export function eventDuration(run: EventTiming, now: number) {
+  const end = run.finished_at ?? (eventTimingLive(run) ? now : null);
+  if (run.started_at == null || end == null) return "—";
+  const seconds = end - run.started_at;
+  if (run.finished_at != null && seconds > 0 && seconds < 1) return "< 1 秒";
+  return durationLabel(Math.floor(seconds));
 }
 
 // 只显示实际记录到的阶段，按执行顺序排列。模型排队时间不重复计入推理。
