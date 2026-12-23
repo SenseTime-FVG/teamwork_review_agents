@@ -143,6 +143,7 @@ teamwork-review-agents run -c C:\path\to\config.yaml
 - dry-run 生成的待处理事件会在后续普通运行中继续处理。
 - GitHub Timeline 可恢复部分扫描间隔内的离散动作；GitLab 主要依赖快照差异。
 - `deduplicate_per_scan: true` 只合并同轮 Agent 调度，不删除原始事件。
+- `deduplicate_per_scan: across_scans` 会合并同一 MR / PR 的排队事件，并在 CI 通过后复查。若显示“CI 通过 · 审核已去重”，可在事件详情查看跳过的规则及保留的 CI 记录。
 
 管理界面中的“已扫描 PR / MR”来自快照，“变化事件”来自状态变化，两者不是同一个计数。
 

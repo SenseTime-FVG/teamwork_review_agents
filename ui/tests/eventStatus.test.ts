@@ -38,6 +38,14 @@ test("CI 未通过等终态仍展示真实门禁结论", () => {
   assert.equal(eventStatusPresentation(record({ status: "unmatched" })).label, "未触发");
 });
 
+test("CI 通过后全部跳过时标注去重，部分规则已执行时保留已处理", () => {
+  const event = record({ status: "completed", preflight_status: "success", trigger_count: 0,
+    post_ci_skipped_rules: ["review"] });
+  assert.equal(eventStatusPresentation(event).label, "CI 通过 · 审核已去重");
+  assert.equal(eventStatusPresentation({ ...event, trigger_count: 1 }).label, "已处理");
+  assert.equal(eventStatusPresentation({ ...event, post_ci_skipped_rules: [] }).label, "已结束");
+});
+
 test("状态回写失败和旧记录原因保持可见", () => {
   const failure = eventStatusPresentation(record({ error: "GitHub 状态回写失败" }));
   assert.equal(failure.label, "状态回写失败");
