@@ -23,7 +23,7 @@ import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, wo
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { UpdateGuard, useBrowserUpdates, useUpdateGuard } from "./browserUpdates";
-import { usePageLocation, useRestorePosition } from "./browserNavigation";
+import { followsLogEnd, useDrawerPosition, usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
@@ -1997,6 +1997,10 @@ function AgentActionConfirmationDialog(props: {
   );
 }
 
+// 刚点击时可使用完整列表行预览。版本更新后仅凭标识重新读取详情。
+type ChangeSelection = ChangeRequestRecord | Pick<ChangeRequestRecord, "repository_id" | "number" | "snapshot_key">;
+type EventSelection = EventRecord | Pick<EventRecord, "event_id">;
+
 function Overview(props: {
   status: RuntimeStatus;
   overviewStatus: RuntimeStatus | null;
@@ -2039,12 +2043,9 @@ function Overview(props: {
   onChangeRequestPageChange: (page: number) => void;
   onEventPageChange: (page: number) => void;
 }) {
-  const [selectedChangeRequest, setSelectedChangeRequest] = useState<ChangeRequestRecord | null>(null);
-  const [selectedEvent, setSelectedEvent] = useState<EventRecord | null>(null);
-  const [selectedExecution, setSelectedExecution] = useState<{
-    kind: "agent" | "preflight";
-    id: string;
-  } | null>(null);
+  const [selectedChangeRequest, setSelectedChangeRequest] = usePageLocation<ChangeSelection | null>("change", null);
+  const [selectedEvent, setSelectedEvent] = usePageLocation<EventSelection | null>("event", null);
+  const [selectedExecution, setSelectedExecution] = usePageLocation<ExecutionSelection | null>("execution", null);
   const overviewStatus = props.overviewStatus;
   const health = runtimeHealth(props.status);
   const stats = overviewStatus?.stats ?? EMPTY_STATUS.stats;
@@ -2491,6 +2492,7 @@ function Overview(props: {
       />
       {selectedExecution?.kind === "agent" && (
         <AgentRunDetailDrawer
+          key={selectedExecution.id}
           initialRunId={selectedExecution.id}
           depth={(selectedChangeRequest ? 1 : 0) + (selectedEvent ? 1 : 0)}
           onClose={() => setSelectedExecution(null)}
@@ -2499,6 +2501,7 @@ function Overview(props: {
       )}
       {selectedExecution?.kind === "preflight" && (
         <PreflightRunDetailDrawer
+          key={selectedExecution.id}
           runId={selectedExecution.id}
           depth={(selectedChangeRequest ? 1 : 0) + (selectedEvent ? 1 : 0)}
           onClose={() => setSelectedExecution(null)}
@@ -2806,6 +2809,7 @@ function ModelProvidersEditor(props: {
   const activeId = editing ? draftId : selectedId ?? "";
   const selected = activeDocument.model_providers[activeId];
   const original = selectedId ? props.document.model_providers[selectedId] : undefined;
+  const drawer = useDrawerPosition(`provider:${selectedId}`, !!snapshot);
   useUpdateGuard(editing || !!keyInput || !!pendingAction, busy || modelDiscoveryBusy);
   useLayoutEffect(() => {
     if (!editing && selectedId && !original) setSelectedId(null);
@@ -3286,6 +3290,7 @@ function ModelProvidersEditor(props: {
             onClick={closeDetail}
           />
           <aside
+            {...drawer.attributes}
             className="run-drawer provider-detail-drawer"
             role="dialog"
             aria-modal="true"
@@ -4764,11 +4769,12 @@ function RepositoryGitDetailDrawer(props: {
   onClose: () => void;
   onOpenRun: (runId: string) => void;
 }) {
+  const drawer = useDrawerPosition(`git:${props.repositoryId}`, !!props.detail);
   if (!props.repositoryId) return null;
   return (
     <div className="run-drawer-layer">
       <button className="run-drawer-backdrop" aria-label="关闭 Git 操作详情" onClick={props.onClose} />
-      <aside className="run-drawer git-detail-drawer" role="dialog" aria-modal="true" aria-label="Git 操作详情">
+      <aside {...drawer.attributes} className="run-drawer git-detail-drawer" role="dialog" aria-modal="true" aria-label="Git 操作详情">
         <header className="run-drawer-head">
           <div>
             <span className="eyebrow">REPOSITORY GIT</span>
@@ -4853,7 +4859,7 @@ function RepositoryWorkspaceManager(props: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [workingId, setWorkingId] = useState("");
-  const [detailRepositoryId, setDetailRepositoryId] = useState<string | null>(null);
+  const [detailRepositoryId, setDetailRepositoryId] = usePageLocation<string | null>("repositoryGit", null);
   const [gitDetail, setGitDetail] = useState<RepositoryGitDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
@@ -5783,7 +5789,7 @@ function RepositoriesView(props: {
   const [startingPreflight, setStartingPreflight] = useState(false);
   const [checkingManualPreflight, setCheckingManualPreflight] = useState(false);
   const [activeManualPreflightRunId, setActiveManualPreflightRunId] = useState<string | null>(null);
-  const [selectedPreflightRunId, setSelectedPreflightRunId] = useState<string | null>(null);
+  const [selectedPreflightRunId, setSelectedPreflightRunId] = usePageLocation<string | null>("repositoryCI", null);
   const [togglingRepositoryId, setTogglingRepositoryId] = useState<string | null>(null);
   const [workspaceItems, setWorkspaceItems] = useState<RepositoryWorkspaceStatus[]>([]);
   const [workspaceLoading, setWorkspaceLoading] = useState(true);
@@ -6426,6 +6432,7 @@ function RepositoriesView(props: {
       />
       {selectedPreflightRunId && (
         <PreflightRunDetailDrawer
+          key={selectedPreflightRunId}
           runId={selectedPreflightRunId}
           depth={0}
           onClose={() => {
@@ -9008,7 +9015,7 @@ function drawerLayerStyle(depth: number): { zIndex: number; "--drawer-width": st
 }
 
 function ChangeRequestDetailDrawer(props: {
-  changeRequest: ChangeRequestRecord | null;
+  changeRequest: ChangeSelection | null;
   active: boolean;
   depth: number;
   refreshToken: number;
@@ -9042,6 +9049,7 @@ function ChangeRequestDetailDrawer(props: {
   const changeRequestKey = changeRequest
     ? `${changeRequest.repository_id}:${changeRequest.number}`
     : "";
+  const drawer = useDrawerPosition(`change:${changeRequestKey}`, !!detail);
 
   useBodyScrollLock(changeRequest !== null);
 
@@ -9144,15 +9152,15 @@ function ChangeRequestDetailDrawer(props: {
   );
 
   if (!changeRequest) return null;
-  const current = detail ?? changeRequest;
-  const latestEventUnavailableReason = platformActivityStatus(current);
-  const manualEvent = manualTriggerEvent(current);
+  const current = detail ?? ("state" in changeRequest ? changeRequest : null);
+  const latestEventUnavailableReason = current && platformActivityStatus(current);
+  const manualEvent = current && manualTriggerEvent(current);
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)} aria-hidden={!active}>
       <button type="button" className="run-drawer-backdrop" aria-label="关闭 MR/PR 详情" disabled={!active} onClick={onClose} />
-      <aside className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="MR/PR 详情">
+      <aside {...drawer.attributes} className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="MR/PR 详情">
         <header className="run-drawer-head">
-          <div>
+          {current ? <div>
             <span className="eyebrow">
               <RepositoryName id={current.repository_id} /> · {current.web_url ? (
                 <a
@@ -9168,9 +9176,9 @@ function ChangeRequestDetailDrawer(props: {
             </span>
             <h2>{current.title}</h2>
             <p>{current.source_branch} → {current.target_branch}</p>
-          </div>
+          </div> : <h2><RepositoryName id={changeRequest.repository_id} /> · #{changeRequest.number}</h2>}
           <div className="run-drawer-actions">
-            <StatusPill value={current.state} />
+            {current && <StatusPill value={current.state} />}
             <button
               type="button"
               className="button secondary compact"
@@ -9178,7 +9186,7 @@ function ChangeRequestDetailDrawer(props: {
               title={manualEvent
                 ? `重放${activitySourceLabel(manualEvent.source)}：${manualEvent.event_type}`
                 : "尚无可重放的事件"}
-              onClick={() => onTriggerLatestEvent(current)}
+              onClick={() => current && onTriggerLatestEvent(current)}
             >
               {triggering ? "触发中…" : "手动触发"}
             </button>
@@ -9318,7 +9326,7 @@ function ChangeRequestDetailDrawer(props: {
 }
 
 function EventDetailDrawer(props: {
-  event: EventRecord | null;
+  event: EventSelection | null;
   active: boolean;
   depth: number;
   onOpenAgent: (runId: string) => void;
@@ -9327,6 +9335,7 @@ function EventDetailDrawer(props: {
 }) {
   const { event, active, depth, onClose, onOpenAgent, onOpenPreflight } = props;
   const [detail, setDetail] = useState<EventDetailRecord | null>(null);
+  const drawer = useDrawerPosition(`event:${event?.event_id}`, !!detail);
   const [error, setError] = useState("");
 
   useBodyScrollLock(event !== null);
@@ -9375,7 +9384,7 @@ function EventDetailDrawer(props: {
   }, [active, event, onClose]);
 
   if (!event) return null;
-  const current = detail ?? event;
+  const current = detail ?? ("event_type" in event ? event : null);
   const preflights = detail?.preflights ?? (detail?.preflight ? [detail.preflight] : []);
   const agentRows = detail
     ? buildEventAgentTreeRows(detail.dispatches, detail.agent_runs ?? [])
@@ -9383,9 +9392,9 @@ function EventDetailDrawer(props: {
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)} aria-hidden={!active}>
       <button type="button" className="run-drawer-backdrop" aria-label="关闭事件详情" disabled={!active} onClick={onClose} />
-      <aside className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="事件状态详情">
+      <aside {...drawer.attributes} className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="事件状态详情">
         <header className="run-drawer-head">
-          <div>
+          {current ? <div>
             <span className="eyebrow">{current.event_id}</span>
             <h2>{current.event_type}</h2>
             <p>
@@ -9401,9 +9410,9 @@ function EventDetailDrawer(props: {
                 </a>
               ) : `#${current.number}`} · {dateTimeText(current.occurred_at)}
             </p>
-          </div>
+          </div> : <h2>事件状态详情</h2>}
           <div className="run-drawer-actions">
-            <EventStatusPill event={current} />
+            {current && <EventStatusPill event={current} />}
             <button className="run-drawer-close" aria-label="关闭" disabled={!active} onClick={onClose}>×</button>
           </div>
         </header>
@@ -9528,11 +9537,15 @@ function PreflightRunDetailDrawer(props: {
   const [logs, setLogs] = useState<RunLog[]>([]);
   const [streamError, setStreamError] = useState("");
   const [cancelling, setCancelling] = useState(false);
-  const [diagnosisRunId, setDiagnosisRunId] = useState<string | null>(null);
+  const [diagnosisRunId, setDiagnosisRunId] = usePageLocation<string | null>(`diagnosis:${runId}`, null);
   const [copyNotice, setCopyNotice] = useState("");
   const liveOutputRef = useRef<HTMLPreElement | null>(null);
+  const drawer = useDrawerPosition(`ci:${runId}`, !!detail);
+  const savedLogTop = useRef(drawer.logTop);
+  const followOutput = useRef(drawer.logTop == null);
 
   useBodyScrollLock(Boolean(runId));
+  useUpdateGuard(false, cancelling);
 
   useEffect(() => {
     let disposed = false;
@@ -9555,7 +9568,6 @@ function PreflightRunDetailDrawer(props: {
     };
     setDetail(null);
     setError("");
-    setDiagnosisRunId(null);
     setCopyNotice("");
     void load();
     return () => {
@@ -9587,10 +9599,18 @@ function PreflightRunDetailDrawer(props: {
     return () => controller.abort();
   }, [runId]);
 
-  useEffect(() => {
+  // 日志流可能分批抵达，等内容足够长再结束恢复；向上阅读时不抢回滚动位置。
+  const hasDetail = !!detail;
+  useLayoutEffect(() => {
     const output = liveOutputRef.current;
-    if (output) output.scrollTop = output.scrollHeight;
-  }, [logs]);
+    if (!output) return;
+    if (savedLogTop.current != null) {
+      output.scrollTop = savedLogTop.current;
+      if (output.scrollTop >= savedLogTop.current - 1) savedLogTop.current = undefined;
+    } else if (followOutput.current) {
+      output.scrollTop = output.scrollHeight;
+    }
+  }, [logs, hasDetail]);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -9649,7 +9669,7 @@ function PreflightRunDetailDrawer(props: {
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)}>
       <button type="button" className="run-drawer-backdrop" aria-label="关闭本地 CI 详情" onClick={onClose} />
-      <aside className="run-drawer event-detail-drawer" role="dialog" aria-modal="true" aria-label="本地 CI 运行详情">
+      <aside {...drawer.attributes} className="run-drawer event-detail-drawer" role="dialog" aria-modal="true" aria-label="本地 CI 运行详情">
         <header className="run-drawer-head">
           <div>
             <span className="eyebrow">{runId}</span>
@@ -9693,7 +9713,10 @@ function PreflightRunDetailDrawer(props: {
                 {activeSteps.length > 1 && <p className="muted">{activeSteps.map(step => step.name).join(" · ")}</p>}
                 {streamError && <div className="alert error">{streamError}；步骤状态仍会继续刷新。</div>}
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
-                <pre ref={liveOutputRef} className="detail-pre preflight-live-output">{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
+                <pre ref={liveOutputRef} className="detail-pre preflight-live-output" onScroll={({ currentTarget }) => {
+                  followOutput.current = followsLogEnd(currentTarget);
+                  if (!followOutput.current) savedLogTop.current = undefined;
+                }}>{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
                 {/* 通过后只清理历史报告，避免让用户误以为还在发布成功日志。 */}
                 {["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">
                   {detail.log_delivery?.cleanup_only ? "正在清理此 PR 的历史 CI 报告…" : "CI 状态已回写，正在后台发布完整日志并补充平台链接…"}
@@ -9792,7 +9815,7 @@ function PreflightRunDetailDrawer(props: {
           )}
         </div>
       </aside>
-      {diagnosisRunId && <AgentRunDetailDrawer initialRunId={diagnosisRunId} depth={depth + 1}
+      {diagnosisRunId && <AgentRunDetailDrawer key={diagnosisRunId} initialRunId={diagnosisRunId} depth={depth + 1}
         onClose={() => setDiagnosisRunId(null)} onRefresh={() => {}} />}
     </div>
   );
@@ -9911,17 +9934,21 @@ function AgentRunDetailDrawer(props: {
   onClose: () => void;
   onRefresh: () => void;
 }) {
-  const [selectedId, setSelectedId] = useState(props.initialRunId);
+  // 父层用运行 ID 作为组件键，切换记录时重建，版本恢复时保留各层自己的页签。
+  const selectedId = props.initialRunId;
+  const drawerKey = `${props.depth ?? 0}:${selectedId}`;
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [logs, setLogs] = useState<RunLog[]>([]);
   const [error, setError] = useState("");
   const [cancelling, setCancelling] = useState(false);
   const [cancelConfirmationOpen, setCancelConfirmationOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<RunDrawerTab>("messages");
-  const [childRunId, setChildRunId] = useState<string | null>(null);
+  const [drawerTab, setDrawerTab] = usePageLocation<RunDrawerTab>(`agentTab:${drawerKey}`, "messages");
+  const [childRunId, setChildRunId] = usePageLocation<string | null>(`child:${drawerKey}`, null);
+  const drawer = useDrawerPosition(`agent:${drawerKey}`, !!detail);
   const visibleMessageCount = useMemo(() => presentRunLogs(logs).length, [logs]);
 
   useBodyScrollLock(true);
+  useUpdateGuard(false, cancelling);
 
   function openRun(runId: string) {
     setCancelConfirmationOpen(false);
@@ -9936,12 +9963,6 @@ function AgentRunDetailDrawer(props: {
     setChildRunId(null);
     props.onClose();
   }
-
-  useEffect(() => {
-    setSelectedId(props.initialRunId);
-    setDrawerTab("messages");
-    setChildRunId(null);
-  }, [props.initialRunId]);
 
   // 仅在查看进行中的运行详情时刷新计时，切换运行或关闭面板后取消在途请求。
   const watchTiming = drawerTab === "context" && !childRunId && detail?.run_id === selectedId
@@ -10010,8 +10031,8 @@ function AgentRunDetailDrawer(props: {
     void (async () => {
       try {
         const [run, initialLogs] = await Promise.all([
-          api<RunDetail>(`/api/runs/${selectedId}`),
-          api<RunLog[]>(`/api/runs/${selectedId}/logs?limit=2000`),
+          api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`),
+          api<RunLog[]>(`/api/runs/${encodeURIComponent(selectedId)}/logs?limit=2000`),
         ]);
         if (controller.signal.aborted) return;
         setDetail(run);
@@ -10021,7 +10042,7 @@ function AgentRunDetailDrawer(props: {
           setLogs((current) => current.some((item) => item.id === log.id) ? current : [...current, log]);
         });
         if (!controller.signal.aborted) {
-          setDetail(await api<RunDetail>(`/api/runs/${selectedId}`));
+          setDetail(await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`));
           props.onRefresh();
         }
       } catch (reason) {
@@ -10056,7 +10077,7 @@ function AgentRunDetailDrawer(props: {
         aria-hidden={childRunId !== null}
       >
           <button className="run-drawer-backdrop" aria-label="关闭运行详情" disabled={childRunId !== null} onClick={closeDrawer} />
-          <aside className="run-drawer layered-detail-drawer" role="dialog" aria-modal="true" aria-label="Agent 运行详情">
+          <aside {...drawer.attributes} className="run-drawer layered-detail-drawer" role="dialog" aria-modal="true" aria-label="Agent 运行详情">
             <header className="run-drawer-head">
               <div>
                 <span className="eyebrow">{detail?.run_id ?? selectedId}</span>
@@ -10091,6 +10112,7 @@ function AgentRunDetailDrawer(props: {
               {detail && drawerTab === "messages" && (
                 <RunMessageFeed
                   logs={logs}
+                  initialScrollTop={drawer.logTop}
                   active={childRunId === null}
                   running={detail.status === "running"}
                   onOpenRun={openRun}
@@ -10249,7 +10271,7 @@ function RunsView(props: {
   onFilterChange: (filter: ExecutionFilter) => void;
   onRefresh: () => void;
 }) {
-  const [selected, setSelected] = useState<ExecutionSelection | null>(null);
+  const [selected, setSelected] = usePageLocation<ExecutionSelection | null>("execution", null);
   const predefinedLimits = [10, 20, 50];
   const limitMode = props.filter.limit === null
     ? "all"
@@ -10478,8 +10500,8 @@ function RunsView(props: {
           </div>
         </div>
       </section>
-      {selected?.kind === "agent" && <AgentRunDetailDrawer initialRunId={selected.id} onClose={() => setSelected(null)} onRefresh={props.onRefresh} />}
-      {selected?.kind === "preflight" && <PreflightRunDetailDrawer runId={selected.id} depth={0} onClose={() => setSelected(null)} />}
+      {selected?.kind === "agent" && <AgentRunDetailDrawer key={selected.id} initialRunId={selected.id} onClose={() => setSelected(null)} onRefresh={props.onRefresh} />}
+      {selected?.kind === "preflight" && <PreflightRunDetailDrawer key={selected.id} runId={selected.id} depth={0} onClose={() => setSelected(null)} />}
     </>
   );
 }

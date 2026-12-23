@@ -73,8 +73,8 @@ export function useBrowserUpdates(options: {
   const repeated = build?.repeated;
   useEffect(() => {
     if (blocked || !revision) return;
-    // 等运行日志、确认弹窗等临时视图关闭，避免中断阅读和正在进行的操作。
-    if (target && !repeated && !document.querySelector('[role="dialog"]:not(.provider-detail-drawer), dialog[open]')) {
+    // 只有登记了恢复位置的只读详情可随版本重载，嵌套的确认框仍会阻止更新。
+    if (target && !repeated && !document.querySelector('[role="dialog"]:not([data-update-drawer]), [role="alertdialog"]:not(dialog), dialog[open]')) {
       reloadWithLocation(target);
       return;
     }
