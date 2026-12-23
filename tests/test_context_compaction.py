@@ -936,3 +936,46 @@ async def test_runner_measures_input_per_request_without_skipping_duplicate_comm
     details = [data for name, data in outcome.logs if name == "model.request_completed"]
     assert [item["input_tokens"] for item in details] == [estimate_tokens(body) // 4 for body in requests[:-1]] + [2]
     assert all(item["context_window_tokens"] == 20000 for item in details)
+
+
+async def test_rejected_parallel_request_falls_back_once_before_tool_execution(run_context):
+    """兼容接口拒绝并行参数时只回退当前候选，保留已有结果和调用顺序。"""
+
+    seen = []
+
+    async def handler(request):
+        """第一轮明确拒绝，后续两轮按串行兼容策略完成。"""
+
+        body = json.loads(request.content)
+        seen.append(body["parallel_tool_calls"])
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "unsupported parallel_tool_calls", "param": "parallel_tool_calls"}})
+        return _tool(1) if len(seen) == 2 else _response("完成")
+
+    outcome = await run_context(handler, window=20000)
+    assert outcome.result.status == "completed", outcome.result.error
+    assert seen == [True, False, False] and outcome.calls == [1]
+
+
+async def test_model_multiple_reads_stay_in_order_across_barriers(run_context):
+    """模拟一次包含读、写、读的 Responses 返回，检查回写时仍与原始调用配对。"""
+
+    requests = []
+    names = ["read_repository", "read_repository", "execute_command", "read_repository"]
+
+    async def handler(request):
+        """使用测试工具执行器返回不同调用标识。"""
+
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            calls = [dict(_turn(i)[0], name=name) for i, name in enumerate(names)]
+            return httpx.Response(200, json={"output": calls})
+        return _response("已完成")
+
+    outcome = await run_context(handler, output_size=128, window=32000)
+    assert outcome.result.status == "completed", outcome.result.error
+    assert requests[0]["parallel_tool_calls"] is True
+    assert outcome.calls == [0, 1, 2, 3]
+    outputs = [item["call_id"] for item in requests[1]["input"] if item.get("type") == "function_call_output"]
+    assert outputs == [f"call-{n}" for n in range(4)]

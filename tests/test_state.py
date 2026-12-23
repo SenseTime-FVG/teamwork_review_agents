@@ -2001,6 +2001,8 @@ def test_run_detail_keeps_attempt_timing_and_context_separate(tmp_path):
         (110, "model.request_stage", {"stage": "client_preparation"}),
         (116, "model.request_completed", {"input_tokens": 50, "context_window_tokens": 100}),
         (116, "item.started", {}),
+        (117, "item.started", {}),
+        (118, "item.completed", {}),
         (120, "item.completed", {}),
         (120, "model.request_stage", {"stage": "client_preparation", "phase": "compaction"}),
         (124, "model.request_completed", {"input_tokens": 95, "context_window_tokens": 100, "phase": "compaction"}),
@@ -2021,6 +2023,6 @@ def test_run_detail_keeps_attempt_timing_and_context_separate(tmp_path):
         "inference": 12, "compaction": 4, "tools": 4, "other": 2,
     }
     assert report["requests"] == {"inference": 2, "compaction": 1}
-    assert report["tool_calls"] == 1 and report["snapshot_status"] == "restored"
+    assert report["tool_calls"] == 2 and report["snapshot_status"] == "restored"
     assert report["latest_context"] == {"input_tokens": 70, "window_tokens": 200}
     assert report["peak_utilization"] == 0.5

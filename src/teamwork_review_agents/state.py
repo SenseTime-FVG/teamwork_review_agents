@@ -3138,8 +3138,9 @@ class StateStore:
         runtime_limit: int,
         agent_limit: int | None,
         acquire_global: bool,
+        lock_groups: Sequence[tuple[str, list[str], str, int]] = (),
     ) -> tuple[bool, str | None]:
-        """原子申请根任务总额度和同名 Agent 额度。"""
+        """同一事务申请额度和全部租约，未获准的任务不会占用其中任何一项。"""
 
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -3190,6 +3191,14 @@ class StateStore:
                 if int(agent_count["count"]) >= agent_limit:
                     reason = "agent_concurrency"
 
+            if reason is None and lock_groups:
+                connection.execute("SAVEPOINT admission")
+                for blocked, keys, owner, ttl in lock_groups:
+                    if keys and not self._take_locks(connection, keys, owner, ttl):
+                        connection.execute("ROLLBACK TO admission")
+                        reason = blocked
+                        break
+                connection.execute("RELEASE admission")
             if reason is not None:
                 connection.execute(
                     """
@@ -3210,6 +3219,9 @@ class StateStore:
                 """,
                 (run_id,),
             )
+            if not cursor.rowcount:
+                connection.rollback()
+                return False, None
             connection.commit()
         return cursor.rowcount == 1, None
 
@@ -3701,6 +3713,35 @@ class StateStore:
             ).fetchone()
         return int(row["count"])
 
+    @staticmethod
+    def _take_locks(connection: sqlite3.Connection, keys: list[str], owner: str, ttl_seconds: int) -> bool:
+        """由外层写事务决定提交或回滚，保证额度与可重入租约不可分割。"""
+
+        now = time.time()
+        expires_at = now + ttl_seconds
+        connection.execute("DELETE FROM resource_locks WHERE expires_at <= ?", (now,))
+        for key in keys:
+            row = connection.execute(
+                "SELECT owner FROM resource_locks WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+            if row is not None and row["owner"] != owner:
+                return False
+        for key in keys:
+            connection.execute(
+                """
+                INSERT INTO resource_locks (
+                    resource_key, owner, hold_count, expires_at, updated_at
+                ) VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(resource_key) DO UPDATE SET
+                    hold_count = hold_count + 1,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at
+                """,
+                (key, owner, expires_at, now),
+            )
+        return True
+
     def acquire_locks(
         self,
         resource_keys: Iterable[str],
@@ -3712,32 +3753,11 @@ class StateStore:
         keys = sorted(set(resource_keys))
         if not keys:
             return True
-        now = time.time()
-        expires_at = now + ttl_seconds
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("DELETE FROM resource_locks WHERE expires_at <= ?", (now,))
-            for key in keys:
-                row = connection.execute(
-                    "SELECT owner FROM resource_locks WHERE resource_key = ?",
-                    (key,),
-                ).fetchone()
-                if row is not None and row["owner"] != owner:
-                    connection.rollback()
-                    return False
-            for key in keys:
-                connection.execute(
-                    """
-                    INSERT INTO resource_locks (
-                        resource_key, owner, hold_count, expires_at, updated_at
-                    ) VALUES (?, ?, 1, ?, ?)
-                    ON CONFLICT(resource_key) DO UPDATE SET
-                        hold_count = hold_count + 1,
-                        expires_at = excluded.expires_at,
-                        updated_at = excluded.updated_at
-                    """,
-                    (key, owner, expires_at, now),
-                )
+            if not self._take_locks(connection, keys, owner, ttl_seconds):
+                connection.rollback()
+                return False
             connection.commit()
         return True
 

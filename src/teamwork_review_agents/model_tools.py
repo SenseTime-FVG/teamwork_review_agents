@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
+from .agent_reads import read_command
 from .config import AgentConfig, AppConfig, RepositoryConfig
 from .managed_comments import ManagedCommentService
 from .managed_sandbox import wrap_managed_sandbox_command
@@ -192,6 +193,16 @@ class ModelToolExecutor:
         self.invoke_agent_callback = invoke_agent_callback
         self.codex_runtime_directory = codex_runtime_directory
 
+    def can_read_platform(self) -> bool:
+        """查询固定事件的状态也必须满足原有网络与令牌暴露边界。"""
+
+        return bool(
+            self.context and self.context.event and not self.context.preflight_run_id
+            and self.context.event.repository_id == self.repository.id
+            and self.agent.network_access and not self.agent.network_domains
+            and self.environment.get(self.config.providers[self.repository.provider].token_env)
+        )
+
     async def execute(
         self,
         name: str,
@@ -208,6 +219,28 @@ class ModelToolExecutor:
                 execute_ci_diagnosis_tool, self.config, self.context, name, arguments,
                 self.codex_runtime_directory,
             )
+        if name == "read_repository" and self.context:
+            command, offset, limit = read_command(self.context, arguments)
+            # 复用当前沙盒、取消和资源保护；不把模型输入拼接到 Shell。
+            result = await self._run_process(
+                self._wrap(command, environment={**self.environment, "GIT_NO_LAZY_FETCH": "1"}),
+                cwd=self.repository.workspace, timeout_seconds=min(60, self.config.runtime.mcp_tool_timeout_seconds),
+            )
+            if result["timed_out"] or result["exit_code"] != 0:
+                if arguments.get("action") == "search" and result["exit_code"] == 1 and not result["timed_out"]:
+                    return {"lines": [], "next_offset": None}
+                raise ValueError(result["stderr"] or "读取固定提交失败")
+            if "\0" in result["stdout"]:
+                raise ValueError("不读取二进制文件")
+            lines = result["stdout"].splitlines()
+            return {"lines": lines[offset:offset + limit], "first_line": offset + 1,
+                    "next_offset": offset + limit if offset + limit < len(lines) else None}
+        if name == "read_review_status" and self.context and self.context.event:
+            from .review_materials import platform_facts
+
+            if arguments or not self.can_read_platform():
+                raise PermissionError("本轮不允许读取平台状态或指定其他目标")
+            return await platform_facts(self.config, self.repository, self.context.event, self.environment)
         if name == "execute_command":
             return await self._execute_command(arguments)
         if name == "apply_patch":

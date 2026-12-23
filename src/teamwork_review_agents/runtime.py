@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from .config import ScheduledRuleConfig
-from .executor import RunDeferredForUpdate
+from .executor import AgentExecutor, RunDeferredForUpdate
 from .models import ScheduledRunContext
 from .curl_runtime import CurlRuntimeManager
 from .repository_migration import has_pending_repository_migration
@@ -186,6 +186,11 @@ class BackgroundRuntime:
         self._schedule_task = None
         self._log_upload_task = None
         self._scheduled_occurrence_tasks.clear()
+        # 原地 exec 不会执行临时目录析构，必须等所有工作线程结束后显式回收。
+        for orchestrator in orchestrators:
+            executor = getattr(orchestrator, "executor", None)
+            if isinstance(executor, AgentExecutor):
+                await asyncio.to_thread(executor.clear_git_caches)
 
     def _failure_message(self, exc: BaseException) -> str:
         """保留异常类型及 SQLite 诊断，剩余空间仅代表记录异常时的状态。"""

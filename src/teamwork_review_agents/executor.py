@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
@@ -18,6 +20,7 @@ from .agent_workspace import (
 from .codex_model_runner import CodexModelRunner
 from .codex_runner import CodexRunner
 from .codex_executable import CodexRuntimeError, active_codex_executable
+from .review_materials import review_brief
 from .runtime_readiness import check_runtime_readiness
 from .run_control import active_run_control, cancellation_stop, inherited_stop
 from .subprocess_utils import selected_environment, WINDOWS_REQUIRED_ENVIRONMENT_NAMES
@@ -30,6 +33,7 @@ from .environment import (
     resolve_provider_token,
     resolve_environment,
 )
+from .git_acceleration import GitAcceleration
 from .git_auth import GitCredentialContext
 from .gitlab_approvals import gitlab_approval_context
 from .dependency_cache import RepositoryCacheUsage
@@ -37,7 +41,7 @@ from .preflight_cache import repository_cache_root
 from .sandbox_git import SandboxGitContext, SandboxGitError, classify_git_failure, windows_sandbox_git_enabled
 from .sandbox_curl import SandboxCurlContext
 from .curl_distribution import curl_runtime_root
-from .locks import ResourceLease
+from .locks import LockTimeoutError, ResourceLease
 from .models import (
     AgentResult,
     ChangeEvent,
@@ -197,6 +201,7 @@ class AgentExecutor:
     def __init__(self, config: AppConfig, store: StateStore) -> None:
         self.config = config
         self.store = store
+        self._git_acceleration: dict[str, GitAcceleration] = {}
         self._provider_runners: dict[str, CodexRunner | CodexModelRunner] = {}
         # 保留旧调用方读取 runner 的兼容视图；实际运行按每个 Agent 的 Provider 路由。
         self.runner = (
@@ -340,6 +345,13 @@ class AgentExecutor:
             "usage": result.usage,
         }
 
+    def clear_git_caches(self) -> None:
+        """后台任务已经退出，进程原地更新前主动清除独立对象包。"""
+
+        for cache in self._git_acceleration.values():
+            cache.clear()
+        self._git_acceleration.clear()
+
     def begin_shutdown(self) -> None:
         """阻止本执行器继续创建 Codex，并让准备阶段尽快退出。"""
 
@@ -362,27 +374,64 @@ class AgentExecutor:
         agent_name: str,
         depth: int,
         defer_on_update: bool = False,
+        leases: tuple[ResourceLease, ...] = (),
     ) -> bool:
-        """等待全局根任务额度和同名 Agent 额度。"""
+        """按相同次序检查额度、写租约和仓库管理租约，等待冲突时让其他任务先行。"""
 
-        agent_limit = self.config.agents[agent_name].max_concurrent_runs
+        runtime = self.config.runtime
+        groups = [(kind, lease.resource_keys, lease.owner, lease.ttl_seconds)
+                  for kind, lease in zip(("resource_lock", "repository_lock"), leases)]
+        deadline = None
+        loop = asyncio.get_running_loop()
         while not self._cancel_requested(run_id):
             if defer_on_update and self.update_pending():
                 raise RunDeferredForUpdate
-            acquired, reason = await asyncio.to_thread(
-                self.store.try_acquire_agent_run_capacity,
-                run_id,
-                global_limit=self.config.runtime.max_concurrent_agents,
-                runtime_limit=self.config.runtime.agent_concurrency_limit,
-                agent_limit=agent_limit,
-                acquire_global=depth == 0,
-            )
+            admission = asyncio.create_task(asyncio.to_thread(
+                self.store.try_acquire_agent_run_capacity, run_id,
+                global_limit=runtime.max_concurrent_agents, runtime_limit=runtime.agent_concurrency_limit,
+                agent_limit=self.config.agents[agent_name].max_concurrent_runs,
+                acquire_global=depth == 0, lock_groups=groups,
+            ))
+            try:
+                acquired, reason = await asyncio.shield(admission)
+            except asyncio.CancelledError:
+                # 数据库线程可能刚提交，等待结果后由外层统一释放，不能误释放父任务的同名锁。
+                if (await admission)[0]:
+                    for lease in leases:
+                        lease.adopt()
+                raise
             if acquired:
+                for lease in leases:
+                    lease.adopt()
                 return True
             if reason is None:
                 return False
+            if reason in {"resource_lock", "repository_lock"}:
+                if deadline is None:
+                    deadline = loop.time() + runtime.lock_timeout_seconds
+                if loop.time() >= deadline:
+                    raise LockTimeoutError("等待 Agent 写资源或仓库管理锁超时")
+            else:
+                deadline = None
             await asyncio.sleep(0.2)
         return False
+
+    @asynccontextmanager
+    async def _admit(self, run_id: str, agent_name: str, depth: int, defer: bool,
+                     lease: ResourceLease, git_lease: ResourceLease):
+        """资源准备、错误、取消和热更新交接共用同一释放路径。"""
+
+        try:
+            if not await self._wait_for_run_capacity(
+                run_id, agent_name=agent_name, depth=depth, defer_on_update=defer, leases=(lease, git_lease),
+            ):
+                raise WorkspaceCancelled("运行在等待并发额度时中断")
+            yield
+        finally:
+            try:
+                await git_lease.release()
+            finally:
+                await lease.release()
 
     def run_workspace_path(
         self,
@@ -780,29 +829,23 @@ class AgentExecutor:
         interruption: asyncio.CancelledError | None = None
         executable_token = active_codex_executable.set(None)
         try:
-            acquired = await self._wait_for_run_capacity(
-                reservation.run_id,
-                agent_name=agent_name,
-                depth=depth,
-                defer_on_update=defer_on_update,
+            queued_at = time.monotonic()
+            needs_git = preflight_run_id is None and not (task is not None and inherit_workspace)
+            git_admin_lease = ResourceLease(
+                self.store, [self.git_admin_lock_key(configured_repository)] if needs_git else [],
+                reservation.run_id, ttl_seconds=self.config.runtime.lock_ttl_seconds,
+                timeout_seconds=self.config.runtime.lock_timeout_seconds, cancel_check=check_queue,
             )
-            if not acquired:
-                raise WorkspaceCancelled("运行在等待并发额度时中断")
-            # 取得并发额度后才准备临时凭据；排队取消不留下 helper。
-            if preflight_run_id is None:
-                git_credentials.start()
-            if keys:
-                await asyncio.to_thread(
-                    self.store.set_agent_run_queue_reason,
-                    reservation.run_id,
-                    "resource_lock",
-                )
-            async with lease, RepositoryCacheUsage(
+            async with self._admit(
+                reservation.run_id, agent_name, depth, defer_on_update, lease, git_admin_lease,
+            ), RepositoryCacheUsage(
                 repository_cache_root(self.config, configured_repository)
                 if configured_repository.agent_workspace.cache_enabled and preflight_run_id is None else None,
                 timeout_seconds=self.config.runtime.lock_timeout_seconds,
                 cancel_check=check_queue,
             ):
+                if preflight_run_id is None:
+                    git_credentials.start()
                 if preflight_run_id is None and isinstance(runner, (CodexRunner, CodexModelRunner)):
                     readiness_environment = resolve_environment(
                         self.config, configured_repository, agent, event, reservation.run_id,
@@ -870,19 +913,6 @@ class AgentExecutor:
                         configured_repository,
                         reservation.run_id,
                     )
-                    await asyncio.to_thread(
-                        self.store.set_agent_run_queue_reason,
-                        reservation.run_id,
-                        "repository_lock",
-                    )
-                    git_admin_lease = ResourceLease(
-                        self.store,
-                        [self.git_admin_lock_key(configured_repository)],
-                        reservation.run_id,
-                        ttl_seconds=self.config.runtime.lock_ttl_seconds,
-                        timeout_seconds=self.config.runtime.lock_timeout_seconds,
-                        cancel_check=check_queue,
-                    )
                     async with git_admin_lease:
                         # 加锁线程返回前可能刚好进入更新等待期。
                         check_queue()
@@ -940,12 +970,19 @@ class AgentExecutor:
                         git_cancel_check = lambda: self._cancel_requested(
                             reservation.run_id
                         )
+                        acceleration = self._git_acceleration.setdefault(
+                            configured_repository.id, GitAcceleration(
+                                repository_cache_root(self.config, configured_repository)
+                                if configured_repository.agent_workspace.cache_enabled else None,
+                            ),
+                        )
                         if event is not None:
                             change_ref = await asyncio.to_thread(
                                 prepare_change_request_workspace,
                                 provider,
                                 configured_repository,
                                 event.current_snapshot,
+                                acceleration=acceleration, queued_at=queued_at,
                                 timeout_seconds=self.config.runtime.git_timeout_seconds,
                                 initialization_timeout_seconds=(
                                     self.config.runtime.repository_initialization_timeout_seconds
@@ -998,6 +1035,11 @@ class AgentExecutor:
                                 timeout_seconds=self.config.runtime.lock_timeout_seconds,
                                 cancel_check=git_cancel_check,
                             )
+                            def release_git() -> None:
+                                """工作线程在对象完全独立后通知事件循环提前归还仓库管理锁。"""
+
+                                asyncio.run_coroutine_threadsafe(git_admin_lease.release(), event_loop).result()
+
                             async with publish_lease:
                                 active_workspace = await asyncio.to_thread(
                                     ensure_isolated_clone,
@@ -1009,6 +1051,7 @@ class AgentExecutor:
                                     cancel_check=git_cancel_check,
                                     progress_callback=report_git_progress,
                                     publish_callback=report_workspace_publish,
+                                    acceleration=acceleration, on_independent=release_git,
                                 )
                         else:
                             active_workspace = await asyncio.to_thread(
@@ -1142,20 +1185,40 @@ class AgentExecutor:
                     environment=audit_environment,
                     config_revision=self.config.revision,
                 )
-                preparation = AgentWorkspacePreparationResult(
-                    outcome=StepExecutionOutcome(status="success"), cache_environment={}, cache_root=None,
-                ) if preflight_run_id is not None else await prepare_agent_workspace(
-                    config=self.config,
-                    repository=repository,
-                    agent=agent,
-                    process_environment=process_environment,
-                    redactor=redactor,
-                    log_callback=persist_log,
-                    cancel_check=lambda: self._cancel_requested(
-                        reservation.run_id
-                    ),
-                    inherited_workspace=task is not None and inherit_workspace,
-                )
+                # 仅通用审核模板预取，避免向无关 Agent 注入业务材料。与依赖准备重叠，异常时回收任务。
+                brief_task = None
+                brief = ""
+                if (preflight_run_id is None and task is None and event and target_head_sha
+                        and agent.prompt_file and agent.prompt_file.name == "general-review.md"
+                        and agent.network_access and not agent.network_domains
+                        and resolved_environment.process_values.get(provider.token_env)
+                        and model_selection.context_window_tokens >= 65536):
+                    brief_task = asyncio.create_task(review_brief(
+                        # 只读基础仓库里的固定对象，不读取依赖准备脚本可能正在修改的临时目录。
+                        self.config, configured_repository, event, target_head_sha,
+                        resolved_environment.process_values, redactor,
+                    ))
+                try:
+                    preparation = AgentWorkspacePreparationResult(
+                        outcome=StepExecutionOutcome(status="success"), cache_environment={}, cache_root=None,
+                    ) if preflight_run_id is not None else await prepare_agent_workspace(
+                        config=self.config,
+                        repository=repository,
+                        agent=agent,
+                        process_environment=process_environment,
+                        redactor=redactor,
+                        log_callback=persist_log,
+                        cancel_check=lambda: self._cancel_requested(
+                            reservation.run_id
+                        ),
+                        inherited_workspace=task is not None and inherit_workspace,
+                    )
+                    if brief_task and preparation.outcome.status == "success":
+                        brief = await brief_task
+                finally:
+                    if brief_task:
+                        brief_task.cancel()
+                        await asyncio.gather(brief_task, return_exceptions=True)
                 if preparation.outcome.status != "success":
                     # 准备步骤也可能先执行 Git；所有权故障不能退化为可重试的普通步骤失败。
                     if sandbox_git_context is not None and preparation.outcome.status in {"failure", "error"}:
@@ -1181,9 +1244,9 @@ class AgentExecutor:
                     apply_workspace_python_environment(
                         process_environment, preparation.execution_environment
                     )
-                if preparation.runtime_hint:
+                if brief or preparation.runtime_hint:
                     # 通用运行上下文同时覆盖模型基座和完整 CLI，不改某个 Agent 的 Prompt。
-                    prompt += "\n\n" + preparation.runtime_hint
+                    prompt += brief + ("\n\n" + preparation.runtime_hint if preparation.runtime_hint else "")
                     await asyncio.to_thread(
                         self.store.update_agent_run_inputs,
                         reservation.run_id,
@@ -1251,6 +1314,7 @@ class AgentExecutor:
                         inherit_workspace=inherit_workspace,
                         active_workspace=str(active_workspace),
                         allow_ci_wait=allow_ci_wait,
+                        review_target_sha=target_head_sha,
                         event=event,
                         schedule=resolved_schedule,
                         preflight_run_id=preflight_run_id,
@@ -1292,7 +1356,7 @@ class AgentExecutor:
                             else {}
                         ),
                     )
-                if lease.lost:
+                if lease.lost or git_admin_lease.lost:
                     result.status = "failed"
                     result.error = "运行期间写资源租约丢失，结果不再视为可信"
         except RunDeferredForUpdate:
