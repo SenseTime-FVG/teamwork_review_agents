@@ -543,7 +543,10 @@ code, .mono { font-family: "SFMono-Regular", Consolas, monospace; }
 .skill-editor-loading { min-height: 45vh; }
 .json-field { margin-top: 16px; }
 .json-field textarea { font-size: 10px; line-height: 1.55; resize: vertical; }
-.rule-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+/* 两个执行开关并排，三个去重维度独占下一行。 */
+.rule-dedup { padding: 13px 14px; margin: 12px 0 16px; border: 1px solid #263243; border-radius: 7px; background: #0b121d; }
+.rule-dedup p { margin: 8px 0 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.rule-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .rule-option { display: flex; align-items: flex-start; gap: 18px; padding: 13px 14px; border: 1px solid #263243; border-radius: 7px; background: #0b121d; }
 .rule-option .toggle-row { padding-top: 1px; }
 .rule-option p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.55; }

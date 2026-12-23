@@ -16,6 +16,7 @@ export function unmatchedReasonLabel(reason?: string | null): string | null {
   if (!reason) return null;
   const labels: Record<string, string> = {
     disk_wait_superseded: "等待空间期间源提交已变化、请求已关闭或 CI 已停用，已跳过",
+    cross_scan_deduplicated: "排队期间已由更新的匹配事件替代，未启动本次运行",
     scan_deduplicated: "本扫描周期内已被更新事件替代",
     manual_batch_deduplicated: "本次手动批次内已被更新事件替代，未触发运行",
   };
@@ -34,7 +35,10 @@ export function eventStatusPresentation(event: EventRecord): {
   };
   let label = labels[event.status] ?? event.status;
   let visualStatus = event.status;
-  if (event.status === "waiting_for_space") {
+  // 沿用未触发筛选，列表明确显示跨轮合并的结论。
+  if (event.status === "unmatched" && event.unmatched_reason === "cross_scan_deduplicated") {
+    label = "已去重";
+  } else if (event.status === "waiting_for_space") {
     label = "等待磁盘空间恢复";
     visualStatus = "queued";
   } else if (event.error?.includes("状态回写失败")) {

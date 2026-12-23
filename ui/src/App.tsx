@@ -33,6 +33,7 @@ import { EnvironmentNameInput } from "./EnvironmentNameInput";
 import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnvironmentProps } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
+import { dedupDimensions, dedupLabels, dedupOptions, dedupSelection, dedupSetting } from "./ruleDeduplication";
 import { inspectDependencies, preflightDefaults, renameCheck, stepDependencies, type RepositoryPreflightProps } from "./repositoryPreflight";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
@@ -5423,7 +5424,7 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
             <div className="repository-preflight-cache-option">
               <Toggle label="新提交自动取消旧 CI" checked={preflight.cancel_superseded}
                 onChange={cancel_superseded => updatePreflight({ cancel_superseded })} />
-              <p>扫描到同一 MR / PR 的新提交后停止旧检查。手动预热不受影响。</p>
+              <p>默认开启。只有源分支提交变化才会停止旧版自动 CI。目标分支更新、重复扫描和手动预热不受影响。</p>
             </div>
             <details className="ci-options">
               <summary>依赖准备与快照 <span>{preflight.prepare_steps.length} 个准备步骤 · 快照{preflight.snapshot_enabled ? "已启用" : "未启用"}</span></summary>
@@ -7843,30 +7844,6 @@ function RulesEditor(props: {
               </div>
               <div className="rule-option">
                 <Toggle
-                  label="单轮按 MR / PR 去重"
-                  checked={rule.deduplicate_per_scan ?? false}
-                  onChange={(deduplicate_per_scan) => update(index, { deduplicate_per_scan })}
-                />
-                <p>开启后，同一扫描周期或一次批量手动触发中，同一 MR / PR 的匹配事件只保留原始时间最新的事件执行本规则。</p>
-              </div>
-              <div className="rule-option">
-                <Toggle
-                  label="单轮按源分支去重"
-                  checked={rule.deduplicate_source_branch_per_scan ?? false}
-                  onChange={(deduplicate_source_branch_per_scan) => update(index, { deduplicate_source_branch_per_scan })}
-                />
-                <p>开启后，同一扫描周期或一次批量手动触发中，同一仓库源分支的匹配事件只保留原始时间最新的事件执行本规则。</p>
-              </div>
-              <div className="rule-option">
-                <Toggle
-                  label="单轮按目标分支去重"
-                  checked={rule.deduplicate_target_branch_per_scan ?? false}
-                  onChange={(deduplicate_target_branch_per_scan) => update(index, { deduplicate_target_branch_per_scan })}
-                />
-                <p>开启后，同一扫描周期或一次批量手动触发中，同一仓库目标分支的匹配事件只保留原始时间最新的事件执行本规则。</p>
-              </div>
-              <div className="rule-option">
-                <Toggle
                   label="sub-agent 继承当前工作区"
                   checked={rule.inherit_workspace ?? false}
                   onChange={(inherit_workspace) => update(index, { inherit_workspace })}
@@ -7874,6 +7851,19 @@ function RulesEditor(props: {
                 <p>开启后，sub-agent 复用父 Agent 本次运行的临时 clone 或 worktree，共享当前分支、暂存区和未提交文件；只继承工作区，不自动继承 MR 输入或父 Agent 对话。</p>
               </div>
             </div>
+            {/* 三个维度共用下拉控件，手动重放始终按点击批次隔离。 */}
+            <section className="rule-dedup">
+              <div className="form-grid three">
+                {dedupDimensions.map(({ key, name }) => (
+                  <SelectField key={key} label={`按${name}去重`} options={dedupOptions}
+                    value={dedupSelection(rule[key])}
+                    onChange={value => update(index, { [key]: dedupSetting(value) })} />
+                ))}
+              </div>
+              <p>单轮只在同一扫描周期或一次批量手动触发中保留最新匹配事件。跨轮还会合并多次扫描中排队的事件，已开始的 CI 和 Agent 继续执行。手动触发不会跨批次合并。</p>
+              {(rule.deduplicate_source_branch_per_scan || rule.deduplicate_target_branch_per_scan) &&
+                <p>分支去重会合并同仓库不同 MR / PR 的事件。启用多个维度时，任一维度相同即可合并。</p>}
+            </section>
             <JsonEditor value={rule.conditions ?? {}} onChange={(conditions) => update(index, { conditions })} />
           </article>
         ))}
@@ -8151,10 +8141,7 @@ function EventRulesView(props: {
             {visibleRules.map((rule) => {
               const conditionCount = Object.keys(rule.conditions ?? {}).length;
               const optionLabels = [
-                rule.deduplicate_per_scan ? "MR / PR 去重" : "",
-                rule.deduplicate_source_branch_per_scan ? "源分支去重" : "",
-                rule.deduplicate_target_branch_per_scan ? "目标分支去重" : "",
-                !rule.deduplicate_per_scan && !rule.deduplicate_source_branch_per_scan && !rule.deduplicate_target_branch_per_scan ? "逐事件触发" : "",
+                ...dedupLabels(rule),
                 rule.inherit_workspace ? "继承工作区" : "独立工作区",
               ].filter(Boolean);
               const enabled = rule.enabled !== false;

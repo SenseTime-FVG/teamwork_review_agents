@@ -425,15 +425,18 @@ export type Skill = {
   path: string;
 };
 
+// 保留历史的关闭和单轮布尔配置。
+export type RuleDeduplication = boolean | "across_scans";
+
 export type Rule = {
   name: string;
   events: string[];
   agents: string[];
   repositories?: string[];
   conditions?: Record<string, unknown>;
-  deduplicate_per_scan?: boolean;
-  deduplicate_source_branch_per_scan?: boolean;
-  deduplicate_target_branch_per_scan?: boolean;
+  deduplicate_per_scan?: RuleDeduplication;
+  deduplicate_source_branch_per_scan?: RuleDeduplication;
+  deduplicate_target_branch_per_scan?: RuleDeduplication;
   inherit_workspace?: boolean;
   run_preflight?: boolean;
   enabled?: boolean;

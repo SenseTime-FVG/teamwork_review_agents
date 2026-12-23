@@ -493,7 +493,8 @@ class PreflightConfig(BaseModel):
     # 仅复用正式检查中生成的可迁移工具目录，留空不收集任何运行产物。
     runtime_cache_paths: list[str] = Field(default_factory=list)
     runtime_cache_inputs: list[str] = Field(default_factory=list)
-    cancel_superseded: bool = False
+    # 新源版本默认取消旧版自动 CI，显式关闭时保留原选择。
+    cancel_superseded: bool = True
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
 
     @field_validator("snapshot_paths", "snapshot_inputs", "runtime_cache_paths", "runtime_cache_inputs")
@@ -853,6 +854,10 @@ def explicit_skill_ids(policy: SkillPolicy) -> list[str]:
     return policy if isinstance(policy, list) else []
 
 
+# 布尔值兼容旧配置，跨轮只作用于未领取的扫描事件。
+DeduplicationMode = bool | Literal["across_scans"]
+
+
 class RuleConfig(BaseModel):
     """事件到 Agent 的映射规则。"""
 
@@ -861,9 +866,9 @@ class RuleConfig(BaseModel):
     agents: list[str]
     repositories: list[str] | None = None
     conditions: dict[str, Any] = Field(default_factory=dict)
-    deduplicate_per_scan: bool = False
-    deduplicate_source_branch_per_scan: bool = False
-    deduplicate_target_branch_per_scan: bool = False
+    deduplicate_per_scan: DeduplicationMode = False
+    deduplicate_source_branch_per_scan: DeduplicationMode = False
+    deduplicate_target_branch_per_scan: DeduplicationMode = False
     inherit_workspace: bool = False
     run_preflight: bool = False
     enabled: bool = True

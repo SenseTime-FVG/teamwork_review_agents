@@ -153,7 +153,7 @@ Codex CLI 的命令、账号环境与驱动专属参数在“Provider”页配�
 - 触发事件是否符合预期，例如 `change_request.opened`、`change_request.reopened` 或 `change_request.merged`。
 - 触发 Agent 是否正确。
 - 仓库留空表示匹配全部已启用仓库；限制仓库时只会匹配选中的仓库。
-- 是否需要单轮去重、仓库 Preflight CI 或 sub-agent 继承当前工作区。
+- 是否需要按 MR / PR、源分支或目标分支单轮或跨轮去重，是否启用仓库 Preflight CI 或 sub-agent 继承当前工作区。
 
 截图展示的是已经启用规则的运行实例。新安装应先保持内置规则关闭，完成一次只读扫描并确认事件正确后，再逐条启用需要的规则。
 

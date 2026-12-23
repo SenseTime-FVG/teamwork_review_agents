@@ -153,7 +153,10 @@ test("CI 准备步骤与正式检查独立，开启快照时必须指定产物",
   const draft = preflightDefaults({ enabled: true, steps: [step] });
   assert.deepEqual(draft.prepare_steps, []);
   assert.equal(draft.snapshot_enabled, false);
-  assert.equal(draft.cancel_superseded, false);
+  assert.equal(draft.cancel_superseded, true);
+  // 新建仓库和已启用的旧仓库共用默认值，同时允许显式关闭。
+  assert.equal(preflightDefaults().cancel_superseded, true);
+  assert.equal(preflightDefaults({ enabled: true, cancel_superseded: false }).cancel_superseded, false);
   const cached = { ...draft, snapshot_enabled: true, cancel_superseded: true, environment: { WORKERS: "4" } };
   assert.match(preflightError(cached)!, /准备步骤/);
   const ready = { ...cached, prepare_steps: [{ name: "install", command: ["npm", "ci"] }], snapshot_paths: ["node_modules"] };
