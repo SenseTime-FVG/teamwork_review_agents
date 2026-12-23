@@ -312,6 +312,8 @@ class RuntimeConfig(BaseModel):
     agent_concurrency_limit: PositiveInt = 5
     # 留空沿用既有调度容量，配置后限制所有仓库的本地 CI 命令数。
     ci_step_concurrency_limit: PositiveInt | None = None
+    # 共享电脑按整机 CPU 和可用内存限制新命令，不覆盖工具内部的工作进程数。
+    ci_shared_host: bool = True
     lock_timeout_seconds: PositiveInt = 300
     lock_ttl_seconds: PositiveInt = 120
     max_sub_agent_depth: int = Field(default=2, ge=0)
@@ -488,10 +490,13 @@ class PreflightConfig(BaseModel):
     snapshot_enabled: bool = False
     snapshot_paths: list[str] = Field(default_factory=list)
     snapshot_inputs: list[str] = Field(default_factory=list)
+    # 仅复用正式检查中生成的可迁移工具目录，留空不收集任何运行产物。
+    runtime_cache_paths: list[str] = Field(default_factory=list)
+    runtime_cache_inputs: list[str] = Field(default_factory=list)
     cancel_superseded: bool = False
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
 
-    @field_validator("snapshot_paths", "snapshot_inputs")
+    @field_validator("snapshot_paths", "snapshot_inputs", "runtime_cache_paths", "runtime_cache_inputs")
     @classmethod
     def validate_snapshot_paths(cls, values: list[str]) -> list[str]:
         """只接受独立的仓库内路径，禁止覆盖工作区本身或 Git 元数据。"""
@@ -537,6 +542,9 @@ class PreflightConfig(BaseModel):
             self.check_dependencies()
         if self.snapshot_enabled and not (self.cache_enabled and self.prepare_steps and self.snapshot_paths):
             raise ValueError("CI 依赖快照需要启用仓库缓存并指定准备步骤和产物目录")
+        if self.runtime_cache_paths and self.snapshot_enabled:
+            # 恢复阶段不能相互覆盖，也不能将另一个缓存中的旧文件重新归档。
+            self.validate_snapshot_paths([*self.snapshot_paths, *self.runtime_cache_paths])
         for name, variable in self.environment.items():
             variable.expose_to_prompt = False
             if name.upper() in {

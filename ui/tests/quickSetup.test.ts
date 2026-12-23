@@ -163,3 +163,13 @@ test("CI 准备步骤与正式检查独立，开启快照时必须指定产物",
   assert.deepEqual(setupPreflight(document, [], ready).request, ready);
   assert.deepEqual(ready.steps, [step]);
 });
+
+test("运行环境缓存与依赖快照独立，向导和仓库编辑保留目录及版本输入", () => {
+  // 单脚本仓库无需为了缓存自带的运行环境而跳过正式检查。
+  const draft = preflightDefaults({ enabled: true, steps: [{ name: "门禁", command: ["bash", "ci/check.sh"] }] });
+  assert.deepEqual(draft.runtime_cache_paths, []);
+  const cached = preflightDefaults({ ...draft, runtime_cache_paths: [".tools/node"], runtime_cache_inputs: ["ci/version.txt"] });
+  assert.equal(preflightError(cached), undefined);
+  assert.equal(cached.snapshot_enabled, false);
+  assert.deepEqual(setupPreflight(document, [], cached).request, cached);
+});

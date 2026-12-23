@@ -5,7 +5,7 @@ export type TotalTiming = Pick<RunSummary, "started_at" | "finished_at" | "statu
 export type EventTiming = { status: string; started_at?: number | null; finished_at?: number | null };
 
 // 先转换成百分之一秒再进位，避免在分钟边界显示 60.00 秒。
-function durationLabel(seconds: number) {
+export function durationLabel(seconds: number) {
   if (seconds <= 0) return "0 秒";
   if (seconds < 0.01) return "< 0.01 秒";
   const ticks = Math.round(seconds * 100);

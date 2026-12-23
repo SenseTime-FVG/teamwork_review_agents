@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from .config import AppConfig, RepositoryConfig
 from .config_manager import ConfigManager
@@ -156,7 +157,7 @@ class ManualPreflightManager:
             error="手动 CI 未正常开始",
         )
         started = time.monotonic()
-        performance: dict[str, str | float] = {}
+        performance: dict[str, Any] = {}
         manager = None
         checkout: Path | None = None
         git_credentials = GitCredentialContext(
@@ -272,10 +273,8 @@ class ManualPreflightManager:
                         status=update.status,
                         timeout_seconds=update.timeout_seconds,
                         exit_code=update.exit_code,
-                        concurrency_limit=config.runtime.ci_step_concurrency_limit,
-                        performance=performance if update.status == "running" and update.step_index in (
-                            0, len(repository.preflight.prepare_steps),
-                        ) else None,
+                        concurrency_limit=update.concurrency_limit,
+                        performance=performance.copy() if update.status == "running" else None,
                         error=update.error,
                     )
 

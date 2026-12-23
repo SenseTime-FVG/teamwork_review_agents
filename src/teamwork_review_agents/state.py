@@ -2415,7 +2415,7 @@ class StateStore:
         timeout_seconds: float | None = None,
         exit_code: int | None = None,
         error: str | None = None,
-        performance: dict[str, str | float] | None = None,
+        performance: dict[str, Any] | None = None,
         concurrency_limit: int | None = None,
     ) -> bool:
         """原子申请全局 CI 名额并更新步骤及耗时，容量已满时由执行器稍后重试。"""
@@ -2540,7 +2540,7 @@ class StateStore:
             )
 
     def finish_preflight_run(
-        self, result: PreflightResult, *, performance: dict[str, str | float] | None = None,
+        self, result: PreflightResult, *, performance: dict[str, Any] | None = None,
     ) -> None:
         """保存一次 CI 运行的终态与有界输出。"""
 

@@ -34,6 +34,9 @@ export type RepositoryPreflight = {
   snapshot_enabled?: boolean;
   snapshot_paths?: string[];
   snapshot_inputs?: string[];
+  // 运行环境在准备完成后恢复，命中仍执行全部检查。
+  runtime_cache_paths?: string[];
+  runtime_cache_inputs?: string[];
   cancel_superseded?: boolean;
   environment?: EnvironmentMap;
 };
@@ -237,6 +240,7 @@ export type RuntimeConfig = Record<string, unknown> & {
   max_concurrent_agents?: number;
   agent_concurrency_limit?: number;
   ci_step_concurrency_limit?: number | null;
+  ci_shared_host?: boolean;
   codex_binary?: string;
   codex_home?: string;
   expected_codex_version?: string;
@@ -866,6 +870,13 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
   // 兼容旧记录及未进入执行阶段的运行。
   performance?: {
     snapshot?: "disabled" | "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
+    runtime_cache?: "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
+    runtime_restore_seconds?: number;
+    runtime_save_seconds?: number;
+    command_limit?: number;
+    limit_reason?: string;
+    queue_seconds?: number;
+    script_stages?: { step: string; name: string; seconds: number }[];
     setup_seconds?: number;
     restore_seconds?: number;
     prepare_seconds?: number;

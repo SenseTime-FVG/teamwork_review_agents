@@ -238,3 +238,252 @@ def test_ci_managed_variables_stay_protected(name):
 
     with pytest.raises(ValueError, match="保留变量"):
         PreflightConfig(environment={name: "test"})
+
+
+@pytest.mark.parametrize("paths", [["."], ["../node"], [".git/data"], ["tools", "tools/node"]])
+def test_runtime_paths_are_isolated(paths):
+    """环境目录不能越界，也不能与依赖快照双重归档。"""
+
+    with pytest.raises(ValueError):
+        PreflightConfig(runtime_cache_paths=paths)
+    with pytest.raises(ValueError):
+        PreflightConfig(snapshot_enabled=True, snapshot_paths=["tools"], runtime_cache_paths=["tools/node"],
+                        prepare_steps=[{"name": "准备", "command": ["install"]}])
+
+
+async def test_runtime_cache_keeps_checks_and_isolation(tmp_path):
+    """模拟单脚本的工具安装，锁文件、额外版本、脚本、默认分支预热及请求范围均参与验证。"""
+
+    config = configuration(
+        tmp_path, runtime_cache_paths=["tools/node"], runtime_cache_inputs=["version.txt"],
+        steps=[{"name": "检查", "command": [sys.executable, "ci.py"]}],
+    )
+    repo = config.repositories[0]
+    script = """
+# 每次都检查工具版本，仅缺失时生成工具文件。
+from pathlib import Path
+root = Path("tools/node")
+installed = root / "installed"
+print("warm" if installed.exists() else "cold")
+root.mkdir(parents=True, exist_ok=True)
+if not installed.exists():
+    installed.write_text(Path("version.txt").read_text())
+assert installed.read_text() == Path("version.txt").read_text()
+print("checked")
+if Path('fail').exists():
+    raise SystemExit(1)
+"""
+
+    async def run(folder, scope, expected, *, version="1", lock="base", extra="", fail=False, collision=False):
+        """每次使用空检出，确保命中来自缓存。"""
+
+        cwd = tmp_path / folder
+        cwd.mkdir()
+        (cwd / "ci.py").write_text(script + extra, encoding="utf-8")
+        (cwd / "version.txt").write_text(version)
+        (cwd / "requirements.txt").write_text(lock)
+        if fail:
+            (cwd / "fail").touch()
+        if collision:
+            (cwd / "tools/node").mkdir(parents=True)
+            (cwd / "tools/node/source").write_text("keep")
+        stats = {}
+        result = await run_ci_pipeline(
+            config, repo, cwd=cwd, environment=build_preflight_environment(), on_step_update=AsyncMock(),
+            on_output=AsyncMock(), performance=stats, secrets=(), scope=scope,
+        )
+        assert result.status == ("failure" if fail else "success")
+        assert "checked" in result.output and ("warm" if expected == "hit" else "cold") in result.output
+        assert stats["runtime_cache"] == expected and stats["runtime_restore_seconds"] >= 0
+        if fail or expected == "hit" or collision:
+            assert "runtime_save_seconds" not in stats
+        if collision:
+            assert (cwd / "tools/node/source").read_text() == "keep"
+
+    await run("failed", (1, "fork"), "miss", fail=True)
+    await run("first", (1, "fork"), "miss")
+    await run("retry", (1, "fork"), "hit")
+    await run("other", (2, "fork"), "miss")
+    await run("manual", None, "miss")
+    await run("another", (3, "fork"), "hit")
+    await run("source", (3, "fork"), "fallback", collision=True)
+    await run("version", (3, "fork"), "miss", version="2")
+    await run("lock", (3, "fork"), "miss", version="2", lock="new")
+    await run("script", (3, "fork"), "miss", version="2", lock="new", extra="# 版本变更")
+
+
+async def test_runtime_cache_coexists_with_dependency_snapshot(tmp_path):
+    """准备可跳过，脚本内的自检无论是否命中都要执行。"""
+
+    config = configuration(
+        tmp_path, snapshot_enabled=True, snapshot_paths=["deps"], runtime_cache_paths=["tools"],
+        prepare_steps=[{"name": "准备", "command": [sys.executable, "-c", "from pathlib import Path; Path('deps').mkdir()"]}],
+        steps=[{"name": "检查", "command": [sys.executable, "-c",
+            "from pathlib import Path; assert Path('deps').exists(); Path('tools').mkdir(exist_ok=True); print('self-test')"]}],
+    )
+    for index, status in enumerate(("miss", "hit")):
+        cwd = tmp_path / str(index)
+        cwd.mkdir()
+        (cwd / "requirements.txt").touch()
+        stats = {}
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=cwd, environment=build_preflight_environment(),
+            on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(),
+        )
+        assert result.status == "success" and "self-test" in result.output
+        assert stats["snapshot"] == stats["runtime_cache"] == status
+
+
+def test_shared_host_capacity(monkeypatch):
+    """机器空闲时也不超过两个命令，固定上限更小就服从上限，负载不可用时保守运行。"""
+
+    from types import SimpleNamespace
+    from teamwork_review_agents import ci_performance as timing
+
+    def sample(cores=12, available=12, cpu=20):
+        """控制宿主采样，不使用测试机的真实负载。"""
+
+        monkeypatch.setattr(timing, "_sample_expiry", 0)
+        monkeypatch.setattr(timing, "_sample", (1, "测试"))
+        monkeypatch.setattr(timing.psutil, "cpu_count", lambda: cores)
+        monkeypatch.setattr(timing.psutil, "virtual_memory", lambda: SimpleNamespace(available=available * 1024**3))
+        monkeypatch.setattr(timing.psutil, "cpu_percent", lambda interval: cpu)
+        return timing.command_capacity(True, 8)[0]
+
+    assert sample() == 2
+    assert timing.command_capacity(True, 1)[0] == 1
+    assert timing.command_capacity(False, 5)[0] == 5
+    assert timing.command_capacity(False, None)[0] is None
+    assert sample(cores=4) == sample(available=5) == sample(cpu=60) == 1
+
+    def unavailable():
+        raise OSError("无权限")
+
+    monkeypatch.setattr(timing.psutil, "cpu_count", unavailable)
+    monkeypatch.setattr(timing, "_sample_expiry", 0)
+    assert timing.command_capacity(True, None) == (1, "资源采样不可用")
+
+
+async def test_shared_admission_for_manual_and_event_commands(tmp_path, monkeypatch):
+    """自动与手动使用同一个状态库，忙时不重叠，已启动的命令自然完成。"""
+
+    config = configuration(tmp_path, steps=[{"name": "长检查", "command": [
+        sys.executable, "-c", "import time; time.sleep(0.32)"]}])
+    monkeypatch.setattr("teamwork_review_agents.preflight.command_capacity", lambda *_: (1, "模拟主机繁忙"))
+    store = StateStore(config.database.path)
+    store.initialize()
+
+    async def run(key, manual):
+        """复用真实的 SQLite 原子名额申请。"""
+
+        store.create_manual_preflight_run(run_id=key, repository_id="demo", config_revision="1")
+        store.initialize_preflight_steps(key, [config.repositories[0].preflight.steps[0].model_dump()])
+
+        async def record(update):
+            return store.update_preflight_step(
+                key, update.step_index, status=update.status, concurrency_limit=update.concurrency_limit,
+            )
+
+        stats = {}
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+            on_step_update=record, on_output=AsyncMock(), performance=stats, secrets=(), unlimited=manual,
+        )
+        assert result.status == "success" and stats["command_limit"] == 1
+        return store.get_preflight_run(key)["steps"][0], stats
+
+    first, second = sorted(await asyncio.gather(run("a", True), run("b", False)), key=lambda r: r[0]["started_at"])
+    assert second[0]["started_at"] >= first[0]["finished_at"]
+    assert second[1]["queue_seconds"] >= 0.3 and "queue_seconds" not in first[1]
+
+
+def test_bounded_script_stage_parser(monkeypatch):
+    """分块、彩色标题和超长日志不会污染其他阶段，也不识别 pytest 的慢用例汇总标题。"""
+
+    from teamwork_review_agents import ci_performance as timing
+
+    now = 0
+    monkeypatch.setattr(timing.time, "monotonic", lambda: now)
+    results = []
+    tracker = timing.ScriptStages("单脚本", results)
+    tracker.feed("\x1b[32m[G1.")
+    tracker.feed("1] 安装\x1b[0m\r\n" + "a" * 20000)
+    tracker.feed("[G1.2] 假标题\n================ slowest 20 durations ================\n")
+    now = 7
+    tracker.feed("===== 准备：测试 =====\n")
+    now = 10
+    tracker.finish()
+    assert [(s["name"], s["seconds"]) for s in results] == [("[G1.1] 安装", 7), ("准备：测试", 3)]
+    tracker.feed("::group::任意标题\n::endgroup::\n" * 500)
+    tracker.finish()
+    assert len(results) == 100 and all("seconds" in stage for stage in results)
+
+
+async def test_parallel_stage_timing_after_redaction(tmp_path):
+    """各并行进程在添加步骤前缀前计时，限制标题长度且不展示敏感值。"""
+
+    config = configuration(
+        tmp_path, parallel_enabled=True,
+        steps=[{"name": name, "depends_on": [], "command": [sys.executable, "-c",
+                "print('[TRA:stage] fake-secret 检查',flush=True); import time; time.sleep(0.4)"]}
+               for name in ("甲", "乙")],
+    )
+    stats = {}
+    result = await run_ci_pipeline(
+        config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+        on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=("fake-secret",),
+    )
+    assert result.status == "success" and "fake-secret" not in str(stats) + result.output
+    assert {r["step"] for r in stats["script_stages"]} == {"甲", "乙"}
+    assert all(r["seconds"] > 0 and r["name"] == "******** 检查" for r in stats["script_stages"])
+
+
+async def test_runtime_under_venv_needs_prepared_parent(tmp_path):
+    """恢复子目录不能提前创建无效的 .venv，已有虚拟环境则可安全复用。"""
+
+    config = configuration(
+        tmp_path, runtime_cache_paths=[".venv/ci-node"],
+        steps=[{"name": "自检", "command": [sys.executable, "-c",
+            "from pathlib import Path; v=Path('.venv'); assert not v.exists() or (v/'pyvenv.cfg').is_file(); "
+            "p=v/'ci-node'; print('cached' if p.exists() else 'install'); p.mkdir(parents=True, exist_ok=True)"]}],
+    )
+    for index, expected in enumerate(("fallback", "miss", "hit")):
+        cwd = tmp_path / str(index)
+        cwd.mkdir()
+        (cwd / "requirements.txt").touch()
+        if index:
+            (cwd / ".venv").mkdir()
+            (cwd / ".venv/pyvenv.cfg").touch()
+        stats = {}
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=cwd, environment=build_preflight_environment(),
+            on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(),
+        )
+        assert result.status == "success" and stats["runtime_cache"] == expected
+        assert ("cached" in result.output) == (expected == "hit")
+
+
+async def test_capacity_rechecked_when_host_recovers(tmp_path, monkeypatch):
+    """排队中重新评估资源，空闲后无需等现有命令结束即可使用第二个名额。"""
+
+    config = configuration(tmp_path)
+    limits = iter([(1, "繁忙"), (2, "空闲")])
+    monkeypatch.setattr("teamwork_review_agents.preflight.command_capacity", lambda *_: next(limits))
+    attempts = []
+
+    async def admit(update):
+        """模拟已经有一条命令占用名额。"""
+
+        if update.status == "running":
+            attempts.append(update.concurrency_limit)
+            return update.concurrency_limit > 1
+
+    stats = {}
+    logs = AsyncMock()
+    result = await run_ci_pipeline(
+        config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+        on_step_update=admit, on_output=logs, performance=stats, secrets=(),
+    )
+    assert result.status == "success" and attempts == [1, 2]
+    assert stats["command_limit"] == 2 and stats["queue_seconds"] > 0
+    assert str(logs.await_args_list).count("等待全局名额") == 1
