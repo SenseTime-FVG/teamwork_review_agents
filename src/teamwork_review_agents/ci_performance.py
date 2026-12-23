@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 
@@ -43,6 +43,71 @@ def command_capacity(shared: bool, ceiling: int | None) -> tuple[int | None, str
             _sample_expiry = time.monotonic() + 2
         limit, reason = _sample
     return min(ceiling, limit) if ceiling else limit, reason
+
+
+class CIExecutionClock:
+    """整次 CI 共享执行预算。只有本次运行纯等全局名额时才暂停计时。"""
+
+    def __init__(self, timeout_seconds: float | None) -> None:
+        self._started = time.monotonic()
+        self._timeout = timeout_seconds
+        self._running: set[int] = set()
+        self._waiting: dict[int, float] = {}
+        self._paused_at: float | None = None
+        self._paused_seconds = 0.0
+        self._command_wait = 0.0
+
+    def is_waiting(self, index: int) -> bool:
+        """同一等待期间反复申请名额只记录一次调度日志。"""
+
+        return index in self._waiting
+
+    def update(self, index: int, state: Literal["waiting", "running", "finished"]) -> None:
+        """事件循环内按准入结果更新，重叠等待只暂停一次，有分支执行就恢复。"""
+
+        now = time.monotonic()
+        if state == "waiting":
+            self._waiting.setdefault(index, now)
+        else:
+            if index in self._waiting:
+                self._command_wait += now - self._waiting.pop(index)
+            if state == "running":
+                self._running.add(index)
+            else:
+                self._running.discard(index)
+
+        if self._waiting and not self._running:
+            if self._paused_at is None:
+                self._paused_at = now
+        elif self._paused_at is not None:
+            self._paused_seconds += now - self._paused_at
+            self._paused_at = None
+
+    def finish_phase(self) -> None:
+        """取消或异常可能没有步骤终态，结清等待后下一阶段可复用步骤编号。"""
+
+        for index in self._running.union(self._waiting):
+            self.update(index, "finished")
+
+    def elapsed(self) -> float:
+        """扣除纯排队的实际执行耗时，准备、快照和所有检查共享同一时间轴。"""
+
+        end = self._paused_at if self._paused_at is not None else time.monotonic()
+        return end - self._started - self._paused_seconds
+
+    def remaining(self) -> float | None:
+        """手动预热不设截止时间，但仍统计等待。"""
+
+        return None if self._timeout is None else self._timeout - self.elapsed()
+
+    def record_wait(self, performance: dict[str, Any]) -> None:
+        """纯排队按实际时间统计，另保留各命令含重叠部分的累计等待。"""
+
+        now = time.monotonic()
+        pending = now - self._paused_at if self._paused_at is not None else 0.0
+        performance["queue_only_seconds"] = self._paused_seconds + pending
+        if self._waiting or self._command_wait:
+            performance["queue_seconds"] = self._command_wait + sum(now - start for start in self._waiting.values())
 
 
 # 只识别独占一行的显式标题。普通 pytest 进度行及长日志不产生记录。

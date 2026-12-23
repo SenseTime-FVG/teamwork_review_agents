@@ -395,6 +395,67 @@ async def test_shared_admission_for_manual_and_event_commands(tmp_path, monkeypa
     first, second = sorted(await asyncio.gather(run("a", True), run("b", False)), key=lambda r: r[0]["started_at"])
     assert second[0]["started_at"] >= first[0]["finished_at"]
     assert second[1]["queue_seconds"] >= 0.3 and "queue_seconds" not in first[1]
+    assert first[1]["queue_only_seconds"] == 0
+    assert second[1]["queue_only_seconds"] == second[1]["queue_seconds"]
+
+
+def test_queue_clock_accounts_only_for_idle_intervals(monkeypatch):
+    """并行等待按时间并集扣除，执行和等待重叠的部分仍然消耗总预算。"""
+
+    from teamwork_review_agents import ci_performance as timing
+
+    now = 0
+    monkeypatch.setattr(timing.time, "monotonic", lambda: now)
+    clock = timing.CIExecutionClock(10)
+    clock.update(0, "waiting")
+    now = 2
+    clock.update(1, "waiting")
+    now = 15
+    assert clock.remaining() == 10
+    clock.update(0, "running")
+    now = 19
+    clock.update(0, "finished")
+    now = 24
+    assert clock.remaining() == 6
+    clock.finish_phase()
+    stats = {}
+    clock.record_wait(stats)
+    # 两条命令分别等了 15 和 22 秒，本次 CI 只有前 15 和后 5 秒完全空闲。
+    assert stats == {"queue_only_seconds": 20, "queue_seconds": 37}
+    now = 30
+    assert clock.remaining() == 0
+
+
+async def test_prepare_and_check_share_budget_across_queues(tmp_path):
+    """两个阶段各等待三轮后，正式检查只拿到扣除准备执行时间的剩余预算。"""
+
+    config = configuration(
+        tmp_path, timeout_seconds=1, parallel_enabled=True,
+        prepare_steps=[{"name": "准备", "command": [sys.executable, "-c", "import time; time.sleep(0.3)"]}],
+    )
+    config.runtime.ci_shared_host = False
+    attempts = [0, 0]
+    admitted = []
+
+    async def admit(update):
+        """按本次运行的全局步骤编号模拟两次排队。"""
+
+        if update.status == "running":
+            attempts[update.step_index] += 1
+            if attempts[update.step_index] <= 3:
+                return False
+            admitted.append(update.timeout_seconds)
+
+    stats = {}
+    async with asyncio.timeout(5):
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+            on_step_update=admit, on_output=AsyncMock(), performance=stats, secrets=(),
+        )
+    assert result.status == "success" and attempts == [4, 4]
+    assert 0 < admitted[1] <= admitted[0] - 0.3
+    assert stats["queue_seconds"] == stats["queue_only_seconds"] >= 1.2
+    assert 0.3 <= stats["prepare_seconds"] + stats["check_seconds"] < 1
 
 
 def test_bounded_script_stage_parser(monkeypatch):

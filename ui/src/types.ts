@@ -875,6 +875,8 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
     runtime_save_seconds?: number;
     command_limit?: number;
     limit_reason?: string;
+    // 纯排队按本次 CI 的实际等待统计，旧记录只有按命令累加的 queue_seconds。
+    queue_only_seconds?: number;
     queue_seconds?: number;
     script_stages?: { step: string; name: string; seconds: number }[];
     setup_seconds?: number;

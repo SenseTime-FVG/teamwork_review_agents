@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 import yaml
 
-from .ci_performance import ScriptStages, command_capacity
+from .ci_performance import CIExecutionClock, ScriptStages, command_capacity
 from .ci_snapshot import CISnapshot
 from .workspace_snapshot import WorkspaceSnapshotError, WorkspaceSnapshotCancelled
 from .config import AgentWorkspaceConfig, AppConfig, PreflightConfig, RepositoryConfig
@@ -255,15 +255,13 @@ async def _read_bounded_stream(
 async def _execute_parallel_checks(
     config: PreflightConfig, *, cwd: Path, environment: dict[str, str],
     on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
-    cancel_check: CancelCheck | None, unlimited: bool, command_wrapper: CommandWrapper | None,
+    cancel_check: CancelCheck | None, clock: CIExecutionClock, command_wrapper: CommandWrapper | None,
     operation_name: str, cancellation_message: str, redactor: SecretRedactor | None,
     script_stages: list[dict[str, Any]] | None,
 ) -> StepExecutionOutcome:
-    """按前置关系补充可运行的检查，所有分支共享总截止时间。"""
+    """按前置关系补充可运行的检查，所有分支共享执行预算。"""
 
     graph = config.check_dependencies()
-    loop = asyncio.get_running_loop()
-    deadline = None if unlimited else loop.time() + config.timeout_seconds
     indices = {step.name: index for index, step in enumerate(config.steps)}
     waiting = dict.fromkeys(graph)
     active: dict[str, asyncio.Task[StepExecutionOutcome]] = {}
@@ -286,10 +284,7 @@ async def _execute_parallel_checks(
         nonlocal first_failure
         index = indices[name]
         step = config.steps[index]
-        remaining = config.timeout_seconds if deadline is None else deadline - loop.time()
-        single = config.model_copy(update={
-            "steps": [step], "parallel_enabled": False, "timeout_seconds": remaining,
-        })
+        single = config.model_copy(update={"steps": [step], "parallel_enabled": False})
         label = redactor.text(name) if redactor else name
         heading = True
 
@@ -316,9 +311,9 @@ async def _execute_parallel_checks(
                 if on_output:
                     await on_output(tagged)
 
-        outcome = await execute_preflight_steps(
+        outcome = await _execute_serial_steps(
             single, cwd=cwd, environment=environment, on_step_update=record, on_output=log,
-            cancel_check=cancelled, unlimited=unlimited, command_wrapper=command_wrapper,
+            cancel_check=cancelled, clock=clock, command_wrapper=command_wrapper,
             operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
             script_stages=script_stages,
         )
@@ -394,19 +389,46 @@ async def execute_preflight_steps(
     cancellation_message: str = "用户取消了手动 CI",
     redactor: SecretRedactor | None = None,
     script_stages: list[dict[str, Any]] | None = None,
+    clock: CIExecutionClock | None = None,
 ) -> StepExecutionOutcome:
     """按配置选择正式检查调度方式。准备阶段、Agent 和旧配置保留原执行顺序。"""
 
-    if isinstance(config, PreflightConfig) and config.parallel_enabled:
-        return await _execute_parallel_checks(
-            config, cwd=cwd, environment=environment, on_step_update=on_step_update, on_output=on_output,
-            cancel_check=cancel_check, unlimited=unlimited, command_wrapper=command_wrapper,
+    clock = clock or CIExecutionClock(None if unlimited else config.timeout_seconds)
+
+    async def record(update: PreflightStepUpdate) -> bool | None:
+        """使用还原后的分支编号计时，申请被拒时不能把该步骤算作执行中。"""
+
+        accepted = await on_step_update(update) if on_step_update else None
+        if update.status == "running":
+            clock.update(update.step_index, "waiting" if accepted is False else "running")
+        else:
+            clock.update(update.step_index, "finished")
+        return accepted
+
+    parallel = isinstance(config, PreflightConfig) and config.parallel_enabled
+    execute = _execute_parallel_checks if parallel else _execute_serial_steps
+    try:
+        return await execute(
+            config, cwd=cwd, environment=environment,
+            on_step_update=record if isinstance(config, PreflightConfig) else on_step_update, on_output=on_output,
+            cancel_check=cancel_check, clock=clock, command_wrapper=command_wrapper,
             operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
             script_stages=script_stages,
         )
+    finally:
+        clock.finish_phase()
+
+
+async def _execute_serial_steps(
+    config: PreflightConfig | AgentWorkspaceConfig, *, cwd: Path, environment: dict[str, str],
+    on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
+    cancel_check: CancelCheck | None, clock: CIExecutionClock, command_wrapper: CommandWrapper | None,
+    operation_name: str, cancellation_message: str, redactor: SecretRedactor | None,
+    script_stages: list[dict[str, Any]] | None,
+) -> StepExecutionOutcome:
+    """串行执行命令。并行分支也用此入口，但不重置共享的执行预算。"""
 
     loop = asyncio.get_running_loop()
-    deadline = None if unlimited else loop.time() + config.timeout_seconds
     output = ""
     steps = (
         config.prepare_steps
@@ -418,7 +440,7 @@ async def execute_preflight_steps(
         heading = f"\n[{step.name}]\n"
         if redactor:
             heading = redactor.text(heading)
-        # 全局名额和步骤状态在同一事务内申请。等待时仍检查取消及整次 CI 的截止时间。
+        # 等待时仍响应取消，其他并行分支也可能耗尽本次 CI 的执行预算。
         while True:
             if cancel_check is not None and cancel_check():
                 return StepExecutionOutcome(
@@ -427,7 +449,7 @@ async def execute_preflight_steps(
                     output=output,
                     error=cancellation_message,
                 )
-            remaining = None if deadline is None else deadline - loop.time()
+            remaining = clock.remaining()
             if remaining is not None and remaining <= 0:
                 error = f"{operation_name} 总运行时间超时"
                 await _emit_step_update(
@@ -447,7 +469,7 @@ async def execute_preflight_steps(
                 )
             step_timeout = (
                 None
-                if unlimited
+                if remaining is None
                 else min(float(step.timeout_seconds or remaining), float(remaining))
             )
             update = PreflightStepUpdate(step_index, "running", timeout_seconds=step_timeout)
@@ -550,8 +572,10 @@ async def execute_preflight_steps(
         step_deadline = (
             None if step_timeout is None else loop.time() + step_timeout
         )
-        if deadline is not None and step_deadline is not None:
-            step_deadline = min(deadline, step_deadline)
+        # 命令已获准，在它结束前共享时钟不会暂停。扣掉准入和进程启动的耗时。
+        remaining = clock.remaining()
+        if remaining is not None and step_deadline is not None:
+            step_deadline = min(loop.time() + remaining, step_deadline)
         while not (process_waiter.done() and output_reader.done()):
             if cancel_check is not None and cancel_check():
                 cancelled = True
@@ -686,7 +710,7 @@ async def run_ci_pipeline(
         raise ValueError("CI 变量与平台管理的环境变量冲突")
     environment.update(variables)
     redactor = SecretRedactor([*secrets, *(v for k, v in variables.items() if ci.environment[k].secret)])
-    deadline = None if unlimited else time.monotonic() + ci.timeout_seconds
+    clock = CIExecutionClock(None if unlimited else ci.timeout_seconds)
     message = "用户取消了手动 CI" if unlimited else "已有新提交，旧版 CI 已停止"
     performance["snapshot"] = "disabled"
     snapshot = None
@@ -696,7 +720,8 @@ async def run_ci_pipeline(
     def interrupted() -> bool:
         """归档工作线程同步检查取消和总超时，不在逐文件循环中查询数据库。"""
 
-        return bool(cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline)
+        remaining = clock.remaining()
+        return bool(cancel_check and cancel_check()) or (remaining is not None and remaining <= 0)
 
     stages: list[dict[str, Any]] = []
 
@@ -704,14 +729,6 @@ async def run_ci_pipeline(
         """两个阶段共用总超时和连续的步骤编号。"""
 
         offset = 0 if preparing else len(ci.prepare_steps)
-        waiting: dict[int, float] = {}
-
-        def finish_wait(index: int) -> None:
-            """按命令累计排队时间，含并行分支重叠的部分。"""
-
-            if index in waiting:
-                elapsed = time.monotonic() - waiting.pop(index)
-                performance["queue_seconds"] = performance.get("queue_seconds", 0.0) + elapsed
 
         async def record(update: PreflightStepUpdate) -> bool | None:
             """以全局编号回写步骤，保护可能含敏感值的启动错误。"""
@@ -727,39 +744,35 @@ async def run_ci_pipeline(
                     return False
                 if limit is not None:
                     performance.update(command_limit=limit, limit_reason=reason)
+                # 获准时随运行状态持久化截至当前的排队统计。
+                clock.record_wait(performance)
             accepted = await on_step_update(replace(
                 update, step_index=index, concurrency_limit=limit,
                 error=redactor.text(update.error) if update.error else None,
             ))
-            if update.status == "running" and accepted is False:
-                if index not in waiting:
-                    waiting[index] = time.monotonic()
-                    await on_output(f"\n[CI 调度] 步骤 {index + 1} 等待全局名额（{reason}，上限 {limit}）。\n")
-            else:
-                finish_wait(index)
+            if update.status == "running" and accepted is False and not clock.is_waiting(update.step_index):
+                await on_output(f"\n[CI 调度] 步骤 {index + 1} 等待全局名额（{reason}，上限 {limit}）。\n")
             return accepted
 
-        remaining = ci.timeout_seconds if deadline is None else deadline - time.monotonic()
         phase = ci.model_copy(update={
-            "steps": ci.prepare_steps if preparing else ci.steps, "timeout_seconds": remaining,
+            "steps": ci.prepare_steps if preparing else ci.steps,
             # 依赖准备始终在同一个工作区内串行完成。
             "parallel_enabled": ci.parallel_enabled and not preparing,
         })
-        start = time.monotonic()
+        start = clock.elapsed()
         try:
             outcome = await execute_preflight_steps(
                 phase, cwd=cwd, environment=environment, on_step_update=record, on_output=on_output,
-                cancel_check=cancel_check, unlimited=unlimited, cancellation_message=message, redactor=redactor,
+                cancel_check=cancel_check, clock=clock, cancellation_message=message, redactor=redactor,
                 script_stages=stages,
             )
             return replace(outcome, error=redactor.text(outcome.error) if outcome.error else None)
         finally:
-            for index in list(waiting):
-                finish_wait(index)
+            clock.record_wait(performance)
             if stages:
                 # 取消期间未结束的标题没有可靠耗时，不能作为已完成的阶段发送给前端。
                 performance["script_stages"] = [stage for stage in stages if "seconds" in stage]
-            performance["prepare_seconds" if preparing else "check_seconds"] = time.monotonic() - start
+            performance["prepare_seconds" if preparing else "check_seconds"] = clock.elapsed() - start
 
     async def restore(*, runtime: bool) -> tuple[CISnapshot | None, bool]:
         """依赖和工具在各自阶段恢复，归档损坏时保留计划供成功后重建。"""

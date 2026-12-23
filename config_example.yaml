@@ -332,7 +332,8 @@ web:
 #       # 仅运行可信内部 PR；环境会过滤，但这不是容器或系统级安全沙箱。
 #       # 应同时将此名称配置为 GitHub Ruleset 的 required status check。
 #       status_context: teamwork/local-ci
-#       # 全部步骤共享的总超时和最大持久化日志字节数。
+#       # 准备、缓存和正式检查共享执行超时。仅等待全局名额时暂停，有命令执行时继续计时。
+#       # max_output_bytes 控制最大持久化日志字节数。
 #       timeout_seconds: 1800
 #       max_output_bytes: 1000000
 #       # command 是参数数组，不经过 shell；按顺序执行，首个失败即停止。
