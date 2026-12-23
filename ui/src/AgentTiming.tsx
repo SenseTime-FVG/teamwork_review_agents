@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { agentPhases, agentTimingLive, agentTotalDuration, contextUsage, eventDuration, eventTimingLive } from "./agentPerformance";
-import type { EventTiming } from "./agentPerformance";
+import { agentPhases, agentTimingLive, contextUsage, eventDuration, eventTimingLive, totalDuration } from "./agentPerformance";
+import type { EventTiming, TotalTiming } from "./agentPerformance";
 import type { RunDetail } from "./types";
 
 type TimingProps = { run: RunDetail; active: boolean };
@@ -27,9 +27,10 @@ export function EventElapsed({ run, active, reused }: { run: EventTiming; active
   </span>;
 }
 
-export function AgentElapsed({ run, active }: TimingProps) {
+// 汇总时间在完成后显示到百分之一秒，卡片列表仍使用整秒。
+export function TotalElapsed({ run, active }: { run: TotalTiming; active: boolean }) {
   const now = useElapsedClock(active && agentTimingLive(run));
-  return <strong>{agentTotalDuration(run, now)}</strong>;
+  return <strong>{totalDuration(run, now)}</strong>;
 }
 
 const snapshots: Record<string, string> = {
@@ -48,7 +49,7 @@ export function AgentTiming({ run, active }: TimingProps) {
     <div className="agent-timing-header">
       <div className="agent-timing-total">
         <h3>本次尝试总耗时</h3>
-        <AgentElapsed run={run} active={active} />
+        <TotalElapsed run={run} active={active} />
       </div>
       {snapshot && <span className={report?.snapshot_status === "restored" ? "status-pill status-completed" : "event-detail-count"}>
         依赖快照 · {snapshot}

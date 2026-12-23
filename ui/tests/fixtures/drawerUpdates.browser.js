@@ -12,9 +12,11 @@ async (page) => {
     source_branch: "feature", target_branch: "main", labels: [], head_sha: "a".repeat(40),
     updated_at: "2026-10-09T01:00:00Z", pipeline_status: "success", merge_status: "clean",
   };
+  const discovered = Math.floor(Date.now() / 1000) - 1035;
   const event = {
     repository_id: "demo", number: 42, event_id: "evt", event_type: "change_request.discovered",
     occurred_at: change.updated_at, origin: "scanner", status: "completed", attempts: 1,
+    created_at: discovered, updated_at: discovered + 1065,
     trigger_count: 1, agent_completed_count: 1, error: "仅用于渲染的错误",
   };
   const run = {
@@ -112,11 +114,27 @@ async (page) => {
     // 运行树中子 Agent 紧跟父节点，随后才是下一条尚未调度的根任务。
     check(durations.slice(0, 5).join(",") === "9 分 38 秒,1 分 15 秒,7 分 25 秒,2 分 16 秒,—", "卡片耗时错误 " + durations);
     check(await cards.nth(1).getByText("原始耗时").isVisible(), "复用 CI 缺少标记");
-    await page.waitForFunction(before => document.querySelectorAll(".event-elapsed strong")[5]?.textContent !== before, durations[5]);
+    // 事件本身已处理，还有子运行时仍须计时。下一轮接口轮询取得结果后固定为 17 分 14.76 秒。
+    const summary = page.locator(".event-timeline");
+    const total = summary.locator(".event-total strong");
+    await summary.getByText("进行中", { exact: true }).waitFor();
+    const beforeTick = await total.innerText();
+    await page.waitForFunction(([before, seconds]) =>
+      document.querySelectorAll(".event-execution-card .event-elapsed strong")[5]?.textContent !== before
+        && document.querySelector(".event-timeline .event-total strong")?.textContent !== seconds, [durations[5], beforeTick]);
+    const last = responses["/api/events/evt"].agent_runs[1];
+    last.run_status = "completed";
+    last.finished_at = discovered + 1034.759;
+    await page.waitForFunction(end =>
+      document.querySelector(".event-timeline > span:last-child strong")?.textContent === new Date(end * 1000).toLocaleString("zh-CN"),
+      last.finished_at);
+    check(await total.innerText() === "17 分 14.76 秒", "未按最晚子运行结束时间停表");
+    check(await summary.evaluate((el, start) => el.innerText.includes(new Date(start * 1000).toLocaleString("zh-CN")), discovered), "未按入库时间计算");
     const columns = await cards.locator(".event-elapsed").evaluateAll(nodes => nodes.map(el => el.getBoundingClientRect().left));
     check(Math.max(...columns) - Math.min(...columns) < 1, "耗时列未对齐");
     await page.setViewportSize({ width: 360, height: 580 });
     check(await cards.evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)), "窄屏卡片溢出");
+    check(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "窄屏事件总耗时溢出");
     await page.setViewportSize({ width: 1280, height: 580 });
     await cards.nth(2).click();
     await checkTabs(agents.first());
@@ -133,6 +151,7 @@ async (page) => {
     await agents.first().locator(".children-list button").waitFor();
     await dialogs.first().locator(".event-record-card").waitFor();
     await dialogs.nth(1).locator(".event-record-card").first().waitFor();
+    check(await total.innerText() === "17 分 14.76 秒", "重载后事件总耗时变化");
     const after = await bodies.evaluateAll(nodes => nodes.map(el => el.scrollTop));
     check(JSON.stringify(after) === JSON.stringify(offsets), "嵌套位置不一致 " + offsets + " → " + after);
     await close();

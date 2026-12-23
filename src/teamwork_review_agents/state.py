@@ -4433,6 +4433,7 @@ class StateStore:
                 """,
                 (event_id,),
             ).fetchall()
+            # 失败诊断不属于普通规则调度树，事件计时只需它的状态和起止时间。
             preflight_rows = connection.execute(
                 """
                 SELECT preflight.run_id, preflight.repository_id,
@@ -4442,10 +4443,15 @@ class StateStore:
                        preflight.exit_code,
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
-                       link.reused, link.linked_at
+                       link.reused, link.linked_at,
+                       diagnosis.status AS diagnosis_status,
+                       diagnosis.created_at AS diagnosis_created_at,
+                       diagnosis.finished_at AS diagnosis_finished_at
                 FROM event_preflight_links AS link
                 JOIN preflight_runs AS preflight
                     ON preflight.run_id = link.run_id
+                LEFT JOIN preflight_diagnoses AS diagnosis
+                    ON diagnosis.preflight_run_id = link.run_id
                 WHERE link.event_id = ?
                 ORDER BY link.linked_at DESC, link.id DESC
                 """,

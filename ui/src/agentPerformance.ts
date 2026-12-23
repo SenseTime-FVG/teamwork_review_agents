@@ -1,6 +1,6 @@
-import type { AgentPerformance, RunSummary } from "./types";
+import type { AgentPerformance, EventDetailRecord, RunSummary } from "./types";
 
-type Attempt = Pick<RunSummary, "started_at" | "finished_at" | "status">;
+export type TotalTiming = Pick<RunSummary, "started_at" | "finished_at" | "status">;
 // 事件可能只有调度记录，关联的运行尚未创建。
 export type EventTiming = { status: string; started_at?: number | null; finished_at?: number | null };
 
@@ -18,12 +18,12 @@ function durationLabel(seconds: number) {
 }
 
 // 有结束时间就立即停表，历史终态记录缺少结束时间时也不继续计时。
-export function agentTimingLive(run: Attempt) {
+export function agentTimingLive(run: TotalTiming) {
   return run.finished_at == null && ["queued", "preparing", "running"].includes(run.status);
 }
 
-// 两个页签都使用本次尝试的时间戳，避免累加已四舍五入的阶段用时。
-export function agentTotalDuration(run: Attempt, now: number) {
+// 事件与单次运行的总耗时都按时间戳计算，避免累加已四舍五入的阶段用时。
+export function totalDuration(run: TotalTiming, now: number) {
   if (run.started_at == null) return "—";
   if (run.finished_at != null) return durationLabel(run.finished_at - run.started_at);
   return agentTimingLive(run) ? durationLabel(Math.floor(now - run.started_at)) : "—";
@@ -41,6 +41,41 @@ export function eventDuration(run: EventTiming, now: number) {
   const seconds = end - run.started_at;
   if (run.finished_at != null && seconds > 0 && seconds < 1) return "< 1 秒";
   return durationLabel(Math.floor(seconds));
+}
+
+// 从首次入库计时。并行任务以及重复出现在调度表和运行树中的根任务只取最晚结束时间。
+export function eventTimeline(event: EventDetailRecord): TotalTiming {
+  const start = event.created_at;
+  const unsettled = ["pending", "processing", "triggered", "waiting_for_space"].includes(event.status)
+    || event.retry_pending === true;
+  let running = unsettled;
+  let last: number | null = null;
+  function include(status?: string | null, end?: number | null) {
+    if (end != null && end >= start) {
+      last = Math.max(last ?? start, end);
+    } else if (end == null && ["queued", "preparing", "running"].includes(status ?? "")) {
+      running = true;
+    }
+  }
+
+  // 终态事件可能留下没有创建运行的调度占位，不能因此一直计时。
+  for (const dispatch of event.dispatches) {
+    if (dispatch.run_id) include(dispatch.run_status, dispatch.finished_at);
+  }
+  for (const agent of event.agent_runs ?? []) include(agent.run_status, agent.finished_at);
+  for (const ci of event.preflights ?? (event.preflight ? [event.preflight] : [])) {
+    if (!ci.reused) include(ci.status, ci.finished_at);
+    // 同一 CI 可能在复用时首次触发诊断，只归入当时仍在处理的事件。
+    const diagnosisStart = ci.diagnosis_created_at;
+    if (diagnosisStart != null && diagnosisStart >= start && (unsettled || diagnosisStart <= event.updated_at)
+        && ci.diagnosis_status !== "skipped") {
+      include(ci.diagnosis_status, ci.diagnosis_finished_at);
+    }
+  }
+
+  // 无匹配任务或仅复用历史结果时，按事件本身的结算时间收尾。
+  const settledAt = event.updated_at >= start ? event.updated_at : null;
+  return { status: running ? "running" : "completed", started_at: start, finished_at: running ? null : last ?? settledAt };
 }
 
 // 只显示实际记录到的阶段，按执行顺序排列。模型排队时间不重复计入推理。

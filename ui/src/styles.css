@@ -789,6 +789,11 @@ tbody tr:last-child td { border-bottom: 0; }
 .event-execution-card { grid-template-columns: 42% minmax(0, 1fr) auto 18px; }
 .event-elapsed { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 7px; color: var(--muted); font-size: 10px; }
 .event-elapsed strong { color: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 事件总耗时突出显示，抽屉变窄时起止时间依次换行。 */
+.event-timeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); gap: 12px 18px; align-items: center; margin: 16px 0; }
+.event-timeline > span { display: grid; gap: 5px; color: #a5b4c8; font-size: 11px; }
+.event-timeline strong { color: var(--text); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.event-timeline .event-total strong { color: var(--bright); font-size: 20px; font-weight: 650; }
 /* 抽屉较窄时允许耗时独占第二行，给状态和长名称留出空间。 */
 @container (max-width: 440px) {
   .event-execution-card { grid-template-columns: minmax(0, 1fr) auto 12px; gap: 6px 8px; }

@@ -805,13 +805,18 @@ export type EventPreflightSummary = {
   finished_at?: number | null;
   reused: number | boolean;
   linked_at: number;
+  // 只接受诊断计时元数据，报告正文仍由 CI 详情按需加载。
+  diagnosis_status?: string | null;
+  diagnosis_created_at?: number | null;
+  diagnosis_finished_at?: number | null;
 };
 
 export type EventDetailRecord = EventRecord & {
+  retry_pending?: boolean;
   change_request_url?: string | null;
   dispatches: EventDispatchDetail[];
   agent_runs: EventAgentRunSummary[];
-  preflights: EventPreflightSummary[];
+  preflights?: EventPreflightSummary[];
   preflight?: EventPreflightSummary | null;
 };
 
