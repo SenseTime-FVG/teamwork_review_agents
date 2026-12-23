@@ -148,6 +148,13 @@ class StateStore:
                 ON event_inbox(json_extract(payload, '$.batch_id'))
                 WHERE json_extract(payload, '$.origin') = 'manual';
 
+                -- 仅记录部分规则被合并的事件，保留其他规则的独立执行和重试机会。
+                CREATE TABLE IF NOT EXISTS event_rule_suppressions (
+                    event_id TEXT NOT NULL REFERENCES event_inbox(event_id) ON DELETE CASCADE,
+                    rule_name TEXT NOT NULL,
+                    PRIMARY KEY(event_id, rule_name)
+                );
+
                 CREATE TABLE IF NOT EXISTS event_agent_dispatches (
                     event_id TEXT NOT NULL,
                     idempotency_key TEXT NOT NULL,
@@ -1506,30 +1513,51 @@ class StateStore:
             ).fetchall()
         return [ChangeEvent.model_validate_json(row["payload"]) for row in rows]
 
-    def pending_events_for_dedup(
-        self,
-        max_attempts: int,
-        limit: int | None = None,
-    ) -> list[ChangeEvent]:
-        """读取当前可调度事件，供扫描批次级去重预处理使用。"""
+    @staticmethod
+    def _inbox_tip(connection: sqlite3.Connection) -> str:
+        """按插入顺序读取最新事件标识，避免按平台活动时间漏掉补采的旧提交。"""
 
-        limit_clause = ""
-        parameters: list[Any] = [max_attempts]
-        if limit is not None:
-            limit_clause = " LIMIT ?"
-            parameters.append(limit)
+        row = connection.execute("SELECT event_id FROM event_inbox ORDER BY rowid DESC LIMIT 1").fetchone()
+        return row["event_id"] if row else ""
+
+    def inbox_tip(self) -> str:
+        """未写入新事件时无需反复反序列化整个排队列表。"""
+
+        with self.connect() as connection:
+            return self._inbox_tip(connection)
+
+    def pending_scan_candidates(self) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
+        """只合并未领取的自动扫描事件，手动批次、已启动的任务和重试保持原上下文。"""
+
         with self.connect() as connection:
             rows = connection.execute(
-                f"""
-                SELECT payload FROM event_inbox
-                WHERE status = 'pending'
-                   OR (status = 'failed' AND attempts < ? AND retryable = 1)
-                ORDER BY created_at ASC, event_id ASC
-                {limit_clause}
-                """,
-                parameters,
+                """
+                SELECT event_id, payload,
+                    (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
+                     WHERE s.event_id = e.event_id) AS suppressed
+                FROM event_inbox e
+                WHERE status = 'pending' AND attempts = 0
+                  AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
+                  AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id = e.event_id)
+                  AND NOT EXISTS (SELECT 1 FROM event_preflight_links l WHERE l.event_id = e.event_id)
+                ORDER BY e.rowid
+                """
             ).fetchall()
-        return [ChangeEvent.model_validate_json(row["payload"]) for row in rows]
+        return (
+            [ChangeEvent.model_validate_json(row["payload"]) for row in rows],
+            {row["event_id"]: set(json.loads(row["suppressed"])) for row in rows if row["suppressed"] != "[]"},
+        )
+
+    def suppress_event_rules(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """按事件和规则持久化部分去重，避免较新的事件完成后旧调用在下一轮复活。"""
+
+        with self.connect() as connection:
+            connection.executemany(
+                """INSERT OR IGNORE INTO event_rule_suppressions (event_id, rule_name)
+                   SELECT event_id, ? FROM event_inbox
+                   WHERE event_id = ? AND status = 'pending' AND attempts = 0""",
+                ((rule, event_id) for event_id, rule in pairs),
+            )
 
     def pending_event_resources(
         self,
@@ -1702,36 +1730,42 @@ class StateStore:
         return tuple(event_id for event_id in ids if event_id in matched_ids)
 
     def claim_event(self, event_id: str, max_attempts: int) -> bool:
-        """原子领取一个事件，并限制总尝试次数。"""
+        """单事件领取沿用批次的原子检查。"""
 
-        now = time.time()
+        return bool(self.claim_event_batch([event_id], max_attempts))
+
+    def claim_event_batch(
+        self, event_ids: Sequence[str], max_attempts: int, *, expected_tip: str | None = None,
+    ) -> dict[str, set[str]] | None:
+        """在同一事务复查队尾并领取批次。None 表示已有新事件，须先重新去重。"""
+
+        if not event_ids:
+            return {}
+        placeholders = ",".join("?" for _ in event_ids)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT status, attempts, retryable FROM event_inbox WHERE event_id = ?",
-                (event_id,),
-            ).fetchone()
-            if (
-                row is None
-                or row["status"] not in {"pending", "failed"}
-                or (row["status"] == "failed" and not row["retryable"])
-                or row["attempts"] >= max_attempts
-            ):
-                connection.rollback()
-                return False
-            connection.execute(
-                """
-                UPDATE event_inbox
-                SET status = 'processing', attempts = attempts + 1,
-                    error = NULL, queue_reason = NULL, unmatched_reason = NULL,
-                    error_code = NULL, retryable = 1,
-                    updated_at = ?
-                WHERE event_id = ?
-                """,
-                (now, event_id),
+            if expected_tip is not None and self._inbox_tip(connection) != expected_tip:
+                return None
+            rows = connection.execute(
+                f"""SELECT e.event_id, s.rule_name FROM event_inbox e
+                    LEFT JOIN event_rule_suppressions s ON s.event_id = e.event_id
+                    WHERE e.event_id IN ({placeholders}) AND e.attempts < ?
+                      AND (e.status = 'pending' OR (e.status = 'failed' AND e.retryable = 1))""",
+                (*event_ids, max_attempts),
+            ).fetchall()
+            claimed: dict[str, set[str]] = {}
+            for row in rows:
+                suppressed = claimed.setdefault(row["event_id"], set())
+                if row["rule_name"] is not None:
+                    suppressed.add(row["rule_name"])
+            now = time.time()
+            connection.executemany(
+                """UPDATE event_inbox SET status = 'processing', attempts = attempts + 1,
+                   error = NULL, queue_reason = NULL, unmatched_reason = NULL,
+                   error_code = NULL, retryable = 1, updated_at = ? WHERE event_id = ?""",
+                ((now, event_id) for event_id in claimed),
             )
-            connection.commit()
-        return True
+        return claimed
 
     def record_event_dispatches(
         self,

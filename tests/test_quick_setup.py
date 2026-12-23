@@ -510,9 +510,9 @@ def test_setup_preflight_preview_and_save(setup_manager, kind, base_url, remote)
     assert saved.status_code == 200, saved.text
     config = ConfigManager(manager.path).config
     repository = config.repository_map()[preview.json()["repository_id"]]
-    # 旧客户端提交的字段不扩写新开关，运行时默认禁用快照及替代取消。
+    # 旧客户端不扩写字段，运行时默认启用源提交变化取消，快照仍须主动开启。
     assert repository.preflight.model_dump(exclude_none=True, exclude_unset=True) == ci
-    assert not repository.preflight.snapshot_enabled and not repository.preflight.cancel_superseded
+    assert not repository.preflight.snapshot_enabled and repository.preflight.cancel_superseded
     assert repository.environment["CI_MODE"].value == "test"
     assert [rule.run_preflight for rule in config.rules] == [False, True, False]
     assert not config.repository_map()["old-a"].preflight.enabled

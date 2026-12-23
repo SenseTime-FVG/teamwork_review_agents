@@ -566,7 +566,7 @@ async def test_preflight_executor_reuses_success_for_same_head_and_revision(
     ]
 
 
-@pytest.mark.parametrize("previous_key", ["current", "legacy", "legacy-rotated-token"])
+@pytest.mark.parametrize("previous_key", ["current", "legacy", "legacy-rotated-token", "previous-default", "previous-generation"])
 async def test_approval_rule_changes_reuse_preflight_until_execution_config_changes(
     tmp_path, monkeypatch, snapshot_factory, previous_key,
 ) -> None:
@@ -611,6 +611,10 @@ async def test_approval_rule_changes_reuse_preflight_until_execution_config_chan
     opened = detect_events(None, snapshot, emit_initial=True)[0]
     first = await PreflightExecutor(original.config, original.store).ensure_passed(opened)
     assert first.status == "success"
+    if previous_key.startswith("previous-"):
+        # 默认值切换前的执行键不含代次，只有同一代才能复用。
+        previous = preflight_idempotency_key(original.config, opened, include_generation=False)
+        original.store.migrate_preflight_key(preflight_idempotency_key(original.config, opened), previous)
     if previous_key.startswith("legacy"):
         legacy_key = stable_hash("preflight", "demo", opened.number, snapshot.head_sha, original.config.revision)
         original.store.migrate_preflight_key(preflight_idempotency_key(original.config, opened), legacy_key)
@@ -623,10 +627,12 @@ async def test_approval_rule_changes_reuse_preflight_until_execution_config_chan
         event for event in detect_events(snapshot, snapshot.model_copy(update={"approvals": 1}))
         if event.type == "change_request.approvals_changed"
     )
+    if previous_key == "previous-generation":
+        approval = approval.model_copy(update={"source_generation": 3})
     assert updated.config.revision != original.config.revision
     second = await PreflightExecutor(updated.config, updated.store).ensure_passed(approval)
     assert second.status == "success"
-    assert second.reused == (previous_key != "legacy-rotated-token")
+    assert second.reused == (previous_key not in {"legacy-rotated-token", "previous-generation"})
     assert (second.run_id == first.run_id) == second.reused
     assert original.store.get_preflight_run(first.run_id)["config_revision"] == original.config.revision
     assert updated.store.load_preflight_result(preflight_idempotency_key(updated.config, approval)).run_id == second.run_id

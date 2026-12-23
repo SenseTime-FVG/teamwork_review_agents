@@ -887,9 +887,13 @@ def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> s
     )
 
 
-def preflight_idempotency_key(config: AppConfig, event: ChangeEvent) -> str:
+def preflight_idempotency_key(
+    config: AppConfig, event: ChangeEvent, *, include_generation: bool | None = None,
+) -> str:
     """按批次最终 Head 与有效 CI 配置返回幂等键。"""
 
+    if include_generation is None:
+        include_generation = config.repository_map()[event.repository_id].preflight.cancel_superseded
     return stable_hash(
         "preflight-execution-v1",
         event.repository_id,
@@ -897,7 +901,7 @@ def preflight_idempotency_key(config: AppConfig, event: ChangeEvent) -> str:
         event.current_snapshot.head_sha,
         _preflight_execution_fingerprint(config, event.repository_id),
         # 强推回同一 SHA 时不能复用曾被新提交取消的那次运行。
-        *([event.source_generation] if config.repository_map()[event.repository_id].preflight.cancel_superseded else []),
+        *([event.source_generation] if include_generation else []),
     )
 
 
@@ -909,14 +913,20 @@ def _load_reusable_preflight(
     cached = store.load_preflight_result(key)
     if cached is not None:
         return cached
-    if config.repository_map()[event.repository_id].preflight.cancel_superseded:
-        # 旧版幂等键没有源代次，不能证明它未被后续推送替代。
-        return None
     head = event.current_snapshot.head_sha
     latest = store.latest_event_preflight_key(event.repository_id, event.number, head)
     if latest is None:
         return None
     old_key, revision = latest
+    if config.repository_map()[event.repository_id].preflight.cancel_superseded:
+        # 默认开关升级前的键不含代次，只有记录本身能证明同一代的终态才可迁移。
+        old = store.load_preflight_result(old_key)
+        if (old is None or old.source_generation != event.source_generation
+                or old.status not in {"success", "failure", "timed_out"}):
+            return None
+        if old_key == preflight_idempotency_key(config, event, include_generation=False):
+            store.migrate_preflight_key(old_key, key)
+            return store.load_preflight_result(key)
     if old_key != stable_hash("preflight", event.repository_id, event.number, head, revision):
         return None
     if revision != config.revision:

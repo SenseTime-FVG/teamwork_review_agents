@@ -302,7 +302,17 @@ Prompt 使用沙盒化 Jinja2 渲染，支持 `{{ VARIABLE }}` 和 `{% if %}` �
 
 MR / PR 规则可以组合事件类型、Agent、仓库范围、JSON 条件、Preflight 和工作区继承。事件覆盖发现、打开、重开、关闭、合并、源分支提交变化、目标分支提交变化、草稿、标签、审批、流水线、合并状态与普通更新。`change_request.commits_changed` 表示源分支 Head 变化，`change_request.target_commits_changed` 表示打开状态变更请求的目标分支 Head 变化。
 
-每条 MR / PR 规则有三个可独立叠加的单轮去重开关：按 MR / PR、按源分支和按目标分支。开启任意多个开关时采用“或”关系：同一扫描周期或一次批量手动触发、同一规则和同一 Agent 下，只要候选事件共享任一启用的键，就归入同一去重组，并且只有原始发生时间最新的匹配事件触发 Preflight 或 Agent。分支去重限定在同一 Provider 和仓库内。被替代的事件仍保留在历史中，不执行本规则，也不会关联获胜事件的 CI 或 Agent；若未触发其他规则，则标记为“未触发”并展示去重原因。
+每条 MR / PR 规则可分别按 MR / PR、源分支、目标分支去重。三个字段都支持以下设置。
+
+| 设置 | 生效范围 |
+| --- | --- |
+| `false`（关闭） | 每个匹配事件独立触发。 |
+| `true`（单轮） | 同一次扫描或一次批量手动触发中，保留原始发生时间最新的事件。 |
+| `across_scans`（跨轮） | 自动扫描中只保留最新一轮尚未开始的匹配任务，同轮继续按原始时间去重。手动触发只在本次批量操作内去重。 |
+
+分支去重限定在同一 Provider 和仓库内，可合并不同 MR / PR 的事件。多个维度按“或”组合。日常审查建议只按 MR / PR 跨轮去重，避免不同 PR 因目标分支相同而相互替代。被替代的事件保留在历史中，其他规则仍可触发。全部匹配规则都被跨轮去重时，列表显示“已去重”，可在“未触发”中筛选。
+
+跨轮去重不停止已经开始的 CI 或 Agent。同一 PR 的目标分支更新或审批变化可以产生新的审查，但不会取消旧 CI。源提交变化时是否停止旧版自动 CI 由仓库的 `preflight.cancel_superseded` 独立控制。
 
 定时规则支持正整数分钟、小时、天的固定间隔，也支持带 IANA 时区的标准五段 Cron。仓库不选表示每个周期动态执行当前全部已启用仓库；显式选择后只执行指定仓库。每次到期都会为每个“仓库 × Agent”组合创建独立根运行，即使上一个周期尚未结束也不会跳过，只会按全局并发、Agent 并发或写锁排队。暂停或停机期间错过的周期不会恢复后补跑。
 
@@ -320,8 +330,8 @@ rules:
     conditions:
       state: opened
       draft: false
-    deduplicate_per_scan: true
-    deduplicate_source_branch_per_scan: true
+    deduplicate_per_scan: across_scans
+    deduplicate_source_branch_per_scan: false
     deduplicate_target_branch_per_scan: false
     inherit_workspace: false
     run_preflight: true
@@ -661,7 +671,7 @@ Preflight 在临时 detached worktree 中校验准确的 MR / PR Head SHA，不�
 
 默认启用的 `cache_enabled` 会为每个仓库建立稳定缓存根目录，并把 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer、Playwright、Puppeteer 和 Deno 等常见缓存定向到该目录。同一仓库跨分支、跨 PR 共享下载缓存，但临时 worktree、HOME 和安装产物仍按运行隔离。仓库详情中的“执行 CI / 预热缓存”会针对远端默认分支最新提交启动不限时、可取消的手动 CI；它不创建 MR / PR 事件、不触发 Agent，也不回写 Commit Status。运行概览、事件详情和运行与日志页使用同一个 CI 详情抽屉持续显示 Git 阶段、当前步骤与命令输出。
 
-仓库详情和一键配置第 6 步支持 CI 独立环境变量、依赖快照预热和新提交自动取消旧 CI。快照和取消默认关闭。依赖安装可放在 `prepare_steps` 中，命中时只跳过安装，原有 `steps` 仍完整执行。CI 详情会显示各阶段耗时和快照命中情况。详见[依赖快照与通用提速](docs/preflight-ci.md#依赖快照与通用提速)。
+仓库详情和一键配置第 6 步支持 CI 独立环境变量、依赖快照预热和新提交自动取消旧 CI。快照默认关闭。源分支提交变化时默认取消旧版自动 CI，可在仓库中显式关闭。依赖安装可放在 `prepare_steps` 中，命中时只跳过安装，原有 `steps` 仍完整执行。CI 详情会显示各阶段耗时和快照命中情况。详见[依赖快照与通用提速](docs/preflight-ci.md#依赖快照与通用提速)。
 
 共享电脑模式默认开启，按整机 CPU 和可用内存将全局 CI 命令并发上限动态设为 1 或 2。仓库脚本内部的测试进程数保持原设置。单脚本仓库可选配运行环境缓存，CI 详情会按日志标题展示脚本内部耗时。详见[共享电脑与运行环境缓存](docs/preflight-ci.md#共享电脑与运行环境缓存)。
 

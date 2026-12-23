@@ -119,11 +119,14 @@ async def test_output_batches_keep_utf8_secrets_and_last_bytes():
     assert full.endswith(result) and result.endswith("结束") and len(result.encode()) <= 1024
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_new_head_stops_only_opted_in_ci(tmp_path, monkeypatch, snapshot_factory, enabled):
+@pytest.mark.parametrize("setting,source_changed", [(None, True), (True, True), (False, True), (None, False)])
+async def test_only_source_head_stops_automatic_ci(tmp_path, monkeypatch, snapshot_factory, setting, source_changed):
     """通过真实状态库推进代次。取消不能发布失败报告，也不能复用旧代次。"""
 
-    config = configuration(tmp_path, cancel_superseded=enabled, steps=[{
+    # 默认开启。目标分支更新必须等真实命令完成，并复用同一代的检查结果。
+    enabled = source_changed and setting is not False
+    options = {} if setting is None else {"cancel_superseded": setting}
+    config = configuration(tmp_path, **options, steps=[{
         "name": "检查", "command": [sys.executable, "-c",
             "import pathlib,time; pathlib.Path('started').touch(); time.sleep(10 if " + str(enabled) + " else 0.4)"],
     }])
@@ -150,13 +153,18 @@ async def test_new_head_stops_only_opted_in_ci(tmp_path, monkeypatch, snapshot_f
         while not (tmp_path / "started").exists() and not task.done():
             await asyncio.sleep(0.02)
     assert (tmp_path / "started").exists()
-    store.save_snapshot_and_events(snapshot.model_copy(update={"head_sha": "b" * 40}), [])
+    changed = snapshot.model_copy(update={("head_sha" if source_changed else "target_head_sha"): "b" * 40})
+    store.save_snapshot_and_events(changed, [])
     result = await asyncio.wait_for(task, 5)
     assert result.status == ("superseded" if enabled else "success")
     detail = store.get_preflight_run(result.run_id)
     assert detail["performance"]["check_seconds"] > 0
     assert detail["steps"][0]["status"] == ("cancelled" if enabled else "success")
     assert statuses.await_args.kwargs["state"] == ("cancelled" if enabled else "success")
+    if not source_changed:
+        later = event.model_copy(update={"new": changed, "current": changed, "batch_id": "next"})
+        reused = await executor.ensure_passed(later)
+        assert reused.reused and reused.run_id == result.run_id
     if enabled:
         comments.assert_not_awaited()
         replay = event.model_copy(update={"source_generation": 3})

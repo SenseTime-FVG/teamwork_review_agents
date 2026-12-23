@@ -326,6 +326,8 @@ web:
 #       # 可选，填写脚本自行安装的工具目录及版本输入文件，保持为空则不归档。
 #       runtime_cache_paths: []
 #       runtime_cache_inputs: []
+#       # 源分支提交变化时默认停止旧版自动 CI。目标分支变化和重复扫描不会取消。
+#       cancel_superseded: true
 #       # 自动 MR / PR CI 失败时创建或更新同一条评论；后续通过后删除。
 #       # 成功结果和手动仓库 CI 不发布评论。
 #       publish_failure_comment: false
@@ -557,11 +559,12 @@ rules:
       - general-reviewer
     # 留空表示不限制仓库，也不附加快照字段条件。
     conditions: {}
-    # 同轮同一 MR / PR 的多个匹配事件只保留最新事件触发。
+    # 三项独立选择 false（关闭）、true（单轮）、across_scans（跨轮合并排队事件）。
+    # 跨轮不会取消在途任务。日常审查可按 MR / PR 设置 across_scans。
     deduplicate_per_scan: true
-    # 同轮同一仓库源分支的多个匹配事件只保留最新事件触发。
+    # 同一仓库内按源分支合并，可能覆盖不同 MR / PR。
     deduplicate_source_branch_per_scan: false
-    # 同轮同一仓库目标分支的多个匹配事件只保留最新事件触发。
+    # 同一仓库内按目标分支合并，可能覆盖不同 MR / PR。
     deduplicate_target_branch_per_scan: false
     # 仓库已启用本地 CI 且 PR 仍打开时先执行门禁；仓库未配置时直接运行 Agent。
     run_preflight: true
