@@ -43,8 +43,8 @@ async (page) => {
     "/api/events/evt": {
       ...event,
       preflights: [
-        { ...ci, finished_at: 588, reused: 0 },
-        { ...ci, run_id: "old-ci", finished_at: 85, reused: 1, linked_at: 1000 },
+        { ...ci, finished_at: 588, reused: 0, diagnosis_status: "completed" },
+        { ...ci, run_id: "old-ci", finished_at: 85, reused: 1, linked_at: 1000, diagnosis_status: "running" },
       ],
       dispatches: [
         { ...run, rule_name: "test", run_status: "completed", finished_at: 455.46 },
@@ -114,6 +114,9 @@ async (page) => {
     // 运行树中子 Agent 紧跟父节点，随后才是下一条尚未调度的根任务。
     check(durations.slice(0, 5).join(",") === "9 分 38 秒,1 分 15 秒,7 分 25 秒,2 分 16 秒,—", "卡片耗时错误 " + durations);
     check(await cards.nth(1).getByText("原始耗时").isVisible(), "复用 CI 缺少标记");
+    // 已生成报告仍要保留原始 CI 失败结论，复用记录应能独立刷新诊断。
+    check((await cards.first().locator(".status-pill").allTextContents()).join(",") === "未通过,报告已生成", "CI 与诊断状态混淆");
+    await cards.nth(1).getByText("正在诊断").waitFor();
     // 事件本身已处理，还有子运行时仍须计时。下一轮接口轮询取得结果后固定为 17 分 14.76 秒。
     const summary = page.locator(".event-timeline");
     const total = summary.locator(".event-total strong");
@@ -129,13 +132,27 @@ async (page) => {
       document.querySelector(".event-timeline > span:last-child strong")?.textContent === new Date(end * 1000).toLocaleString("zh-CN"),
       last.finished_at);
     check(await total.innerText() === "17 分 14.76 秒", "未按最晚子运行结束时间停表");
+    const reused = responses["/api/events/evt"].preflights[1];
+    reused.diagnosis_status = "failed";
+    reused.diagnosis_error = "诊断达到轮数上限";
+    const failed = cards.nth(1).getByText("诊断失败");
+    await failed.waitFor();
+    check(await failed.getAttribute("title") === reused.diagnosis_error, "缺少诊断失败原因");
+    check(await total.innerText() === "17 分 14.76 秒", "刷新复用诊断影响了事件耗时");
     check(await summary.evaluate((el, start) => el.innerText.includes(new Date(start * 1000).toLocaleString("zh-CN")), discovered), "未按入库时间计算");
     const columns = await cards.locator(".event-elapsed").evaluateAll(nodes => nodes.map(el => el.getBoundingClientRect().left));
     check(Math.max(...columns) - Math.min(...columns) < 1, "耗时列未对齐");
     await page.setViewportSize({ width: 360, height: 580 });
+    check(await cards.first().locator(".status-pill").evaluateAll(nodes =>
+      nodes.length === 2 && nodes[0].getBoundingClientRect().top === nodes[1].getBoundingClientRect().top
+    ), "窄屏 CI 和诊断标签换行");
     check(await cards.evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)), "窄屏卡片溢出");
     check(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "窄屏事件总耗时溢出");
     await page.setViewportSize({ width: 1280, height: 580 });
+    // 点击诊断标签仍进入同一次 CI 的详情。
+    await cards.first().getByText("报告已生成").click();
+    await dialogs.last().getByText("模拟诊断").waitFor();
+    await close();
     await cards.nth(2).click();
     await checkTabs(agents.first());
     await agents.first().locator(".children-list button").click();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive } from "../src/agentPerformance.ts";
+import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail } from "../src/agentPerformance.ts";
 import type { AgentPerformance, EventDetailRecord, EventPreflightSummary } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -127,6 +127,20 @@ test("复用 CI 不追溯旧任务，诊断只计入它所在的事件处理时�
   const original = { ...ci, diagnosis_status: "running", diagnosis_created_at: 1400 };
   assert.equal(eventTimeline({ ...event, preflights: [original] }).finished_at, 714);
   assert.equal(eventTimeline({ ...event, preflight: ci, preflights: undefined }).finished_at, 714);
+});
+
+test("复用记录的诊断独立刷新，旧事件耗时在原结束时间停表", () => {
+  // 关联诊断在当前事件结束之后才开始，兼容旧版单条数据。
+  const check = { ...ci, status: "failure" as const, reused: true, diagnosis_created_at: 1400 };
+  for (const diagnosis_status of ["queued", "running", "completed", "failed", "timed_out", "skipped", "cancelled", null] as const) {
+    const preflight = { ...check, diagnosis_status };
+    const live = diagnosis_status === "queued" || diagnosis_status === "running";
+    const detail = { ...event, preflights: [ci, preflight] };
+    assert.equal(shouldRefreshEventDetail(detail), live);
+    assert.equal(shouldRefreshEventDetail({ ...event, preflights: undefined, preflight }), live);
+    assert.equal(eventTimeline(detail).finished_at, 714);
+  }
+  assert.equal(shouldRefreshEventDetail({ ...event, retry_pending: true }), true);
 });
 
 test("未触发、取消和缺失执行记录按结算时间收尾，时间不可信时留空", () => {

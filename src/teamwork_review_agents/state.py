@@ -4445,6 +4445,7 @@ class StateStore:
                        preflight.started_at, preflight.finished_at,
                        link.reused, link.linked_at,
                        diagnosis.status AS diagnosis_status,
+                       diagnosis.error AS diagnosis_error,
                        diagnosis.created_at AS diagnosis_created_at,
                        diagnosis.finished_at AS diagnosis_finished_at
                 FROM event_preflight_links AS link

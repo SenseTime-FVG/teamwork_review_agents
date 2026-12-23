@@ -14,7 +14,7 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
-import { agentTimingLive, durationLabel, eventTimeline } from "./agentPerformance";
+import { agentTimingLive, durationLabel, eventTimeline, shouldRefreshEventDetail } from "./agentPerformance";
 import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
@@ -46,7 +46,7 @@ import { createSingleFlight } from "./singleFlight";
 import { runtimeHealth } from "./runtimeHealth";
 import type { OverviewRefreshState } from "./overviewRefresh";
 import { preflightRunIdFromHash, withoutPreflightHash } from "./preflightDeepLink";
-import { copyDiagnosisMarkdown, diagnosisStatusLabel, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
+import { copyDiagnosisMarkdown, diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
 import { overviewSelectionRange, toggleOverviewRecords, refreshOverviewSelection, overviewSelectionScopeChanged } from "./overviewSelection";
 import type { OverviewSelectionAnchor } from "./overviewSelection";
 import { fitOverlayToViewport } from "./overlayPlacement";
@@ -69,6 +69,7 @@ import type {
   EventAgentRunSummary,
   EventDetailRecord,
   EventDispatchDetail,
+  EventPreflightSummary,
   EventRecord,
   GitCommandDetail,
   ManualEventReplayBatchResponse,
@@ -9346,6 +9347,17 @@ function ChangeRequestDetailDrawer(props: {
   );
 }
 
+// 两个标签共用状态列和整行点击入口，悬停原因仅属于对应的诊断记录。
+function EventCheckStatuses({ check }: { check: EventPreflightSummary }) {
+  const diagnosis = eventDiagnosisBadge(check);
+  return <span className="event-check-statuses">
+    <span className={`status-pill status-${preflightStatusClass(check.status)}`}>{preflightStatusLabel(check.status)}</span>
+    {diagnosis && <span className={`status-pill status-${diagnosis.visualStatus}`} title={diagnosis.reason}>
+      {diagnosis.label}
+    </span>}
+  </span>;
+}
+
 function EventDetailDrawer(props: {
   event: EventSelection | null;
   active: boolean;
@@ -9377,8 +9389,7 @@ function EventDetailDrawer(props: {
         if (!disposed) {
           setDetail(next);
           setError("");
-          // 详情轮询和总计时共用结束条件，失败后等待自动重试时也要持续拉取。
-          refreshAgain = eventTimeline(next).status === "running";
+          refreshAgain = shouldRefreshEventDetail(next);
         }
       } catch (reason) {
         if (!disposed) setError(reason instanceof Error ? reason.message : "事件详情加载失败");
@@ -9491,7 +9502,7 @@ function EventDetailDrawer(props: {
                           <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
                         </span>
                         <EventElapsed run={preflight} active={active} reused={!!preflight.reused} />
-                        <span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>
+                        <EventCheckStatuses check={preflight} />
                         <span className="run-row-arrow" aria-hidden="true">›</span>
                       </button>
                     ))}
