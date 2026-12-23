@@ -4,7 +4,7 @@ import type { RefObject } from "react";
 // 仅在版本切换前记录当前标签页的导航位置，不持久化表单、配置或凭据。
 type LocationKey = "tab" | "repository" | "agent" | "ruleKind" | "eventRule" | "scheduledRule" | "provider" | "scope"
   | "change" | "event" | "execution" | "repositoryCI" | "repositoryGit"
-  | `diagnosis:${string}` | `agentTab:${string}` | `child:${string}`;
+  | `diagnosis:${string}` | `agentTab:${string}` | `messageFilter:${string}` | `child:${string}`;
 type LocationValue = string | null | { kind: "agent" | "preflight"; id: string }
   | { repository_id: string; number: number; snapshot_key: string } | { event_id: string };
 type Locations = Partial<Record<LocationKey, LocationValue>>;

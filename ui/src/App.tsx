@@ -17,6 +17,8 @@ import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
 import { agentTimingLive, durationLabel, eventTimeline, shouldRefreshEventDetail } from "./agentPerformance";
 import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
+import { buildRunTimeline } from "./runTimeline";
+import type { MessageFilter } from "./runTimeline";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
@@ -10096,7 +10098,11 @@ function AgentRunDetailDrawer(props: {
   const [drawerTab, setDrawerTab] = usePageLocation<RunDrawerTab>(`agentTab:${drawerKey}`, "context");
   const [childRunId, setChildRunId] = usePageLocation<string | null>(`child:${drawerKey}`, null);
   const drawer = useDrawerPosition(`agent:${drawerKey}`, !!detail);
-  const visibleMessageCount = useMemo(() => presentRunLogs(logs).length, [logs]);
+  // 页签与消息视图共用一份归一化结果，详情轮询不重复解析大段工具输出。
+  const [messageFilter, setMessageFilter] = usePageLocation<MessageFilter>(`messageFilter:${drawerKey}`, "all");
+  const messages = useMemo(() => presentRunLogs(logs), [logs]);
+  const timeline = useMemo(() => buildRunTimeline(messages, detail?.final_message), [messages, detail?.final_message]);
+  const visibleMessageCount = timeline.counts.rounds ? `${timeline.counts.rounds} 轮` : `${messages.length} 条`;
 
   useBodyScrollLock(true);
   useUpdateGuard(false, cancelling);
@@ -10264,6 +10270,10 @@ function AgentRunDetailDrawer(props: {
               {detail && drawerTab === "messages" && (
                 <RunMessageFeed
                   logs={logs}
+                  timeline={timeline}
+                  filter={messageFilter}
+                  onFilter={setMessageFilter}
+                  live={agentTimingLive(detail)}
                   initialScrollTop={drawer.logTop}
                   active={childRunId === null}
                   running={detail.status === "running"}

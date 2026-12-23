@@ -33,7 +33,13 @@ export type RunMessage = {
   detail: string;
   raw: string;
   repeatCount: number;
+  // 合并后的卡片仍保留每条原始日志的时间、类型和内容。
+  sources: RunLog[];
+  request?: { round?: number; model?: string; provider?: string; elapsed?: number; phase?: string };
+  toolType?: string;
   toolCallId?: string;
+  toolLabel?: string;
+  exitCode?: number;
   linkedRunId?: string;
   linkedAgentName?: string;
 };
@@ -73,6 +79,15 @@ const SYSTEM_TITLES: Record<string, string> = {
   "run.home_cleaned": "临时 HOME 已清理",
   "run.home_cleanup_failed": "临时 HOME 清理失败",
   "run.started": "Agent 开始运行",
+  "run.completed": "Agent 已完成",
+  "run.failed": "Agent 运行失败",
+  "turn.failed": "模型处理失败",
+  "run.sandbox_prepared": "沙盒已准备",
+  "workspace.publish.started": "开始移入工作区",
+  "workspace.publish.completed": "工作区已就位",
+  "workspace.snapshot.lookup": "查找依赖快照",
+  "workspace.snapshot.restored": "已恢复依赖快照",
+  "ci.wait.progress": "等待远端 CI",
   "run.runtime_ready": "运行环境检查通过",
   "run.runtime_unavailable": "运行环境检查失败",
   "runtime.codex_version_retry": "Codex CLI 版本探测等待重试",
@@ -103,6 +118,7 @@ const SYSTEM_TITLES: Record<string, string> = {
   "model.reasoning_downgraded": "推理强度自动降级",
   "run.tool_round_limit_warning": "交互轮数即将耗尽",
   "run.tool_round_limit_reached": "交互轮数已耗尽，任务未完成",
+  "run.ci_diagnosis_report_only": "本轮仅输出 CI 诊断报告",
   "context.compaction_started": "正在压缩执行历史",
   "context.compacted": "上下文已压缩",
   "context.compaction_failed": "上下文无法安全压缩",
@@ -146,10 +162,23 @@ function prettyValue(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
+// 工具名只做确定性翻译，未知工具保留原名，工具输出不充当 Agent 回复。
+const TOOL_LABELS: Record<string, string> = {
+  read_review_status: "读取审核状态", publish_comment: "发布评论", invoke_agent: "调用子 Agent",
+  read_ci_log: "读取 CI 日志", read_ci_source: "读取提交源码", read_ci_tool_result: "读取工具结果",
+  wait_for_ci: "等待远端 CI", read_tool_result: "读取工具结果",
+};
+
 function itemMessage(log: RunLog, item: JsonObject): RunMessage {
   const itemType = textValue(item.type);
   const status = textValue(item.status);
+  const failed = ["failed", "error", "cancelled", "timed_out"].includes(status) || !!item.error;
+  const tool = ["command_execution", "mcp_tool_call", "file_change", "web_search"].includes(itemType);
   const base = {
+    sources: [log],
+    // 模型基座使用 call_id，原生 CLI 使用 item.id。
+    toolType: tool ? itemType : undefined,
+    toolCallId: tool ? textValue(item.call_id || item.id) : undefined,
     id: log.id,
     createdAt: log.created_at,
     lastCreatedAt: log.created_at,
@@ -158,21 +187,26 @@ function itemMessage(log: RunLog, item: JsonObject): RunMessage {
     repeatCount: 1,
   };
   if (itemType === "agent_message") {
-    return { ...base, kind: "agent", title: "Agent", body: textValue(item.text), detail: "" };
+    // 旧版 CLI 可能先发送空的消息占位符，不计为一条文字回复。
+    const body = textValue(item.text);
+    return body.trim()
+      ? { ...base, kind: "agent", title: "Agent", body, detail: "" }
+      : { ...base, kind: "system", title: "未包含文字的模型消息", body: "", detail: "" };
   }
   if (itemType === "command_execution") {
     const exitCode = item.exit_code;
-    const output = prettyValue(item.aggregated_output ?? item.output);
+    const output = prettyValue(item.aggregated_output ?? item.output ?? item.error);
     // 只识别收集阶段的缺模块错误；普通断言失败仍保留原有命令失败语义。
     const missingDependency = exitCode !== undefined && exitCode !== null && exitCode !== 0
       && /ModuleNotFoundError:\s*No module named/.test(output)
       && /(?:errors? during collection|ERROR collecting)/.test(output);
     const title = exitCode === undefined || exitCode === null
-      ? "运行命令"
+      ? (failed ? "命令执行失败" : "运行命令")
       : `命令已结束 · 退出码 ${textValue(exitCode)}`;
     return {
       ...base,
-      kind: exitCode === 0 || exitCode === undefined || exitCode === null ? "command" : "error",
+      kind: failed || (exitCode != null && exitCode !== 0) ? "error" : "command",
+      exitCode: typeof exitCode === "number" ? exitCode : undefined,
       title: missingDependency ? "测试环境未就绪 · 收集阶段缺少依赖" : title,
       body: textValue(item.command),
       detail: missingDependency
@@ -185,6 +219,7 @@ function itemMessage(log: RunLog, item: JsonObject): RunMessage {
     const argumentsObject = asObject(item.arguments);
     const linkedRun = asObject(item.linked_run);
     const result = asObject(item.result);
+    const toolFailed = failed || result?.isError === true || result?.is_error === true;
     const invokeAgent = (
       item.server === "teamwork_runtime"
       || item.server === "teamwork_agent_gateway"
@@ -193,13 +228,11 @@ function itemMessage(log: RunLog, item: JsonObject): RunMessage {
     const linkedAgentNameValue = linkedRun?.agent_name ?? argumentsObject?.agent_name;
     return {
       ...base,
-      kind: item.error ? "error" : "tool",
-      title: item.error ? `工具调用失败${toolName ? ` · ${toolName}` : ""}` : `调用工具${toolName ? ` · ${toolName}` : ""}`,
+      kind: toolFailed ? "error" : "tool",
+      toolLabel: Object.hasOwn(TOOL_LABELS, textValue(item.tool)) ? TOOL_LABELS[textValue(item.tool)] : toolName || "调用工具",
+      title: toolFailed ? `工具调用失败${toolName ? ` · ${toolName}` : ""}` : `调用工具${toolName ? ` · ${toolName}` : ""}`,
       body: prettyValue(item.arguments),
       detail: prettyValue(item.error ?? item.result),
-      ...(invokeAgent && typeof item.call_id === "string" && item.call_id
-        ? { toolCallId: item.call_id }
-        : {}),
       ...(invokeAgent && typeof linkedRunIdValue === "string" && linkedRunIdValue
         ? { linkedRunId: linkedRunIdValue }
         : {}),
@@ -211,17 +244,18 @@ function itemMessage(log: RunLog, item: JsonObject): RunMessage {
   if (itemType === "file_change") {
     return {
       ...base,
-      kind: status === "failed" ? "error" : "file",
-      title: status === "failed" ? "文件修改失败" : "文件发生修改",
+      kind: failed ? "error" : "file",
+      title: failed ? "文件修改失败" : "文件发生修改",
+      toolLabel: "修改文件",
       body: "",
-      detail: prettyValue(item.changes),
+      detail: prettyValue(item.error ?? item.changes),
     };
   }
   if (itemType === "reasoning") {
     return { ...base, kind: "system", title: "Agent 正在分析", body: textValue(item.text), detail: "" };
   }
   if (itemType === "web_search") {
-    return { ...base, kind: "tool", title: "搜索网络", body: textValue(item.query), detail: "" };
+    return { ...base, kind: failed ? "error" : "tool", title: "搜索网络", toolLabel: "搜索网络", body: textValue(item.query), detail: prettyValue(item.error) };
   }
   return {
     ...base,
@@ -428,7 +462,19 @@ function systemMessage(log: RunLog, payload: unknown): RunMessage {
     body = textValue(message);
     detail = message ? "" : prettyValue(object);
   }
+  // 直接保留结构化请求元数据，时间线无需从中文文案中反推轮次。
+  const carriesRound = log.event_type.startsWith("model.")
+    || log.event_type === "run.tool_round_limit_warning" || log.event_type === "run.ci_diagnosis_report_only";
+  const request = carriesRound && object ? {
+    round: typeof object.request_round === "number" ? object.request_round : undefined,
+    model: typeof object.model === "string" ? object.model : undefined,
+    provider: typeof object.provider_id === "string" ? object.provider_id : undefined,
+    elapsed: typeof object.elapsed_seconds === "number" ? object.elapsed_seconds : undefined,
+    phase: typeof object.phase === "string" ? object.phase : undefined,
+  } : undefined;
   return {
+    request,
+    sources: [log],
     id: log.id,
     createdAt: log.created_at,
     lastCreatedAt: log.created_at,
@@ -459,11 +505,16 @@ function toRunMessage(log: RunLog): RunMessage {
 
 export function presentRunLogs(logs: RunLog[]): RunMessage[] {
   const messages: RunMessage[] = [];
-  const invokeAgentMessageIndexes = new Map<string, number>();
+  const pendingTools = new Map<string, RunMessage>();
   const timeoutMessageIndexes = new Map<string, number>();
   for (const log of logs) {
     // Responses SSE 属于模型基座的底层协议，用户时间线只展示统一 Agent 语义事件。
     if (log.event_type.startsWith("response.")) continue;
+    // 重试可能沿用运行 ID，另一轮也可能复用调用标识，不能跨边界配对。
+    if (["run.started", "turn.started", "model.request_started"].includes(log.event_type)) {
+      pendingTools.clear();
+      if (log.event_type === "run.started") timeoutMessageIndexes.clear();
+    }
     const message = toRunMessage(log);
     // 兼容旧日志：底层停止与随后外层终态只显示一次，两条原始记录仍可查看。
     const specificTimeout = ({ "run.idle_timed_out": "agent_idle_timeout", "run.model_request_timed_out": "model_request_timeout" } as Record<string, string>)[log.event_type];
@@ -474,29 +525,36 @@ export function presentRunLogs(logs: RunLog[]): RunMessage[] {
         const previous = messages[index];
         if (previous.body === message.body && log.created_at - previous.lastCreatedAt <= 60) {
           messages[index] = { ...message, id: previous.id, createdAt: previous.createdAt,
+            sources: [...previous.sources, log],
             raw: JSON.stringify([parsePayload(previous.raw), parsePayload(message.raw)], null, 2) };
           timeoutMessageIndexes.delete(`${log.run_id}:${code}`);
           continue;
         }
       }
     }
-    if (message.toolCallId && message.linkedAgentName) {
-      const existingIndex = invokeAgentMessageIndexes.get(message.toolCallId);
-      if (existingIndex !== undefined) {
-        const existing = messages[existingIndex];
-        messages[existingIndex] = {
-          ...message,
-          id: existing.id,
-          createdAt: existing.createdAt,
-          linkedRunId: message.linkedRunId ?? existing.linkedRunId,
-          linkedAgentName: message.linkedAgentName ?? existing.linkedAgentName,
-        };
+    // 并行工具按调用标识匹配，按开始顺序排列，完成时不再额外生成一张卡片。
+    if (message.toolCallId) {
+      const key = JSON.stringify([log.run_id, message.toolType, message.toolCallId]);
+      const pending = pendingTools.get(key);
+      if (pending && log.event_type !== "item.started") {
+        pending.sources.push(log);
+        Object.assign(pending, message, {
+          id: pending.id, createdAt: pending.createdAt, sources: pending.sources,
+          body: message.body || pending.body,
+          linkedRunId: message.linkedRunId ?? pending.linkedRunId,
+          linkedAgentName: message.linkedAgentName ?? pending.linkedAgentName,
+        });
+        if (log.event_type === "item.completed") pendingTools.delete(key);
         continue;
       }
-      invokeAgentMessageIndexes.set(message.toolCallId, messages.length);
+      if (log.event_type !== "item.completed") pendingTools.set(key, message);
     }
     const previous = messages.at(-1);
-    if (previous && previous.eventType === message.eventType && previous.raw === message.raw) {
+    // 同文回复或两次运行相同命令也可能是真实的独立操作。
+    if (!message.toolType && message.kind !== "agent" && log.event_type !== "model.request_started"
+        && previous && previous.sources[0].run_id === log.run_id
+        && previous.eventType === message.eventType && previous.raw === message.raw) {
+      previous.sources.push(log);
       previous.repeatCount += 1;
       previous.lastCreatedAt = message.createdAt;
       if (specificTimeout) timeoutMessageIndexes.set(`${log.run_id}:${specificTimeout}`, messages.length - 1);

@@ -834,17 +834,60 @@ tbody tr:last-child td { border-bottom: 0; }
 .detail-tabs summary .workspace-retained { border: 1px solid #76552f; background: #2a1e12; color: #f4bb7f; }
 .detail-tabs summary .workspace-removed { border: 1px solid #315f45; background: #10271b; color: #77dca4; }
 .detail-tabs summary .workspace-active, .detail-tabs summary .workspace-inherited { border: 1px solid #294f75; background: #101f33; color: #8eb8ff; }
-.run-message-feed { position: relative; height: 100%; min-height: 360px; }
-.run-message-viewport { height: 100%; overflow: auto; padding: 4px 5px 60px 0; overscroll-behavior: contain; }
+/* 消息筛选固定在滚动区外，轮次标题、回复和工具状态使用不同层级。 */
+.run-message-feed { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 280px; container-type: inline-size; }
+.run-message-viewport { flex: 1; min-height: 0; overflow: auto; padding: 4px 5px 56px 0; overscroll-behavior: contain; }
+.timeline-filters { display: flex; gap: 4px; flex-wrap: wrap; padding-bottom: 10px; }
+.timeline-filters button { display: inline-flex; gap: 6px; align-items: center; padding: 7px 10px; border: 1px solid transparent; border-radius: 6px; color: #aab8cb; background: transparent; cursor: pointer; font-size: 11px; }
+.timeline-filters button span { color: #93a3ba; font-size: 10px; font-variant-numeric: tabular-nums; }
+.timeline-filters button:hover { background: var(--panel-raised); }
+.timeline-filters button[aria-pressed=true] { background: #12291e; border-color: #2c573e; color: #89eab3; }
+.timeline-filters button[aria-pressed=true] span { color: inherit; }
+.timeline-note { margin: 0 0 10px; color: #9fadc1; font-size: 11px; }
+.run-message-feed :is(button, summary):focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.timeline-stage, .timeline-round { margin-bottom: 12px; border: 1px solid var(--line); border-radius: 9px; background: #0b131e; }
+.timeline-stage-toggle, .timeline-tool-toggle { display: flex; align-items: center; width: 100%; min-width: 0; gap: 9px; padding: 10px 12px; border: 0; border-radius: 8px; background: transparent; color: #a7b8ce; cursor: pointer; font-size: 11px; text-align: left; }
+.timeline-stage-toggle:hover, .timeline-tool-toggle:hover { background: #ffffff06; }
+.timeline-stage-toggle time, .timeline-round-head time { margin-left: auto; color: #8a9bb3; font-size: 10px; font-variant-numeric: tabular-nums; }
+.timeline-chevron { display: inline-block; flex: none; color: #8b9fbc; font: 16px/1 monospace; transition: transform .15s ease; }
+[aria-expanded=true] > .timeline-chevron { transform: rotate(90deg); }
+.timeline-round-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 40px; padding: 8px 12px; background: #101b2a; border-radius: 8px; color: #9baec5; font-size: 10px; font-variant-numeric: tabular-nums; }
+.timeline-round-head strong { font-size: 12px; color: var(--bright); }
+.timeline-model { color: #c2cfe2; font-family: monospace; overflow-wrap: anywhere; }
+.timeline-progress { color: #96c6ff; }
+.timeline-round-head button { display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: #94b9df; padding: 3px; cursor: pointer; }
+.timeline-round-head button:hover { color: var(--bright); }
+.timeline-stage-content, .timeline-requests { padding: 0 10px; }
+.timeline-requests { padding-block: 5px; }
+.timeline-request { padding: 7px 2px; color: #a7b8ce; font-size: 11px; }
+.timeline-request summary { cursor: pointer; }
+.timeline-request time { float: right; color: #8a9bb3; font-variant-numeric: tabular-nums; }
+.timeline-tool { min-width: 0; border-top: 1px solid var(--line-soft); }
+.timeline-tool-toggle strong { color: #c3d3e7; font-weight: 500; overflow-wrap: anywhere; }
+.timeline-tool-toggle code { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-size: 10px; color: #8fa1b9; }
+.timeline-tool-status { flex: none; color: #7acba0; font-size: 10px; }
+.timeline-tool-status[data-pending=true] { color: var(--blue); }
+.timeline-tool.has-error { background: #29191d; border-color: #5b3439; border-radius: 6px; }
+.timeline-tool.has-error :is(strong, .timeline-tool-status) { color: #ff9898; }
+.timeline-tool-content { padding: 3px 12px 12px; min-width: 0; }
+.timeline-tool-content header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 10px; overflow-wrap: anywhere; }
+.timeline-tool .run-message-linked-run { width: calc(100% - 24px); margin: 0 12px 10px; }
+.run-message-viewport > .timeline-tool { margin-bottom: 6px; border: 1px solid var(--line); border-radius: 8px; background-color: #0d1521; }
+.run-message-viewport > .timeline-tool.has-error { border-color: #63333a; background: #241318; }
+.run-message { min-width: 0; padding-bottom: 8px; }
+.timeline-round > .run-message { margin: 8px 8px 0; }
+.run-message-card { min-width: 0; padding: 11px 13px; border: 1px solid #202d3d; border-radius: 8px; background: #0d1521; overflow-wrap: anywhere; }
+.run-message-feed .run-message-markdown { font-size: 13px; overflow: auto; }
+.timeline-tool-content .run-message-body { max-height: 200px; overflow: auto; }
+.run-message-feed .run-message-markdown code { font-size: 11px; }
+@container (max-width: 470px) {
+  .timeline-filters button { padding: 6px; gap: 4px; }
+  .timeline-round-head { gap: 5px 9px; }
+  .timeline-round-head time, .timeline-stage-toggle time { display: none; }
+  .timeline-tool-toggle { padding-inline: 8px; gap: 6px; }
+}
 /* 倒计时固定在现有消息滚动区内，不额外挤占详情高度。 */
 .run-version-wait-note { position: sticky; top: 0; z-index: 2; }
-.run-message { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 9px; padding-bottom: 10px; }
-.run-message-rail { position: relative; display: flex; justify-content: center; }
-.run-message-rail::after { position: absolute; top: 13px; bottom: -11px; width: 1px; background: #223044; content: ""; }
-.run-message:last-child .run-message-rail::after { display: none; }
-.run-message-rail span { position: relative; z-index: 1; width: 8px; height: 8px; margin-top: 10px; border: 2px solid #52647b; border-radius: 50%; background: #0b121c; }
-.run-message-card { min-width: 0; padding: 11px 13px; border: 1px solid #202d3d; border-radius: 9px; background: #0d1521; }
-.run-message-card.has-linked-run { border-color: #574477; }
 /* 清理配置沿用暗色表单，状态与长路径保持在卡片范围内。 */
 .workspace-cleanup-card { margin-bottom: 18px; }
 /* 手动操作和确认区沿用清理卡片的配色，窄屏自动换行。 */
@@ -861,7 +904,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .workspace-cleanup-result code { overflow-wrap: anywhere; }
 .run-message-card header { display: flex; justify-content: space-between; align-items: center; gap: 14px; }
 .run-message-card header strong { color: #b8c5d5; font-size: 10px; }
-.run-message-meta { display: flex; align-items: center; gap: 8px; color: #59677a; font: 400 8px "SFMono-Regular", Consolas, monospace; }
+.run-message-meta { display: flex; align-items: center; gap: 8px; color: #8c9db4; font: 400 10px "SFMono-Regular", Consolas, monospace; }
 .run-message-meta em { padding: 2px 6px; border: 1px solid #59432d; border-radius: 8px; background: #251b12; color: #e8ae72; font-style: normal; }
 .run-message-linked-run { display: grid; width: 100%; grid-template-columns: auto minmax(0, 1fr) auto; gap: 9px; align-items: center; margin-top: 9px; padding: 8px 10px; border: 1px solid #5a4780; border-radius: 7px; background: #211932; color: #cbbde7; cursor: pointer; text-align: left; }
 .run-message-linked-run:hover { border-color: #8b71bd; background: #2a2040; }
@@ -869,20 +912,11 @@ tbody tr:last-child td { border-bottom: 0; }
 .run-message-linked-run span { color: #9a83c6; font: 500 8px "SFMono-Regular", Consolas, monospace; text-transform: uppercase; }
 .run-message-linked-run strong { overflow: hidden; color: #ddd3ee; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .run-message-linked-run em { color: #a996ca; font-size: 9px; font-style: normal; white-space: nowrap; }
-.message-agent .run-message-rail span { border-color: var(--accent); background: #153424; }
 .message-agent .run-message-card { border-color: #2e5941; background: #102319; }
 .message-agent .run-message-card header strong { color: #7de5ad; }
-.message-command .run-message-rail span { border-color: #6587b5; }
-.message-command .run-message-card { border-color: #29435f; background: #0d1927; }
-.message-tool .run-message-rail span { border-color: #9279c7; }
-.message-tool .run-message-card { border-color: #44365d; background: #171325; }
-.message-file .run-message-rail span { border-color: #bf9e58; }
-.message-complete .run-message-rail span { border-color: var(--accent); background: #153424; }
-.message-error .run-message-rail span { border-color: var(--red); background: #35171b; }
 .message-error .run-message-card { border-color: #63333a; background: #241318; }
 .message-error .run-message-card header strong { color: #ff9696; }
 /* 可恢复的运行能力问题使用告警颜色，不与致命失败混淆。 */
-.message-warning .run-message-rail span { border-color: #c8a460; }
 .message-warning .run-message-card { border-color: #66502b; background: #231e13; }
 .message-warning .run-message-card header strong { color: #e8c47c; }
 .curl-runtime-panel { margin-bottom: 16px; }
@@ -894,7 +928,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .curl-runtime-panel .button:focus-visible, .curl-runtime-panel a:focus-visible, .curl-runtime-panel summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 .curl-runtime-status { padding: 12px; border: 1px solid #2e5941; border-radius: 8px; color: #9bd4b5; }
 .curl-runtime-status.is-warning { border-color: #66502b; color: #e8c47c; }
-.run-message-body, .run-message-detail { margin: 9px 0 0; white-space: pre-wrap; word-break: break-word; font: 400 9px/1.6 "SFMono-Regular", Consolas, monospace; }
+.run-message-body, .run-message-detail { margin: 9px 0 0; white-space: pre-wrap; word-break: break-word; font: 400 11px/1.6 "SFMono-Regular", Consolas, monospace; }
 .run-message-body { color: #bdc8d7; }
 .run-message-detail { max-height: 260px; overflow: auto; padding: 9px 10px; border: 1px solid #1d2a39; border-radius: 6px; background: #080d14; color: #8f9db0; }
 .run-message-markdown { margin-top: 9px; color: #d5dfeb; font-size: 11px; line-height: 1.7; }
@@ -909,8 +943,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .run-message-markdown table { width: 100%; border-collapse: collapse; }
 .run-message-markdown th, .run-message-markdown td { padding: 5px 7px; border: 1px solid #31503e; text-align: left; }
 .run-message-raw { margin-top: 8px; }
-.run-message-raw summary { display: inline-flex; padding: 3px 0; color: #5e6c7f; cursor: pointer; font-size: 8px; }
-.run-message-raw pre { max-height: 220px; overflow: auto; margin: 7px 0 0; padding: 9px; border-radius: 6px; background: #060a10; color: #738196; white-space: pre-wrap; word-break: break-word; font: 400 8px/1.55 "SFMono-Regular", Consolas, monospace; }
+.run-message-raw summary { display: inline-flex; padding: 3px 0; color: #93a4ba; cursor: pointer; font-size: 10px; }
+.run-message-raw pre { max-height: 220px; overflow: auto; margin: 7px 0 0; padding: 9px; border-radius: 6px; background: #060a10; color: #9aabc0; white-space: pre-wrap; word-break: break-word; font: 400 10px/1.55 "SFMono-Regular", Consolas, monospace; }
 .run-message-empty { display: grid; min-height: 280px; place-items: center; color: #566276; font-size: 10px; }
 .run-message-new { position: absolute; right: 18px; bottom: 14px; padding: 8px 12px; border: 1px solid #39634a; border-radius: 18px; background: #12291d; color: #8ae2b2; box-shadow: 0 8px 24px rgba(0, 0, 0, .32); cursor: pointer; font-size: 9px; }
 .detail-pre { max-height: 380px; overflow: auto; margin: 0 0 14px; padding: 13px; border: 1px solid var(--line-soft); border-radius: 8px; background: #080d14; color: #9eacbd; white-space: pre-wrap; word-break: break-word; font: 400 10px/1.6 "SFMono-Regular", Consolas, monospace; }
