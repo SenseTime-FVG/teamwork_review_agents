@@ -147,7 +147,9 @@ test("仓库选择区分整体与局部范围，清理跨仓库状态并隔离�
   assert.match(controls, /value=\{props.filter.repositoryId\}/);
   assert.equal((app.match(/repositoryOptions=\{props.repositoryId \? undefined : props.repositoryOptions\}/g) ?? []).length, 2);
   assert.match(app, /ariaLabel="运行概览仓库"/);
-  assert.match(app, /overviewQuery\(eventFilter, overviewRepositoryId, true\)/);
+  // 事件查询只展开快捷状态，保留原有仓库、编号和分页条件。
+  assert.match(app, /const filter = \{ \.\.\.eventFilter, statuses: eventQueryStatuses\(eventFilter.statuses\) \}/);
+  assert.match(app, /overviewQuery\(filter, overviewRepositoryId, true\)/);
   assert.match(app, /overviewQuery\(changeRequestFilter, overviewRepositoryId\)/);
   assert.match(app, /overviewStatusPath\(overviewRepositoryId\)/);
   const change = app.slice(app.indexOf("const changeOverviewRepository ="), app.indexOf("const load = useCallback"));

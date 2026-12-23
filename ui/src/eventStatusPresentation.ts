@@ -12,6 +12,27 @@ export const EVENT_STATUS_OPTIONS = [
   { value: "cancelled", label: "已取消" },
 ];
 
+// 快捷项只在事件筛选菜单中显示，列表状态和请求参数仍使用真实事件状态。
+const EXCLUDE_UNMATCHED = "exclude_unmatched";
+export const EVENT_STATUS_FILTER_OPTIONS = [
+  { value: EXCLUDE_UNMATCHED, label: "排除未触发" },
+  ...EVENT_STATUS_OPTIONS,
+];
+
+export function selectEventStatuses(current: string[], next: string[]): string[] {
+  // 选中快捷项时替换原来的多选，改点具体状态时退出快捷筛选。
+  if (next.length <= 1 || !next.includes(EXCLUDE_UNMATCHED)) return next;
+  return current.includes(EXCLUDE_UNMATCHED)
+    ? next.filter(status => status !== EXCLUDE_UNMATCHED)
+    : [EXCLUDE_UNMATCHED];
+}
+
+export function eventQueryStatuses(statuses: string[]): string[] {
+  // 在服务端分页前排除未触发，保留已执行 CI 后跳过审核的 completed 事件。
+  if (!statuses.includes(EXCLUDE_UNMATCHED)) return statuses;
+  return EVENT_STATUS_OPTIONS.map(option => option.value).filter(status => status !== "unmatched");
+}
+
 export function unmatchedReasonLabel(reason?: string | null): string | null {
   if (!reason) return null;
   const labels: Record<string, string> = {
