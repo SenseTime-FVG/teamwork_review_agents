@@ -49,7 +49,7 @@ import { createSingleFlight } from "./singleFlight";
 import { runtimeHealth } from "./runtimeHealth";
 import type { OverviewRefreshState } from "./overviewRefresh";
 import { preflightRunIdFromHash, withoutPreflightHash } from "./preflightDeepLink";
-import { copyDiagnosisMarkdown, diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
+import { canRetryDiagnosis, copyDiagnosisMarkdown, diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
 import { overviewSelectionRange, toggleOverviewRecords, refreshOverviewSelection, overviewSelectionScopeChanged } from "./overviewSelection";
 import type { OverviewSelectionAnchor } from "./overviewSelection";
 import { fitOverlayToViewport } from "./overlayPlacement";
@@ -2050,6 +2050,9 @@ function Overview(props: {
   const [selectedChangeRequest, setSelectedChangeRequest] = usePageLocation<ChangeSelection | null>("change", null);
   const [selectedEvent, setSelectedEvent] = usePageLocation<EventSelection | null>("event", null);
   const [selectedExecution, setSelectedExecution] = usePageLocation<ExecutionSelection | null>("execution", null);
+  // 重新诊断时同时唤醒已停止轮询的事件抽屉，返回上层即可看到最新状态。
+  const [diagnosisRefresh, setDiagnosisRefresh] = useState(0);
+  const refreshEventDiagnosis = () => setDiagnosisRefresh(value => value + 1);
   const overviewStatus = props.overviewStatus;
   const health = runtimeHealth(props.status);
   const stats = overviewStatus?.stats ?? EMPTY_STATUS.stats;
@@ -2488,6 +2491,8 @@ function Overview(props: {
       />
       <EventDetailDrawer
         event={selectedEvent}
+        diagnosisRefresh={diagnosisRefresh}
+        onDiagnosisRefresh={refreshEventDiagnosis}
         active={selectedExecution === null}
         depth={selectedChangeRequest ? 1 : 0}
         onOpenAgent={(runId) => setSelectedExecution({ kind: "agent", id: runId })}
@@ -2507,6 +2512,7 @@ function Overview(props: {
         <PreflightRunDetailDrawer
           key={selectedExecution.id}
           runId={selectedExecution.id}
+          onDiagnosisRefresh={refreshEventDiagnosis}
           depth={(selectedChangeRequest ? 1 : 0) + (selectedEvent ? 1 : 0)}
           onClose={() => setSelectedExecution(null)}
         />
@@ -9348,8 +9354,45 @@ function EventCheckStatuses({ check }: { check: EventPreflightSummary }) {
   </span>;
 }
 
+// 只发送所见诊断序号，固定提交和原始日志由后台根据 CI 记录解析。
+function RetryDiagnosisButton({ runId, attempt, onRefresh }: {
+  runId: string;
+  attempt: number;
+  onRefresh: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useUpdateGuard(false, busy);
+  async function retry() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/preflight-runs/${encodeURIComponent(runId)}/diagnosis/retry`, {
+        method: "POST", body: JSON.stringify({ attempt }),
+      });
+      // 受理后保持禁用，直到新状态或轮次替换旧按钮。
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "重新诊断失败");
+      setBusy(false);
+    } finally {
+      // 其他页面可能已先行发起重试，冲突时也要刷新。
+      onRefresh();
+    }
+  }
+  return <>
+    <button type="button" className="button secondary compact" disabled={busy} onClick={() => void retry()}
+      title="使用本次 CI 的日志和原提交重新诊断，不重跑 CI">
+      {busy ? "提交中…" : "重新诊断"}
+    </button>
+    {error && <span className="diagnosis-retry-error" role="alert">{error}</span>}
+  </>;
+}
+
 function EventDetailDrawer(props: {
   event: EventSelection | null;
+  diagnosisRefresh: number;
+  onDiagnosisRefresh: () => void;
   active: boolean;
   depth: number;
   onOpenAgent: (runId: string) => void;
@@ -9388,14 +9431,14 @@ function EventDetailDrawer(props: {
         timer = window.setTimeout(() => { void load(); }, 3000);
       }
     };
-    setDetail(null);
+    setDetail(previous => previous?.event_id === eventId ? previous : null);
     setError("");
     void load();
     return () => {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [event?.event_id]);
+  }, [event?.event_id, props.diagnosisRefresh]);
 
   useEffect(() => {
     if (!event || !active) return undefined;
@@ -9486,15 +9529,21 @@ function EventDetailDrawer(props: {
                 ) : (
                   <div className="event-dispatch-list">
                     {preflights.map((preflight) => (
-                      <button type="button" className="event-record-card event-execution-card" key={preflight.run_id} onClick={() => onOpenPreflight(preflight.run_id)}>
-                        <span>
-                          <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
-                          <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
-                        </span>
-                        <EventElapsed run={preflight} active={active} reused={!!preflight.reused} />
-                        <EventCheckStatuses check={preflight} />
-                        <span className="run-row-arrow" aria-hidden="true">›</span>
-                      </button>
+                      <div className="event-ci-row" key={preflight.run_id}>
+                        <button type="button" className="event-record-card event-execution-card" onClick={() => onOpenPreflight(preflight.run_id)}>
+                          <span>
+                            <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
+                            <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
+                          </span>
+                          <EventElapsed run={preflight} active={active} reused={!!preflight.reused} />
+                          <EventCheckStatuses check={preflight} />
+                          <span className="run-row-arrow" aria-hidden="true">›</span>
+                        </button>
+                        {/* 后台仍在等待旧任务结束时，旧接口尚未返回序号，暂不显示不可用的入口。 */}
+                        {preflight.diagnosis_attempt != null && canRetryDiagnosis(preflight.status, preflight.diagnosis_status) &&
+                          <RetryDiagnosisButton key={preflight.diagnosis_attempt} runId={preflight.run_id}
+                            attempt={preflight.diagnosis_attempt} onRefresh={props.onDiagnosisRefresh} />}
+                      </div>
                     ))}
                   </div>
                 )}
@@ -9590,6 +9639,7 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
 
 function PreflightRunDetailDrawer(props: {
   runId: string;
+  onDiagnosisRefresh?: () => void;
   depth: number;
   onClose: () => void;
 }) {
@@ -9600,6 +9650,7 @@ function PreflightRunDetailDrawer(props: {
   const [streamError, setStreamError] = useState("");
   const [cancelling, setCancelling] = useState(false);
   const [diagnosisRunId, setDiagnosisRunId] = usePageLocation<string | null>(`diagnosis:${runId}`, null);
+  const [diagnosisRefresh, setDiagnosisRefresh] = useState(0);
   const [copyNotice, setCopyNotice] = useState("");
   const liveOutputRef = useRef<HTMLPreElement | null>(null);
   const drawer = useDrawerPosition(`ci:${runId}`, !!detail);
@@ -9628,7 +9679,8 @@ function PreflightRunDetailDrawer(props: {
         timer = window.setTimeout(() => { void load(); }, 1000);
       }
     };
-    setDetail(null);
+    // 重试只刷新诊断，不重新打开日志流或重置滚动位置。
+    setDetail(previous => previous?.run_id === runId ? previous : null);
     setError("");
     setCopyNotice("");
     void load();
@@ -9636,7 +9688,7 @@ function PreflightRunDetailDrawer(props: {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [runId]);
+  }, [runId, diagnosisRefresh]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -9801,11 +9853,30 @@ function PreflightRunDetailDrawer(props: {
                       .catch(reason => setCopyNotice(reason instanceof Error ? reason.message : "复制失败"));
                   }}>复制 Markdown</button>}
                   {detail.diagnosis.agent_run_id && <button type="button" className="button secondary compact" onClick={() => setDiagnosisRunId(detail.diagnosis!.agent_run_id!)}>查看诊断运行</button>}
+                  {detail.trigger_source !== "manual" && detail.diagnosis.attempt != null && canRetryDiagnosis(detail.status, detail.diagnosis.status) &&
+                    <RetryDiagnosisButton key={detail.diagnosis.attempt} runId={runId} attempt={detail.diagnosis.attempt}
+                      onRefresh={() => {
+                        setDiagnosisRefresh(value => value + 1);
+                        props.onDiagnosisRefresh?.();
+                      }} />}
                 </div>
                 {copyNotice && <p role="status">{copyNotice}</p>}
                 {detail.diagnosis.error && <pre className="detail-pre detail-error">{detail.diagnosis.error}</pre>}
                 {detail.diagnosis.comment_error && <div className="alert error">报告已保存在本地，评论同步失败：{detail.diagnosis.comment_error}</div>}
                 {detail.diagnosis.report && <div className="run-result-message"><MarkdownMessage>{detail.diagnosis.report}</MarkdownMessage></div>}
+                {!!detail.diagnosis_history?.length && <details className="diagnosis-history">
+                  <summary>历史诊断（{detail.diagnosis_history.length}）</summary>
+                  {detail.diagnosis_history.map(item => <div key={item.attempt} className="event-dispatch-card">
+                    <div className="button-group">
+                      <strong>第 {item.attempt} 次 · {diagnosisStatusLabel(item.status)}</strong>
+                      <span>{item.agent_name} · {timeText(item.created_at)}</span>
+                      {item.agent_run_id && <button type="button" className="button secondary compact"
+                        onClick={() => setDiagnosisRunId(item.agent_run_id!)}>查看诊断运行</button>}
+                    </div>
+                    {item.error && <pre className="detail-pre detail-error">{item.error}</pre>}
+                    {item.comment_error && <p>评论同步失败：{item.comment_error}</p>}
+                  </div>)}
+                </details>}
               </section>}
               <section className="event-detail-section">
                 <div className="event-detail-section-title"><div><span className="eyebrow">RESULT</span><h3>执行结论</h3></div></div>

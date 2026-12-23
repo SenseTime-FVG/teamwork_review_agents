@@ -19,6 +19,12 @@ export function eventDiagnosisBadge(ci: Pick<EventPreflightSummary, "status" | "
   };
 }
 
+// 只有已经实际发起过诊断的失败 CI 才能重试，不给跳过或成功的记录补发任务。
+export function canRetryDiagnosis(ciStatus: string, status?: PreflightDiagnosis["status"] | null): boolean {
+  return ["failure", "timed_out", "error"].includes(ciStatus)
+    && (status === "failed" || status === "timed_out" || status === "cancelled");
+}
+
 export function shouldRefreshPreflight(detail: PreflightRunDetail): boolean {
   // CI 结束后的附件上传、状态回写与诊断占位期间也继续刷新。
   return detail.status === "running"

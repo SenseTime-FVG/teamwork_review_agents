@@ -816,6 +816,7 @@ export type EventPreflightSummary = {
   linked_at: number;
   // 事件卡片只展示诊断状态和脱敏原因，报告正文仍由 CI 详情按需加载。
   diagnosis_status?: PreflightDiagnosis["status"] | null;
+  diagnosis_attempt?: number | null;
   diagnosis_error?: string | null;
   diagnosis_created_at?: number | null;
   diagnosis_finished_at?: number | null;
@@ -893,6 +894,8 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
     cleanup_seconds?: number;
   } | null;
   diagnosis?: PreflightDiagnosis | null;
+  // 已归档的失败轮次按时间倒序排列，报告只在当前成功记录中。
+  diagnosis_history?: Omit<PreflightDiagnosis, "report">[];
   // 已发布 CI 终态后，附件仍可独立排队、上传或重试补链。
   log_delivery?: {
     status: "queued" | "running" | "completed" | "failed" | "obsolete";
@@ -922,6 +925,7 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
 
 export type PreflightDiagnosis = {
   preflight_run_id: string;
+  attempt: number;
   agent_name: string;
   status: "queued" | "running" | "completed" | "failed" | "timed_out" | "cancelled" | "skipped";
   agent_run_id?: string | null;

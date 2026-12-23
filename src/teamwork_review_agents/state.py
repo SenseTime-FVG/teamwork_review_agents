@@ -477,6 +477,22 @@ class StateStore:
                     FOREIGN KEY(preflight_run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
                 )
             """)
+            # 旧记录视为首轮。仅在手动重试时归档上一轮，自动去重仍使用原主键。
+            self._ensure_column(connection, "preflight_diagnoses", "attempt", "INTEGER NOT NULL DEFAULT 1")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS preflight_diagnosis_history (
+                    preflight_run_id TEXT NOT NULL REFERENCES preflight_runs(run_id) ON DELETE CASCADE,
+                    attempt INTEGER NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    agent_run_id TEXT,
+                    error TEXT,
+                    comment_error TEXT,
+                    created_at REAL NOT NULL,
+                    finished_at REAL,
+                    PRIMARY KEY(preflight_run_id, attempt)
+                )
+            """)
             self._ensure_column(
                 connection,
                 "agent_runs",
@@ -1965,16 +1981,54 @@ class StateStore:
             )
             return cursor.rowcount == 1
 
-    def link_preflight_diagnosis_run(self, run_id: str, agent_run_id: str) -> None:
+    def retry_preflight_diagnosis(
+        self, run_id: str, agent_name: str, *, expected_attempt: int, ci_attempt: int,
+    ) -> int:
+        """仅领取用户看到的失败轮次，防止并发点击或旧页面重放。"""
+
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT d.attempt, d.status, p.output FROM preflight_diagnoses d
+                   JOIN preflight_runs p ON p.run_id = d.preflight_run_id
+                   WHERE p.run_id = ? AND p.trigger_source = 'event' AND p.attempts = ?
+                     AND p.status IN ('failure', 'timed_out', 'error')""",
+                (run_id, ci_attempt),
+            ).fetchone()
+            if not row or row["attempt"] != expected_attempt or row["status"] not in {"failed", "timed_out", "cancelled"}:
+                raise ValueError("诊断状态已变化，只有失败、超时或取消的诊断可以重试")
+            # 与 iter_preflight_output 一致，历史记录没有分块时可使用保留的终态输出。
+            if not (row["output"] or "").strip() and not connection.execute(
+                """SELECT 1 FROM preflight_logs WHERE run_id = ? AND event_type = 'output'
+                   AND length(trim(payload)) > 0 LIMIT 1""", (run_id,),
+            ).fetchone():
+                raise ValueError("没有可用的本地 CI 日志，无法重新诊断")
+            connection.execute(
+                """INSERT INTO preflight_diagnosis_history
+                   (preflight_run_id, attempt, agent_name, status, agent_run_id, error, comment_error, created_at, finished_at)
+                   SELECT preflight_run_id, attempt, agent_name, status, agent_run_id, error, comment_error, created_at, finished_at
+                   FROM preflight_diagnoses WHERE preflight_run_id = ?""", (run_id,),
+            )
+            connection.execute(
+                """UPDATE preflight_diagnoses SET attempt = attempt + 1, agent_name = ?, status = 'queued',
+                   agent_run_id = NULL, report = '', error = NULL, comment_error = NULL, created_at = ?, finished_at = NULL
+                   WHERE preflight_run_id = ?""", (agent_name, time.time(), run_id),
+            )
+        return expected_attempt + 1
+
+    def link_preflight_diagnosis_run(self, run_id: str, agent_run_id: str, *, attempt: int = 1) -> None:
         """关联正常 Agent 审计记录，UI 复用运行日志与取消入口。"""
 
         with self.connect() as connection:
             connection.execute(
-                "UPDATE preflight_diagnoses SET status = 'running', agent_run_id = ? WHERE preflight_run_id = ? AND status = 'queued'",
-                (agent_run_id, run_id),
+                """UPDATE preflight_diagnoses SET status = 'running', agent_run_id = ?
+                   WHERE preflight_run_id = ? AND attempt = ? AND status = 'queued'""",
+                (agent_run_id, run_id, attempt),
             )
 
-    def finish_preflight_diagnosis(self, run_id: str, *, status: str, report: str = "", error: str | None = None) -> None:
+    def finish_preflight_diagnosis(
+        self, run_id: str, *, status: str, report: str = "", error: str | None = None, attempt: int = 1,
+    ) -> None:
         """诊断终态与 CI 结果分开保存，中断恢复后的迟到结果不再覆盖。"""
 
         if status not in {"completed", "failed", "timed_out", "cancelled"}:
@@ -1982,8 +2036,8 @@ class StateStore:
         with self.connect() as connection:
             connection.execute(
                 """UPDATE preflight_diagnoses SET status = ?, report = ?, error = ?, finished_at = ?
-                   WHERE preflight_run_id = ? AND status IN ('queued', 'running')""",
-                (status, report, error, time.time(), run_id),
+                   WHERE preflight_run_id = ? AND attempt = ? AND status IN ('queued', 'running')""",
+                (status, report, error, time.time(), run_id, attempt),
             )
 
     def get_preflight_diagnosis(self, run_id: str) -> dict[str, Any] | None:
@@ -1993,11 +2047,14 @@ class StateStore:
             row = connection.execute("SELECT * FROM preflight_diagnoses WHERE preflight_run_id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
-    def set_preflight_diagnosis_comment_error(self, run_id: str, error: str | None) -> None:
+    def set_preflight_diagnosis_comment_error(self, run_id: str, error: str | None, *, attempt: int | None = None) -> None:
         """评论同步失败仍保留本地完整报告。"""
 
         with self.connect() as connection:
-            connection.execute("UPDATE preflight_diagnoses SET comment_error = ? WHERE preflight_run_id = ?", (error, run_id))
+            connection.execute(
+                """UPDATE preflight_diagnoses SET comment_error = ?
+                   WHERE preflight_run_id = ? AND (? IS NULL OR attempt = ?)""", (error, run_id, attempt, attempt),
+            )
 
     def latest_preflight_run_id(self, repository_id: str, number: int) -> str | None:
         """报告写回只针对同一 MR/PR 最新的真实 CI，兼容同 SHA 重跑。"""
@@ -4550,14 +4607,18 @@ class StateStore:
                        preflight.started_at, preflight.finished_at,
                        link.reused, link.linked_at,
                        diagnosis.status AS diagnosis_status,
+                       diagnosis.attempt AS diagnosis_attempt,
                        diagnosis.error AS diagnosis_error,
-                       diagnosis.created_at AS diagnosis_created_at,
-                       diagnosis.finished_at AS diagnosis_finished_at
+                       COALESCE(first_diagnosis.created_at, diagnosis.created_at) AS diagnosis_created_at,
+                       COALESCE(first_diagnosis.finished_at, diagnosis.finished_at) AS diagnosis_finished_at
                 FROM event_preflight_links AS link
                 JOIN preflight_runs AS preflight
                     ON preflight.run_id = link.run_id
                 LEFT JOIN preflight_diagnoses AS diagnosis
                     ON diagnosis.preflight_run_id = link.run_id
+                -- 手动重新诊断只刷新状态，原事件耗时仍按首轮诊断计算。
+                LEFT JOIN preflight_diagnosis_history AS first_diagnosis
+                    ON first_diagnosis.preflight_run_id = link.run_id AND first_diagnosis.attempt = 1
                 WHERE link.event_id = ?
                 ORDER BY link.linked_at DESC, link.id DESC
                 """,
@@ -4720,6 +4781,16 @@ class StateStore:
                 (run_id,),
             ).fetchall()
             # 只在 UI 详情请求时聚合，实时日志轮询和附件导出不额外查询历史。
+            diagnosis = connection.execute(
+                "SELECT * FROM preflight_diagnoses WHERE preflight_run_id = ?", (run_id,),
+            ).fetchone()
+            diagnosis_history = []
+            if include_history and diagnosis and diagnosis["attempt"] > 1:
+                diagnosis_history = [dict(item) for item in connection.execute(
+                    """SELECT * FROM preflight_diagnosis_history
+                       WHERE preflight_run_id = ? AND attempt < ? ORDER BY attempt DESC""",
+                    (run_id, diagnosis["attempt"]),
+                )]
             history = {}
             if include_history and step_rows:
                 samples = connection.execute(
@@ -4755,7 +4826,8 @@ class StateStore:
             "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None,
             "linked_events": [dict(event_row) for event_row in event_rows],
             "steps": steps,
-            "diagnosis": self.get_preflight_diagnosis(run_id),
+            "diagnosis": dict(diagnosis) if diagnosis else None,
+            "diagnosis_history": diagnosis_history,
             "log_upload": self.get_preflight_log_upload(run_id),
             "log_delivery": self.get_preflight_log_delivery(run_id),
             "remote_status_target": json.loads(row["remote_status_target"]) if row["remote_status_target"] else None,

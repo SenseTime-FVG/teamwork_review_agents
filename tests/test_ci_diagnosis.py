@@ -7,15 +7,18 @@ import html
 import json
 import re
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
 from teamwork_review_agents.builtin_agents import CI_DIAGNOSIS_AGENT
-from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
+from teamwork_review_agents.ci_diagnosis import DiagnosisRetryManager, diagnose_ci_failure
 from teamwork_review_agents.ci_diagnosis_tools import ci_diagnosis_tools, execute_ci_diagnosis_tool
 from teamwork_review_agents.config_manager import ConfigManager
 from teamwork_review_agents.config import RuleConfig
@@ -27,6 +30,7 @@ from teamwork_review_agents.models import AgentResult, InvocationContext, Prefli
 from teamwork_review_agents.orchestrator import CycleSummary, Orchestrator
 from teamwork_review_agents.preflight import PreflightExecutor, build_failure_comment_body
 from teamwork_review_agents.state import StateStore
+from teamwork_review_agents.webapp import create_app
 
 
 @pytest.fixture
@@ -852,3 +856,157 @@ async def test_failed_progress_write_does_not_stop_diagnosis(diagnosis_comments)
     assert case.store.get_preflight_diagnosis(case.result.run_id)["status"] == "completed"
     assert case.remote.update_change_request_comment.await_count == 2
     assert "CI 失败诊断报告" in case.remote.update_change_request_comment.call_args.args[2]
+
+
+def seed_failed_diagnosis(case, status="failed"):
+    """模拟升级前的失败记录，保留旧运行入口。"""
+
+    run_id = case.result.run_id
+    assert case.store.begin_preflight_diagnosis(run_id, "old-agent")
+    case.store.link_preflight_diagnosis_run(run_id, "old-run")
+    case.store.finish_preflight_diagnosis(run_id, status=status, error="旧诊断达到轮数上限")
+    return run_id
+
+
+def test_retry_claim_is_atomic_and_rejects_stale_requests(diagnosis_case):
+    """两页同时点击只启动一次；旧回调、旧请求不能覆盖或再启动新一轮。"""
+
+    case = diagnosis_case
+    run_id = seed_failed_diagnosis(case, "timed_out")
+
+    def retry(attempt):
+        """使用相互独立的数据库连接模拟两个客户端。"""
+
+        return case.store.retry_preflight_diagnosis(run_id, "new-agent", expected_attempt=attempt, ci_attempt=1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(retry, 1) for _ in range(2)]
+    assert sum(isinstance(request.exception(), ValueError) for request in requests) == 1
+    assert [request.result() for request in requests if not request.exception()] == [2]
+    case.store.link_preflight_diagnosis_run(run_id, "late")
+    case.store.finish_preflight_diagnosis(run_id, status="completed", report="迟到的报告")
+    case.store.set_preflight_diagnosis_comment_error(run_id, "旧评论错误", attempt=1)
+    current = case.store.get_preflight_diagnosis(run_id)
+    assert current["status"] == "queued" and current["agent_run_id"] is None
+    assert current["comment_error"] is None and not current["report"]
+    case.store.finish_preflight_diagnosis(run_id, attempt=2, status="cancelled")
+    with pytest.raises(ValueError):
+        retry(1)
+    assert retry(2) == 3
+    case.store.finish_preflight_diagnosis(run_id, attempt=3, status="completed", report="有效报告")
+    with pytest.raises(ValueError):
+        retry(3)
+    history = case.store.get_preflight_run(run_id, include_history=True)["diagnosis_history"]
+    assert [item["status"] for item in history] == ["cancelled", "timed_out"]
+    assert not case.store.begin_preflight_diagnosis(run_id, "other")
+
+
+def test_retry_api_uses_only_saved_evidence_and_current_agent(diagnosis_case, monkeypatch):
+    """走真实 API 与运行状态机，只模拟模型响应，重试期间不重放事件和 CI。"""
+
+    case = diagnosis_case
+    run_id = seed_failed_diagnosis(case)
+    before = case.store.get_preflight_run(run_id)
+    # 即使事件快照已经前移，工具仍须读失败提交与当时的日志。
+    changed = case.event.model_copy(update={"current": case.event.new.model_copy(update={"head_sha": "f" * 40})})
+    with case.store.connect() as connection:
+        connection.execute("UPDATE event_inbox SET payload=?", (changed.model_dump_json(),))
+    app = create_app(case.config.config_path, start_scheduler=False)
+    config = app.state.config_manager.config
+    config.runtime.codex.model = "gpt-5.6-terra"
+    config.repositories[0].preflight.enabled = True
+    entered, release = threading.Event(), threading.Event()
+    prepare = AsyncMock(side_effect=AssertionError("不能重建工作区"))
+    monkeypatch.setattr("teamwork_review_agents.executor.prepare_agent_workspace", prepare)
+
+    async def model(_self, **kwargs):
+        """阻塞模型返回，验证接口异步受理与待更新保护。"""
+
+        context = kwargs["context"]
+        assert context.preflight_run_id == run_id and context.event.current_snapshot.head_sha == before["head_sha"]
+        assert kwargs["agent_name"] == CI_DIAGNOSIS_AGENT
+        assert kwargs["agent"].sandbox == "read-only" and kwargs["agent"].max_tool_rounds == 64
+        lines = execute_ci_diagnosis_tool(config, context, "read_ci_log", {}, None)["lines"]
+        assert lines[0]["text"] == case.result.output.strip()
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return AgentResult(run_id=kwargs["run_id"], root_run_id=kwargs["root_run_id"],
+                           agent_name=kwargs["agent_name"], status="completed", final_message="## 重新诊断报告")
+
+    monkeypatch.setattr("teamwork_review_agents.codex_model_runner.CodexModelRunner.run", model)
+    url = f"/api/preflight-runs/{run_id}"
+    retry = f"{url}/diagnosis/retry"
+    with TestClient(app) as client:
+        assert client.post(retry, json={}).status_code == 422
+        assert client.post(retry.replace(run_id, "missing"), json={"attempt": 1}).status_code == 404
+        config.repositories[0].preflight.failure_diagnosis_enabled = False
+        assert client.post(retry, json={"attempt": 1}).status_code == 409
+        config.repositories[0].preflight.failure_diagnosis_enabled = True
+        try:
+            result = client.post(retry, json={"attempt": 1})
+            assert result.status_code == 202 and result.json()["attempt"] == 2
+            assert entered.wait(5), case.store.get_preflight_diagnosis(run_id)
+            assert app.state.pending_operations() > 0
+            assert client.post(retry, json={"attempt": 1}).status_code == 409
+            check = client.get(f"/api/events/{case.event.id}").json()["preflight"]
+            assert check["diagnosis_attempt"] == 2 and check["diagnosis_status"] == "running"
+            assert check["diagnosis_finished_at"] == before["diagnosis"]["finished_at"]
+            detail = client.get(url).json()
+            assert detail["diagnosis_history"][0]["agent_run_id"] == "old-run"
+            assert detail["diagnosis"]["agent_run_id"] != "old-run"
+        finally:
+            release.set()
+        # 等待模型写入终态，再验证过期请求不能导致第二次执行。
+        for _ in range(100):
+            after = client.get(url).json()
+            if after["diagnosis"]["status"] == "completed":
+                break
+            time.sleep(0.02)
+        assert after["diagnosis"]["report"] == "## 重新诊断报告", after["diagnosis"]
+        assert client.post(retry, json={"attempt": 2}).status_code == 409
+        assert case.store.get_run(after["diagnosis"]["agent_run_id"])["workspace_status"] == "not-created"
+        for field in ("status", "output", "attempts", "failed_step", "started_at", "finished_at", "linked_events", "steps"):
+            assert after[field] == before[field]
+    prepare.assert_not_called()
+
+
+async def test_retry_missing_logs_keeps_previous_failure(diagnosis_case):
+    """证据清空时拒绝重试，不能创建空白诊断或回退到重新执行 CI。"""
+
+    case = diagnosis_case
+    run_id = seed_failed_diagnosis(case)
+    case.config.repositories[0].preflight.enabled = True
+    with case.store.connect() as connection:
+        connection.execute("UPDATE preflight_runs SET output=''")
+    manager = DiagnosisRetryManager()
+    with pytest.raises(ValueError, match="日志"):
+        await manager.start(case.config, case.store, run_id, 1)
+    assert not manager.has_active_operations()
+    assert case.store.get_preflight_diagnosis(run_id)["agent_run_id"] == "old-run"
+
+
+@pytest.mark.parametrize("scenario", ["active", "new-ci", "removed", "missing"])
+async def test_manual_retry_updates_only_existing_current_comment(diagnosis_comments, monkeypatch, scenario):
+    """仅同一活动评论允许更新，重试不得删除、创建或复活旧评论。"""
+
+    case = diagnosis_comments
+    case.repo.preflight.enabled = True
+    run_id = seed_failed_diagnosis(case, "cancelled")
+    if scenario != "missing":
+        await case.publisher._sync_failure_comment(case.repo, case.result)
+    if scenario == "new-ci":
+        case.create_run("new-ci", "success")
+    case.remote.reset_mock()
+    case.remote.update_change_request_comment.return_value = scenario != "removed"
+    monkeypatch.setattr(AgentExecutor, "execute", case.executor.execute)
+    manager = DiagnosisRetryManager()
+    assert await manager.start(case.config, case.store, run_id, 1) == 2
+    await manager.close()
+    assert case.store.get_preflight_diagnosis(run_id)["status"] == "completed"
+    case.remote.create_change_request_comment.assert_not_called()
+    case.remote.delete_change_request_comment.assert_not_called()
+    if scenario in {"active", "removed"}:
+        case.remote.update_change_request_comment.assert_awaited_once()
+        assert "测试断言失败" in case.remote.update_change_request_comment.call_args.args[2]
+    else:
+        case.remote.update_change_request_comment.assert_not_called()
