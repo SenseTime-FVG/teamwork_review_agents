@@ -809,8 +809,9 @@ export type EventPreflightSummary = {
   finished_at?: number | null;
   reused: number | boolean;
   linked_at: number;
-  // 只接受诊断计时元数据，报告正文仍由 CI 详情按需加载。
-  diagnosis_status?: string | null;
+  // 事件卡片只展示诊断状态和脱敏原因，报告正文仍由 CI 详情按需加载。
+  diagnosis_status?: PreflightDiagnosis["status"] | null;
+  diagnosis_error?: string | null;
   diagnosis_created_at?: number | null;
   diagnosis_finished_at?: number | null;
 };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { diagnosisStatusLabel, shouldRefreshPreflight } from "../src/ciDiagnosisPresentation.ts";
+import { diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "../src/ciDiagnosisPresentation.ts";
 import type { PreflightRunDetail } from "../src/types.ts";
 
 // 仅构造此逻辑读取的字段，覆盖 CI 与诊断跨阶段的刷新边界。
@@ -33,6 +33,25 @@ test("诊断已完成只表示生成报告，不表示 CI 通过", () => {
   assert.equal(diagnosisStatusLabel("completed"), "报告已生成");
   assert.equal(diagnosisStatusLabel("skipped"), "诊断已跳过");
   assert.equal(diagnosisStatusLabel("failed"), "诊断失败");
+});
+
+test("事件卡片同时保留 CI 结论和独立的诊断状态、提示", () => {
+  // 覆盖旧记录、通过的 CI 和诊断的全部状态。
+  assert.equal(eventDiagnosisBadge({ status: "failure" }), null);
+  assert.equal(eventDiagnosisBadge({ status: "success", diagnosis_status: "failed" }), null);
+  for (const [status, label, visualStatus] of [
+    ["queued", "等待诊断", "queued"], ["running", "正在诊断", "running"],
+    ["completed", "报告已生成", "completed"], ["failed", "诊断失败", "failed"],
+    ["timed_out", "诊断超时", "timed_out"], ["skipped", "诊断已跳过", "unmatched"],
+    ["cancelled", "诊断已取消", "cancelled"],
+  ] as const) {
+    assert.deepEqual(eventDiagnosisBadge({ status: "failure", diagnosis_status: status }),
+      { label, visualStatus, reason: undefined });
+  }
+  for (const status of ["failure", "timed_out", "error"] as const) {
+    assert.equal(eventDiagnosisBadge({ status, diagnosis_status: "failed", diagnosis_error: " 达到轮次上限 " })?.reason,
+      "达到轮次上限");
+  }
 });
 
 test("成功 CI 仍在上传附件和回写状态时刷新，回写结束后停止", () => {

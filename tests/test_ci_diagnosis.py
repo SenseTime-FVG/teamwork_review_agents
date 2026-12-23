@@ -245,6 +245,14 @@ async def test_model_error_is_redacted_and_does_not_change_ci(diagnosis_case):
     assert record["status"] == "failure"
     assert record["diagnosis"]["status"] == "failed"
     assert "diagnosis-test-secret" not in record["diagnosis"]["error"]
+    # 事件页沿用本次 CI 的脱敏诊断原因，不能混入命令输出或诊断报告。
+    event = case.store.get_event_detail(case.event.id)
+    check = event["preflights"][0]
+    assert check == event["preflight"]
+    assert check["status"] == "failure" and check["diagnosis_status"] == "failed"
+    assert check["diagnosis_error"] == record["diagnosis"]["error"]
+    assert "模型错误" in check["diagnosis_error"]
+    assert "output" not in check and "report" not in check
     assert not await diagnose(case)
 
 

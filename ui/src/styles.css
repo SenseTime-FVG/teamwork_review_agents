@@ -787,6 +787,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .event-dispatch-list { display: flex; flex-direction: column; gap: 8px; container-type: inline-size; }
 /* 只缩进子 Agent 名称，保持 CI 和各级 Agent 的耗时列对齐。 */
 .event-execution-card { grid-template-columns: 42% minmax(0, 1fr) auto 18px; }
+/* CI 与诊断共用一个网格列，标签始终并排，保留右侧详情箭头。 */
+.event-check-statuses { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .event-elapsed { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 7px; color: var(--muted); font-size: 10px; }
 .event-elapsed strong { color: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 /* 事件总耗时突出显示，抽屉变窄时起止时间依次换行。 */

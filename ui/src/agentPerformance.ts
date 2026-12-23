@@ -78,6 +78,13 @@ export function eventTimeline(event: EventDetailRecord): TotalTiming {
   return { status: running ? "running" : "completed", started_at: start, finished_at: running ? null : last ?? settledAt };
 }
 
+// 复用的 CI 可能在另一个事件中诊断。仅刷新详情，不延长当前事件的总耗时。
+export function shouldRefreshEventDetail(event: EventDetailRecord) {
+  if (eventTimeline(event).status === "running") return true;
+  const checks = event.preflights ?? (event.preflight ? [event.preflight] : []);
+  return checks.some(ci => ci.diagnosis_status === "queued" || ci.diagnosis_status === "running");
+}
+
 // 只显示实际记录到的阶段，按执行顺序排列。模型排队时间不重复计入推理。
 export function agentPhases(report: AgentPerformance) {
   const labels = [
