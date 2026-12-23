@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { RunLog } from "./types";
+import { followsLogEnd } from "./browserNavigation";
 import { codexVersionProbeWaitText, presentRunLogs, runMessageRepeatLabel } from "./runLogPresentation";
 
 function messageTime(value: number): string {
@@ -29,14 +30,20 @@ export function MarkdownMessage(props: { children: string }) {
 
 export function RunMessageFeed(props: {
   logs: RunLog[];
+  initialScrollTop?: number;
   active?: boolean;
   running?: boolean;
   onOpenRun?: (runId: string) => void;
 }) {
   const messages = useMemo(() => presentRunLogs(props.logs), [props.logs]);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const previousLogCountRef = useRef(0);
-  const [following, setFollowing] = useState(true);
+  // 首批日志随详情一起挂载，恢复阅读位置时不把这批历史消息标成新消息。
+  const initialTop = useRef(props.initialScrollTop);
+  const previousLogCountRef = useRef(initialTop.current == null ? 0 : props.logs.length);
+  const [following, setFollowing] = useState(initialTop.current == null);
+  useLayoutEffect(() => {
+    if (viewportRef.current && initialTop.current != null) viewportRef.current.scrollTop = initialTop.current;
+  }, []);
   const [hasNewMessages, setHasNewMessages] = useState(false);
   const [now, setNow] = useState(() => Date.now() / 1000);
   const latestLog = props.logs.at(-1);
@@ -58,7 +65,8 @@ export function RunMessageFeed(props: {
     setHasNewMessages(false);
   }
 
-  useEffect(() => {
+  // 在本轮布局完成时同步跟随，避免下一帧的延迟滚动覆盖用户刚选定的阅读位置。
+  useLayoutEffect(() => {
     if (props.logs.length === previousLogCountRef.current) return;
     previousLogCountRef.current = props.logs.length;
     if (props.active === false) {
@@ -66,7 +74,7 @@ export function RunMessageFeed(props: {
       return;
     }
     if (following) {
-      window.requestAnimationFrame(() => scrollToLatest("auto"));
+      scrollToLatest("auto");
     } else {
       setHasNewMessages(true);
     }
@@ -80,7 +88,7 @@ export function RunMessageFeed(props: {
         onScroll={() => {
           const viewport = viewportRef.current;
           if (!viewport) return;
-          const nearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80;
+          const nearBottom = followsLogEnd(viewport);
           setFollowing(nearBottom);
           if (nearBottom) setHasNewMessages(false);
         }}

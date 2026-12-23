@@ -1,0 +1,152 @@
+async (page) => {
+  // 仅在本机静态构建页模拟版本发布，不读写真实后台。
+  const home = page.url();
+  if (!home.startsWith("http://127.0.0.1:")) throw new Error("请使用本地静态服务");
+  const original = await page.locator('meta[name="teamwork-ui-version"]').getAttribute("content");
+  let version = original;
+  let releases = 0;
+  const writes = [];
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const change = {
+    snapshot_key: "demo-42", repository_id: "demo", number: 42, state: "opened", title: "仅用于渲染的标题",
+    source_branch: "feature", target_branch: "main", labels: [], head_sha: "a".repeat(40),
+    updated_at: "2026-10-09T01:00:00Z", pipeline_status: "success", merge_status: "clean",
+  };
+  const event = {
+    repository_id: "demo", number: 42, event_id: "evt", event_type: "change_request.discovered",
+    occurred_at: change.updated_at, origin: "scanner", status: "completed", attempts: 1,
+    trigger_count: 1, agent_completed_count: 1, error: "仅用于渲染的错误",
+  };
+  const run = {
+    repository_id: "demo", run_id: "root", agent_name: "reviewer", change_request_number: 42,
+    started_at: 10, finished_at: 20, status: "completed", resource_key: "demo:42", attempts: 1,
+    prompt: "仅用于渲染的提示词", environment: {}, final_message: "模拟运行结果", children: [],
+  };
+  const child = { ...run, run_id: "child", agent_name: "worker", parent_run_id: run.run_id };
+  const ci = {
+    run_id: "ci", repository_id: "demo", number: 42, status: "failure", phase: "finished", steps: [],
+    started_at: 10, finished_at: 20, linked_events: [], output: "模拟 CI 输出\n".repeat(130),
+    diagnosis: { status: "completed", agent_name: "reviewer", agent_run_id: "root", report: "模拟诊断" },
+  };
+  const logs = Array.from({length: 45}, (_, id) => ({
+    id, created_at: 100 + id, stream: "system", event_type: "ci.wait.progress",
+    payload: JSON.stringify({ number: id + 1, deadline: 1900, status: "pending", check_count: id }),
+  }));
+  const list = items => ({ items, total: items.length, page: 1, page_size: 10, total_pages: 1 });
+  const responses = {
+    "/api/config": { revision: "test", document: { repositories: [], providers: {}, agents: {}, rules: [], scheduled_rules: [] } },
+    "/api/options": {events: []}, "/api/codex/runtime-options": { models: [], inherited_model: {}, inherited_settings: {} },
+    "/api/change-request-detail": { ...change, events: [event] },
+    "/api/events/evt": { ...event, dispatches: [{ ...run, rule_name: "test", run_status: "completed" }] },
+    "/api/runs": [run], "/api/runs/root": { ...run, status: "running", finished_at: null, children: [child] }, "/api/runs/child": child,
+    "/api/runs/root/logs": logs, "/api/runs/child/logs": logs,
+    "/api/preflight-runs": [ci], "/api/preflight-runs/ci": ci,
+  };
+  await page.addInitScript(() => { window.__savedPosition = history.state?.teamworkUpdate; });
+  await page.route("**/api/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET") { writes.push(path); return route.abort(); }
+    if (path.endsWith("/stream")) return route.fulfill({ contentType: "text/event-stream", body: "event: end\ndata: {}\n\n" });
+    if (path === "/api/status") return route.fulfill({ json: {
+      stats: { runs: {}, events: {}, change_requests: {} }, config_revision: "test", ui_version: version,
+    } });
+    // 更新后移走列表行，确认恢复独立于列表当前分页。
+    if (path === "/api/change-requests") return route.fulfill({ json: list(releases ? [] : [change]) });
+    if (path === "/api/events") return route.fulfill({ json: list(releases ? [] : [event]) });
+    return route.fulfill({ json: responses[path] ?? [] });
+  });
+  await page.route(home, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace(original, version) });
+  });
+  page.setDefaultTimeout(7000);
+  const publish = async (focus = true) => {
+    const navigation = page.waitForEvent("load");
+    version = String(++releases).padStart(24, "a");
+    if (focus) await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await navigation;
+    check((await page.locator('meta[name="teamwork-ui-version"]').getAttribute("content")) === version, "没有进入新版");
+    const saved = await page.evaluate(() => JSON.stringify(window.__savedPosition));
+    check(saved && !saved.includes("仅用于渲染") && !saved.includes("模拟 CI 输出"), "导航记录包含业务数据");
+  };
+  const top = loc => loc.evaluate(el => el.scrollTop);
+  const scroll = async (loc, value) => {
+    await loc.evaluate((el, y) => { el.scrollTop = y; }, value);
+    check((await top(loc)) === value, "测试数据没有产生足够滚动空间");
+  };
+  const dialogs = page.locator("aside[data-update-drawer]");
+  const agents = page.locator(".layered-detail-drawer");
+  const close = async () => dialogs.last().locator(".run-drawer-close").click();
+  try {
+    await page.setViewportSize({ width: 1280, height: 580 });
+    await page.reload();
+    await page.locator(".overview-detail-row").filter({hasText: change.title}).first().click();
+    await dialogs.last().locator(".event-record-card").first().click();
+    await dialogs.last().locator(".event-record-card").filter({hasText:"reviewer"}).click();
+    await agents.first().getByRole("button", {name:"运行详情", exact:true}).click();
+    await agents.first().locator(".children-list button").click();
+    await agents.last().getByRole("button", {name:"最终结果"}).click();
+    await agents.last().getByText("模拟运行结果").waitFor();
+    const bodies = dialogs.locator(".run-drawer-body");
+    const offsets = await bodies.evaluateAll(nodes => nodes.map(el => el.scrollTop));
+    check(offsets.length === 4 && offsets[2] > 0, "未建立嵌套详情");
+    // 第一轮不发送 focus，验证后台轮询本身能切到新版。
+    await publish(false);
+    await agents.last().getByText("模拟运行结果").waitFor();
+    await agents.first().locator(".children-list button").waitFor();
+    await dialogs.first().locator(".event-record-card").waitFor();
+    await dialogs.nth(1).locator(".event-record-card").waitFor();
+    const after = await bodies.evaluateAll(nodes => nodes.map(el => el.scrollTop));
+    check(JSON.stringify(after) === JSON.stringify(offsets), "嵌套位置不一致 " + offsets + " → " + after);
+    await close();
+    await agents.first().locator(".run-drawer-tabs button").first().click();
+    const messages = agents.first().locator(".run-message-viewport");
+    await messages.locator("article").first().waitFor();
+    await scroll(messages, 150);
+    await publish();
+    await messages.locator("article").first().waitFor();
+    check(await top(messages) === 150, "阅读中的消息被滚动到底部");
+    await close(); await close(); await close();
+    await page.locator(".sidebar nav button").filter({hasText:"运行与日志"}).click();
+    await page.locator(".run-row").filter({hasText:"本地 Preflight"}).click();
+    const output = page.locator(".preflight-live-output");
+    await scroll(output, 230);
+    await page.getByRole("button", {name:"查看诊断运行"}).click();
+    await agents.getByRole("button", {name:"运行详情", exact:true}).click();
+    await publish();
+    await agents.locator(".agent-timing-total").waitFor();
+    await output.waitFor();
+    check(await top(output) === 230, "CI 阅读位置丢失");
+    await close(); await close();
+    await page.locator(".run-row").filter({hasText:"reviewer"}).click();
+    await messages.locator("article").first().waitFor();
+    await publish();
+    await messages.locator("article").first().waitFor();
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".run-message-viewport");
+      return el && el.scrollHeight > el.clientHeight && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    });
+    // 只读抽屉上方还有操作确认时必须等用户关闭，不能重放取消动作。
+    await agents.getByRole("button", {name:"取消运行"}).click();
+    const confirm = page.locator(".agent-action-confirmation");
+    await confirm.waitFor();
+    const before = await page.evaluate(() => performance.timeOrigin);
+    version = String(++releases).padStart(24, "a");
+    const nextStatus = page.waitForResponse(res => new URL(res.url()).pathname === "/api/status");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await nextStatus;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    check(await confirm.isVisible() && await page.evaluate(() => performance.timeOrigin) === before, "确认框被中断");
+    const resume = page.waitForEvent("load");
+    await confirm.getByLabel("关闭确认弹窗").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await resume;
+    await messages.locator("article").first().waitFor();
+    check(!await confirm.isVisible(), "不应恢复操作确认");
+    check(!writes.length, "恢复时触发了写请求");
+    return { releases, offsets, writes };
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+  }
+}

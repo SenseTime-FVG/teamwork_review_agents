@@ -102,6 +102,21 @@ async (page) => {
     });
     check((await position()).time !== before.time && await top.locator("h1").innerText() === "reviewer", "新版未恢复详情");
 
+    // 一键配置期间延后新版，放弃草稿后再更新。
+    await menu("运行概览");
+    await page.getByRole("button", { name: "一键配置", exact: true }).click();
+    const wizard = page.getByRole("dialog", { name: "一键配置" });
+    const setupStart = await position();
+    published = build = "55556666777788889999aaaa";
+    await resume();
+    await wizard.getByText(/发现新版界面/).waitFor();
+    check((await position()).time === setupStart.time, "一键配置期间不能重载");
+    await wizard.getByRole("button", { name: "取消" }).click();
+    const afterSetup = page.waitForEvent("load");
+    await page.getByRole("button", { name: "放弃并退出" }).click();
+    await afterSetup;
+    await page.getByRole("button", { name: "一键配置", exact: true }).waitFor();
+
     // 短时间连续发布允许再次更新。若缓存仍给出旧入口，停止自动重载。
     published = "777788889999aaaabbbbcccc";
     const stale = page.waitForEvent("load");
