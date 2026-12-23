@@ -5379,6 +5379,7 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
                 type="number"
                 value={preflight.timeout_seconds}
                 onChange={(value) => updatePreflight({ timeout_seconds: Number(value) })}
+                help="自动 CI 的准备、缓存和检查共用此时限。仅等待全局命令名额时暂停计时，有并行步骤执行时继续计时。"
               />
               <Field
                 label="最大日志字节数"
@@ -9539,8 +9540,12 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
   const labels = {
     disabled: "未开启", hit: "命中", miss: "未命中", fallback: "已回退", interrupted: "已中断", save_failed: "保存失败",
   };
+  // 单条命令的等待通常就是纯排队，只有重叠等待或旧记录才需要另列累计值。
+  const { queue_only_seconds: idle, queue_seconds: cumulative } = value;
+  const showCumulative = cumulative != null && (idle == null || cumulative > idle + 0.01);
   const phases = [
     ["工作区与状态准备", value.setup_seconds], ["查找与恢复", value.restore_seconds],
+    ["纯排队（不计超时）", idle || undefined],
     ["依赖安装", value.prepare_seconds], ["快照保存", value.save_seconds],
     ["运行环境恢复", value.runtime_restore_seconds], ["正式检查", value.check_seconds],
     ["运行环境保存", value.runtime_save_seconds], ["清理", value.cleanup_seconds],
@@ -9561,7 +9566,8 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
       <div key={name}><dt>{name}</dt><dd>{durationLabel(seconds)}</dd></div>)}</dl>
     {value.command_limit != null && <p className="section-note">
       最近一次调度上限 {value.command_limit} 条命令 · {value.limit_reason}
-      {value.queue_seconds != null && <> · 各命令累计排队 {durationLabel(value.queue_seconds)}（已计入阶段耗时）</>}
+      {showCumulative && <> · 各命令累计排队 {durationLabel(cumulative)}{idle == null
+        ? "（已计入阶段耗时）" : "（含并行重叠时间）"}</>}
     </p>}
     {/* 按脚本输出顺序显示，每个并行分支单独计时。 */}
     {!!value.script_stages?.length && <details className="ci-options" open>
@@ -9706,7 +9712,7 @@ function PreflightRunDetailDrawer(props: {
     }
     return log.payload;
   }).join("");
-  // 阶段耗时使用墙钟时间，单步统计只比较同仓库、同名且命令相同的成功样本。
+  // 总耗时包含排队，单步统计只比较同仓库、同名且命令相同的成功样本。
   const activeSteps = detail?.steps.filter(step => step.status === "running") ?? [];
   const progressLabel = activeSteps.length > 1 ? `${activeSteps.length} 个步骤并行中`
     : activeSteps.length ? `步骤 ${activeSteps[0].step_index + 1}：${activeSteps[0].name}`

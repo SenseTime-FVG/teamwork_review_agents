@@ -183,8 +183,8 @@ async def test_atomic_capacity_and_history(tmp_path):
     assert "history_count" not in store.get_preflight_run("d", include_history=True)["steps"][0]
 
 
-async def test_cancel_or_timeout_while_waiting_for_global_capacity(tmp_path):
-    """限额等待不启动进程；取消或耗尽总超时后直接退出。"""
+async def test_cancel_while_waiting_for_global_capacity(tmp_path):
+    """限额等待仍响应取消，不能启动进程。"""
 
     waiting = asyncio.Event()
     cancel = asyncio.Event()
@@ -198,9 +198,57 @@ async def test_cancel_or_timeout_while_waiting_for_global_capacity(tmp_path):
     task = asyncio.create_task(execute(config, tmp_path, on_step_update=saturated, cancel_check=cancel.is_set))
     await asyncio.wait_for(waiting.wait(), 2)
     cancel.set()
-    assert (await task).status == "cancelled"
-    assert (await execute(config, tmp_path, on_step_update=saturated)).status == "timed_out"
+    assert (await asyncio.wait_for(task, 2)).status == "cancelled"
     assert not (tmp_path / "unexpected").exists()
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_wait_longer_than_timeout_still_runs(tmp_path, parallel):
+    """纯排队超过整个预算后仍能执行，串行和并行入口均适用。"""
+
+    attempts = 0
+
+    async def admit(update):
+        """前六次均没有名额，等待至少 1.2 秒。"""
+
+        nonlocal attempts
+        if update.status == "running":
+            attempts += 1
+            return attempts > 6
+
+    config = PreflightConfig(enabled=True, parallel_enabled=parallel, timeout_seconds=1,
+                             steps=[step("排队", "print('ok')", [], timeout_seconds=1)])
+    result = await asyncio.wait_for(execute(config, tmp_path, on_step_update=admit), 5)
+    assert result.status == "success" and "ok" in result.output
+
+
+async def test_waiting_branch_cannot_extend_running_branch_budget(tmp_path):
+    """第二条命令等待时第一条继续耗费预算，第一条结束后的纯等待才暂停。"""
+
+    finished = False
+    retries = 0
+    admitted = []
+
+    async def admit(update):
+        """第一条命令结束后再模拟两轮名额紧张。"""
+
+        nonlocal finished, retries
+        if update.step_index == 0 and update.status == "success":
+            finished = True
+        if update.step_index == 1 and update.status == "running":
+            if not finished:
+                return False
+            retries += 1
+            if retries <= 2:
+                return False
+            admitted.append(update.timeout_seconds)
+
+    config = pipeline([
+        step("先执行", "time.sleep(0.55)", []), step("后执行", "time.sleep(0.8)", []),
+    ], timeout_seconds=1)
+    result = await asyncio.wait_for(execute(config, tmp_path, on_step_update=admit), 5)
+    assert result.status == "timed_out" and result.failed_step == "后执行"
+    assert len(admitted) == 1 and 0 < admitted[0] < 0.5
 
 
 async def test_snapshot_hit_keeps_all_parallel_checks_and_offsets(tmp_path):
