@@ -1,20 +1,34 @@
 import { useEffect, useState } from "react";
-import { agentPhases, agentTimingLive, agentTotalDuration, contextUsage } from "./agentPerformance";
+import { agentPhases, agentTimingLive, agentTotalDuration, contextUsage, eventDuration, eventTimingLive } from "./agentPerformance";
+import type { EventTiming } from "./agentPerformance";
 import type { RunDetail } from "./types";
 
 type TimingProps = { run: RunDetail; active: boolean };
 
-// 只刷新总耗时文字，避免每秒重绘整个抽屉或请求后台。
-export function AgentElapsed({ run, active }: TimingProps) {
+// 仅在可见且尚未结束时刷新耗时文字，避免每秒重绘整个抽屉或请求后台。
+function useElapsedClock(ticking: boolean) {
   const [now, setNow] = useState(() => Date.now() / 1000);
-  const ticking = active && agentTimingLive(run);
   useEffect(() => {
     if (!ticking) return;
     const tick = () => setNow(Date.now() / 1000);
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [ticking, run.started_at]);
+  }, [ticking]);
+  return now;
+}
+
+// 事件详情中的每一行独立计时，不把子 Agent 的用时叠加到父运行。
+export function EventElapsed({ run, active, reused }: { run: EventTiming; active: boolean; reused?: boolean }) {
+  const now = useElapsedClock(active && eventTimingLive(run));
+  return <span className="event-elapsed">
+    <span>{reused ? "原始耗时" : "耗时"}</span>
+    <strong>{eventDuration(run, now)}</strong>
+  </span>;
+}
+
+export function AgentElapsed({ run, active }: TimingProps) {
+  const now = useElapsedClock(active && agentTimingLive(run));
   return <strong>{agentTotalDuration(run, now)}</strong>;
 }
 
