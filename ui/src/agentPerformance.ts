@@ -1,4 +1,31 @@
-import type { AgentPerformance } from "./types";
+import type { AgentPerformance, RunSummary } from "./types";
+
+type Attempt = Pick<RunSummary, "started_at" | "finished_at" | "status">;
+
+// 先转换成百分之一秒再进位，避免在分钟边界显示 60.00 秒。
+function durationLabel(seconds: number) {
+  if (seconds <= 0) return "0 秒";
+  if (seconds < 0.01) return "< 0.01 秒";
+  const ticks = Math.round(seconds * 100);
+  const hours = Math.floor(ticks / 360000);
+  const minutes = Math.floor(ticks / 6000) % 60;
+  const remainder = (ticks % 6000) / 100;
+  const tail = `${Number.isInteger(remainder) ? remainder : remainder.toFixed(2)} 秒`;
+  if (hours) return `${hours} 小时 ${minutes} 分 ${tail}`;
+  return minutes ? `${minutes} 分 ${tail}` : tail;
+}
+
+// 有结束时间就立即停表，历史终态记录缺少结束时间时也不继续计时。
+export function agentTimingLive(run: Attempt) {
+  return run.finished_at == null && ["queued", "preparing", "running"].includes(run.status);
+}
+
+// 两个页签都使用本次尝试的时间戳，避免累加已四舍五入的阶段用时。
+export function agentTotalDuration(run: Attempt, now: number) {
+  if (run.started_at == null) return "—";
+  if (run.finished_at != null) return durationLabel(run.finished_at - run.started_at);
+  return agentTimingLive(run) ? durationLabel(Math.floor(now - run.started_at)) : "—";
+}
 
 // 只显示实际记录到的阶段，按执行顺序排列。模型排队时间不重复计入推理。
 export function agentPhases(report: AgentPerformance) {
@@ -7,10 +34,14 @@ export function agentPhases(report: AgentPerformance) {
     ["provider_queue", "模型排队"], ["inference", "模型推理"], ["compaction", "上下文压缩"],
     ["tools", "工具与子 Agent"], ["other", "其他耗时"],
   ] as const;
+  // 运行中总计时每秒递增，阶段占比始终基于同一批采样。
+  const total = labels.reduce((sum, [key]) => sum + (report.seconds[key] ?? 0), 0);
   return labels.flatMap(([key, label]) => {
     const seconds = report.seconds[key];
     if (seconds == null) return [];
-    return [{ key, label, duration: (seconds < 0.01 ? "< 0.01" : seconds.toFixed(2)) + " 秒" }];
+    const percent = total > 0 ? (seconds / total) * 100 : 0;
+    const share = !total ? "—" : percent > 0 && percent < 0.1 ? "< 0.1%" : `${percent.toFixed(1)}%`;
+    return [{ key, label, duration: durationLabel(seconds), percent, share }];
   });
 }
 
