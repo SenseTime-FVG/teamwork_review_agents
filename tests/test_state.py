@@ -1754,6 +1754,12 @@ def test_event_list_exposes_linked_preflight_summary(
     assert running["preflight_run_id"] == reservation.run_id
     assert running["preflight_reused"] == 0
     assert running["preflight_failed_step"] is None
+    # 老数据和首次有效采样之前均没有峰值。仅接受本轮递增的读数。
+    assert store.list_preflight_runs()[0]["peak_rss_bytes"] is None
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 2048)
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 1024)
+    store.update_preflight_peak(reservation.run_id, reservation.attempts + 1, 8192)
+    assert store.get_preflight_run(reservation.run_id)["performance"]["peak_rss_bytes"] == 2048
 
     store.initialize_preflight_steps(
         reservation.run_id,
@@ -1768,7 +1774,9 @@ def test_event_list_exposes_linked_preflight_summary(
         0,
         status="running",
         timeout_seconds=30,
+        performance={"peak_rss_bytes": 512, "command_limit": 2},
     )
+    assert store.get_preflight_run(reservation.run_id)["performance"] == {"peak_rss_bytes": 2048, "command_limit": 2}
     store.update_preflight_step(
         reservation.run_id,
         0,
@@ -1799,8 +1807,11 @@ def test_event_list_exposes_linked_preflight_summary(
             failed_step="tests",
             exit_code=1,
             output="不应进入事件列表的完整输出",
-        )
+        ),
+        performance={"peak_rss_bytes": 4096, "command_limit": 2},
     )
+    # 已经结束的命令不可被迟到的采样改写。
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 8192)
     failed = store.list_events()[0]
     assert failed["preflight_status"] == "failure"
     assert failed["preflight_exit_code"] == 1
@@ -1815,6 +1826,7 @@ def test_event_list_exposes_linked_preflight_summary(
     assert detail["dispatches"] == []
     assert "output" not in detail["preflight"]
     assert detail["preflight"]["reused"] == 0
+    assert detail["preflight"]["peak_rss_bytes"] == 4096
     assert detail["preflights"][0]["run_id"] == reservation.run_id
     # 事件卡片需要诊断状态、原因和计时信息，不加载完整报告。
     assert detail["preflight"]["diagnosis_status"] is None
@@ -1854,12 +1866,15 @@ def test_event_list_exposes_linked_preflight_summary(
     assert summaries[0]["event_type"] == event.type
     assert summaries[0]["linked_event_count"] == 1
     assert summaries[0]["reused_event_count"] == 0
+    assert summaries[0]["peak_rss_bytes"] == 4096
+    assert "performance" not in summaries[0]
     assert "output" not in summaries[0]
 
     preflight_detail = store.get_preflight_run(reservation.run_id)
     assert preflight_detail is not None
     assert preflight_detail["event_type"] == event.type
     assert preflight_detail["output"] == "不应进入事件列表的完整输出"
+    assert preflight_detail["performance"]["peak_rss_bytes"] == 4096
     assert preflight_detail["linked_events"][0]["event_id"] == event.id
     assert [step["status"] for step in preflight_detail["steps"]] == [
         "success",
@@ -1887,6 +1902,7 @@ def test_event_list_exposes_linked_preflight_summary(
     )
     reused_detail = store.get_event_detail(reused_event.id)
     assert reused_detail is not None
+    assert reused_detail["preflight"]["peak_rss_bytes"] == 4096
     assert reused_detail["preflight"]["run_id"] == reservation.run_id
     assert reused_detail["preflight"]["reused"] == 1
     assert reused_detail["preflight"]["diagnosis_status"] == "completed"
@@ -1934,6 +1950,7 @@ def test_recovery_marks_running_preflight_as_retryable_error(tmp_path) -> None:
         status="running",
         timeout_seconds=120,
     )
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 8192)
 
     store.recover_interrupted_work()
 
@@ -1958,6 +1975,11 @@ def test_recovery_marks_running_preflight_as_retryable_error(tmp_path) -> None:
     assert retried is not None
     assert retried.run_id == "preflight-1"
     assert retried.attempts == 2
+    # 复用运行 ID 时清空上一轮峰值，旧采样迟到时也不得污染新一轮。
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 16384)
+    assert store.list_preflight_runs()[0]["peak_rss_bytes"] is None
+    store.update_preflight_peak(retried.run_id, retried.attempts, 1024)
+    assert store.list_preflight_runs()[0]["peak_rss_bytes"] == 1024
 
 
 def test_initialize_backfills_legacy_event_preflight_links(

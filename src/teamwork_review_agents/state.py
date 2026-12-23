@@ -2559,6 +2559,20 @@ class StateStore:
                 ],
             )
 
+    def update_preflight_peak(self, run_id: str, attempt: int, peak: int) -> None:
+        """只更新当前执行轮次的峰值，迟到的采样不能覆盖重试或终态。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE preflight_runs
+                SET performance = json_set(COALESCE(performance, '{}'), '$.peak_rss_bytes', ?)
+                WHERE run_id = ? AND attempts = ? AND status = 'running'
+                  AND COALESCE(json_extract(performance, '$.peak_rss_bytes'), 0) < ?
+                """,
+                (peak, run_id, attempt, peak),
+            )
+
     def update_preflight_step(
         self,
         run_id: str,
@@ -2618,9 +2632,12 @@ class StateStore:
             )
 
             if performance:
+                # 并行分支的准入快照可能早于最新采样，运行中只由采样器更新峰值。
+                metrics = {key: value for key, value in performance.items() if key != "peak_rss_bytes"}
                 connection.execute(
-                    "UPDATE preflight_runs SET performance = ? WHERE run_id = ? AND status = 'running'",
-                    (json.dumps(performance), run_id),
+                    """UPDATE preflight_runs SET performance = json_patch(COALESCE(performance, '{}'), ?)
+                       WHERE run_id = ? AND status = 'running'""",
+                    (json.dumps(metrics), run_id),
                 )
 
         return True
@@ -4605,6 +4622,7 @@ class StateStore:
                        preflight.exit_code,
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
+                       json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
                        link.reused, link.linked_at,
                        diagnosis.status AS diagnosis_status,
                        diagnosis.attempt AS diagnosis_attempt,
@@ -4687,6 +4705,7 @@ class StateStore:
                        preflight.failed_step, preflight.exit_code,
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
+                       json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
                        event.event_type,
                        json_extract(snapshot.payload, '$.title')
                            AS change_request_title,

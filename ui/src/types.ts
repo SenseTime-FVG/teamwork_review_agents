@@ -799,6 +799,8 @@ export type EventAgentRunSummary = {
 };
 
 export type EventPreflightSummary = {
+  // 摘要只携带本轮命令的采样峰值，历史记录可能没有采样。
+  peak_rss_bytes?: number | null;
   run_id: string;
   repository_id: string;
   number: number;
@@ -832,6 +834,7 @@ export type EventDetailRecord = EventRecord & {
 };
 
 export type PreflightRunSummary = {
+  peak_rss_bytes?: number | null;
   disk_wait?: DiskSpaceWait | null;
   run_id: string;
   event_id?: string | null;
@@ -873,7 +876,7 @@ export type PreflightStepRunDetail = {
   error?: string | null;
 };
 
-export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" | "reused_event_count"> & {
+export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" | "reused_event_count" | "peak_rss_bytes"> & {
   // 兼容旧记录及未进入执行阶段的运行。
   performance?: {
     snapshot?: "disabled" | "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
@@ -882,6 +885,7 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
     runtime_save_seconds?: number;
     command_limit?: number;
     limit_reason?: string;
+    peak_rss_bytes?: number;
     // 纯排队按本次 CI 的实际等待统计，旧记录只有按命令累加的 queue_seconds。
     queue_only_seconds?: number;
     queue_seconds?: number;
