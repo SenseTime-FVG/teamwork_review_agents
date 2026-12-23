@@ -39,7 +39,9 @@ import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
 import { EXTERNAL_REASONING_LEVELS, reasoningEffortOptions, modelSupportsReasoningEffort, reasoningEffortPresentation } from "./reasoningEffort";
-import { EVENT_STATUS_OPTIONS, eventStatusPresentation, unmatchedReasonLabel } from "./eventStatusPresentation";
+import {
+  EVENT_STATUS_FILTER_OPTIONS, eventQueryStatuses, eventStatusPresentation, selectEventStatuses, unmatchedReasonLabel,
+} from "./eventStatusPresentation";
 import { overviewQuery, overviewRepositoryOptions, overviewStatusPath, toggleOverviewSort } from "./overviewScope";
 import type { OverviewFilter, OverviewSortField } from "./overviewScope";
 import { createOverviewRefresher } from "./overviewRefresh";
@@ -2343,7 +2345,7 @@ function Overview(props: {
             <OverviewListControls
               filter={props.eventFilter}
               repositoryOptions={props.repositoryId ? undefined : props.repositoryOptions}
-              statuses={EVENT_STATUS_OPTIONS}
+              statuses={EVENT_STATUS_FILTER_OPTIONS}
               multiStatus
               showNumber
               onChange={props.onEventFilterChange}
@@ -10722,9 +10724,11 @@ export default function App() {
   const refreshChangeRequests = useCallback((manual = false) => changeRequestRefresher.refresh(
     `/api/change-requests?${overviewQuery(changeRequestFilter, overviewRepositoryId)}`, manual,
   ), [changeRequestRefresher, changeRequestFilter, overviewRepositoryId]);
-  const refreshEvents = useCallback((manual = false) => eventRefresher.refresh(
-    `/api/events?${overviewQuery(eventFilter, overviewRepositoryId, true)}`, manual,
-  ), [eventRefresher, eventFilter, overviewRepositoryId]);
+  const refreshEvents = useCallback((manual = false) => {
+    // 快捷筛选只用于菜单展示，翻页和自动刷新都使用展开后的状态。
+    const filter = { ...eventFilter, statuses: eventQueryStatuses(eventFilter.statuses) };
+    return eventRefresher.refresh(`/api/events?${overviewQuery(filter, overviewRepositoryId, true)}`, manual);
+  }, [eventRefresher, eventFilter, overviewRepositoryId]);
   const refreshOverviewStatus = useCallback(() => statusRefresher.refresh(
     overviewStatusPath(overviewRepositoryId),
   ), [statusRefresher, overviewRepositoryId]);
@@ -10942,9 +10946,11 @@ export default function App() {
     setChangeRequestFilter({ ...filter, page: 1 });
   }
 
-  function changeOverviewEventFilter(filter: OverviewFilter) {
+  function changeOverviewEventFilter(next: OverviewFilter) {
     eventRefresher.invalidate();
     eventSelectionAnchor.current = null;
+    // 先处理快捷项和具体状态的互斥关系，再判断是否需要清空跨页选择。
+    const filter = { ...next, statuses: selectEventStatuses(eventFilter.statuses, next.statuses) };
     if (overviewSelectionScopeChanged(eventFilter, filter)) cancelEventSelection();
     setEventFilter({ ...filter, page: 1 });
   }
