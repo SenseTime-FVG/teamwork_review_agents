@@ -999,8 +999,8 @@ def _close_report_code_fence(value: str) -> str:
     return value + (f"\n{opened}" if opened else "")
 
 
-def _bounded_diagnosis_markdown(value: str, *, byte_limit: int) -> str:
-    """只截取报告内容，保留 Markdown 排版并隔离报告自身的折叠标签。"""
+def _bounded_diagnosis_markdown(value: str, *, byte_limit: int) -> tuple[str, bool]:
+    """返回阅读版及是否完整，隔离报告自身的折叠标签。"""
 
     normalized = re.sub(
         r"</?(?:details|summary)\b[^>]*>",
@@ -1010,7 +1010,7 @@ def _bounded_diagnosis_markdown(value: str, *, byte_limit: int) -> str:
     )
     complete = _close_report_code_fence(normalized)
     if len(complete.encode("utf-8")) <= byte_limit:
-        return complete
+        return complete, True
     notice = "\n\n> 诊断报告超过评论长度限制，后续内容已截断。"
     # 预留提示和围栏空间，不能在完整评论拼接后直接截断 HTML。
     remaining = max(0, byte_limit - len(notice.encode("utf-8")))
@@ -1019,9 +1019,21 @@ def _bounded_diagnosis_markdown(value: str, *, byte_limit: int) -> str:
         excerpt = _close_report_code_fence(excerpt)
         overflow = len(excerpt.encode("utf-8")) - remaining
         if len((excerpt + notice).encode("utf-8")) <= byte_limit:
-            return excerpt + notice
+            return excerpt + notice, False
         remaining = max(0, remaining - max(1, overflow))
-    return notice.encode("utf-8")[:max(0, byte_limit)].decode("utf-8", errors="ignore")
+    return notice.encode("utf-8")[:max(0, byte_limit)].decode("utf-8", errors="ignore"), False
+
+
+def _diagnosis_copy_fold(markdown: str) -> str:
+    """将脱敏原文放在单个代码块中，供 GitHub 和 GitLab 的原生复制按钮使用。"""
+
+    # 外层围栏长于报告中任何连续的反引号，内部代码块和折叠标签都会按原文显示。
+    longest = max((len(match[0]) for match in re.finditer(r"`{3,}", markdown)), default=2)
+    fence = "`" * (longest + 1)
+    return (
+        "\n<details>\n<summary>📋 复制诊断报告（Markdown）</summary>\n\n"
+        f"{fence}markdown\n{markdown}\n{fence}\n\n</details>"
+    )
 
 
 def build_failure_comment_body(
@@ -1102,17 +1114,21 @@ def build_failure_comment_body(
         sections.extend(["", log_details])
     elif log_url:
         sections.extend(["", f"[查看完整 CI 运行日志]({log_url})"])
-    if diagnosis_report:
+    markdown = redactor.text(diagnosis_report).strip()
+    if markdown:
         opening = "\n<details>\n<summary>✅ CI 失败诊断报告</summary>\n\n"
         closing = "\n\n</details>"
         fixed = "\n".join([*sections, opening + closing, *footer])
         # 诊断只使用剩余空间，不能挤掉末尾输出、分卷链接或预览说明。
         body_budget = MANAGED_COMMENT_BODY_BYTES if github else PREFLIGHT_COMMENT_BODY_BYTES
-        report = _bounded_diagnosis_markdown(
-            redactor.text(diagnosis_report),
-            byte_limit=body_budget - len(fixed.encode("utf-8")),
-        )
+        report_budget = body_budget - len(fixed.encode("utf-8"))
+        report, complete = _bounded_diagnosis_markdown(markdown, byte_limit=report_budget)
         sections.append(opening + report + closing)
+        if complete:
+            # 先保证阅读版和原日志不受影响，计入分隔换行后仍能放下全文才附加复制区。
+            copy_fold = _diagnosis_copy_fold(markdown)
+            if len(f"{report}\n{copy_fold}".encode("utf-8")) <= report_budget:
+                sections.append(copy_fold)
     elif repository.preflight.failure_diagnosis_enabled and diagnosis_status == "running":
         # 仅收到 Agent 启动回调后才进入 running，配置开关和排队记录都不能触发占位。
         sections.extend(["", "⏳ **CI 失败诊断中**，完成后将自动更新本评论。"])

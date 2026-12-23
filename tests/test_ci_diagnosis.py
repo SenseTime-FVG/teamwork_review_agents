@@ -33,6 +33,10 @@ from teamwork_review_agents.state import StateStore
 from teamwork_review_agents.webapp import create_app
 
 
+# 用实际评论中的折叠标题核对两个平台的复制入口。
+COPY_HEADING = "<summary>📋 复制诊断报告（Markdown）</summary>"
+
+
 @pytest.fixture
 def diagnosis_case(configured_app_factory, snapshot_factory, monkeypatch):
     """创建仅使用临时数据库和虚构凭据的真实失败 CI。"""
@@ -305,6 +309,7 @@ def test_long_report_preserves_original_output_and_fold_structure(diagnosis_case
     assert after[-1].startswith("<details>\n<summary>✅ CI 失败诊断报告</summary>\n\n## 失败原因")
     assert f"\n{fence}\n\n> 诊断报告超过评论长度限制" in after[-1]
     assert "最终修复建议" not in body
+    assert COPY_HEADING not in body
     assert body.endswith("本地 CI 通过后会自动删除活动失败评论。")
 
 
@@ -316,10 +321,54 @@ def test_report_fold_tags_cannot_close_outer_fold(diagnosis_case):
         diagnosis_case.config.repositories[0], diagnosis_case.result,
         redactor=SecretRedactor(()), diagnosis_report=report,
     )
-    assert body.count("<details>") == body.count("</details>") == 2
-    assert "<details open>" not in body
-    assert html.escape("</details><DETAILS open><summary>内部</summary>") in body
-    assert "错误\n```\n\n</details>" in body
+    reading, copy = body.split("\n\n<details>\n" + COPY_HEADING)
+    assert reading.count("<details>") == reading.count("</details>") == 2
+    assert "<details open>" not in reading
+    assert html.escape("</details><DETAILS open><summary>内部</summary>") in reading
+    assert reading.endswith("错误\n```\n\n</details>")
+    # 复制区内的 HTML 和未闭合围栏都应当是字面内容，不能把阅读版的转义或补齐带进去。
+    assert copy.startswith(f"\n\n````markdown\n{report}\n````\n\n</details>")
+
+
+@pytest.mark.parametrize("github", [False, True])
+def test_diagnosis_copy_preserves_redacted_markdown(diagnosis_case, github):
+    """代码块内保留原始 Markdown，混用两种围栏或更长反引号也不能提前结束。"""
+
+    report = "## 错误原因\n\n- 失败 😀\n\n`````python\nprint('<&>')\n`````\n\n~~~text\ndiagnosis-test-secret\n~~~"
+    body = build_failure_comment_body(
+        diagnosis_case.config.repositories[0], diagnosis_case.result, github=github,
+        redactor=SecretRedactor(("diagnosis-test-secret",)), diagnosis_report=report,
+    )
+    safe = report.replace("diagnosis-test-secret", "********")
+    assert "diagnosis-test-secret" not in body
+    assert body.count(safe) == 2
+    assert body.count(COPY_HEADING) == 1
+    assert f"<details>\n{COPY_HEADING}\n\n``````markdown\n{safe}\n``````\n\n</details>" in body
+
+
+@pytest.mark.parametrize("github, budget", [(False, 54 * 1024), (True, 60 * 1024)])
+def test_copy_fold_budget_preserves_readable_report_and_evidence(diagnosis_case, github, budget):
+    """按真实 UTF-8 字节测试刚好容纳和多出一字节，空间不足时只省略复制区。"""
+
+    report = "## 根因\n" + "中文😀" * 2300
+
+    def render(extra: str) -> str:
+        """变化的日志说明只出现一次，可精确调整整条评论的大小。"""
+
+        return build_failure_comment_body(
+            diagnosis_case.config.repositories[0], diagnosis_case.result, github=github,
+            redactor=SecretRedactor(()), diagnosis_report=report, log_details="日志链接" + extra,
+        )
+
+    padding = "x" * (budget - len(render("").encode()))
+    exact = render(padding)
+    assert len(exact.encode()) == budget and exact.count(report) == 2
+    assert COPY_HEADING in exact
+    overflow = render(padding + "x")
+    assert COPY_HEADING not in overflow
+    assert overflow.count(report) == 1 and "诊断报告超过" not in overflow
+    assert "日志链接" + padding + "x" in overflow and "AssertionError" in overflow
+    assert len(overflow.encode()) <= budget
 
 
 async def test_cancelled_diagnosis_keeps_ci_result(diagnosis_case):
@@ -391,7 +440,8 @@ async def test_report_updates_existing_comment_and_never_revives_stale_failure(d
     body = remote.update_change_request_comment.call_args.args[2]
     report_fold = re.search(r"\n<details>\n<summary>✅ CI 失败诊断报告</summary>.*?</details>", body, re.DOTALL)
     assert report_fold is not None
-    assert body.replace(report_fold.group(0) + "\n", "", 1) == original
+    copy_fold = f"\n<details>\n{COPY_HEADING}\n\n```markdown\n## 错误报告\n测试断言失败。\n```\n\n</details>"
+    assert body.replace(report_fold.group(0) + "\n" + copy_fold + "\n", "", 1) == original
     assert "## 错误报告\n测试断言失败。" in report_fold.group(0)
     if provider == "github-main":
         assert "**末尾输出**" in body
@@ -746,7 +796,7 @@ async def test_only_started_diagnosis_shows_progress_then_merges_log(diagnosis_c
         await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
         progress = case.remote.update_change_request_comment.call_args.args[2]
         assert "⏳ **CI 失败诊断中**" in progress and "完成后将自动更新本评论" in progress
-        assert "CI 失败诊断报告" not in progress
+        assert "CI 失败诊断报告" not in progress and COPY_HEADING not in progress
         options = {}
         if case.repo.provider == "github-main":
             from teamwork_review_agents.github_ci_logs import ARTIFACT_LAYOUT
@@ -762,6 +812,7 @@ async def test_only_started_diagnosis_shows_progress_then_merges_log(diagnosis_c
     final = case.remote.update_change_request_comment.call_args.args[2]
     assert link in final and "CI 失败诊断中" not in final
     assert "<summary>✅ CI 失败诊断报告</summary>" in final and "测试断言失败" in final
+    assert final.count(COPY_HEADING) == 1
     assert "AssertionError" in final and "test-all" in final
     case.remote.create_change_request_comment.assert_awaited_once()
     case.remote.delete_change_request_comment.assert_not_awaited()
@@ -830,6 +881,7 @@ async def test_diagnosis_terminal_error_replaces_progress(diagnosis_comments, ou
     body = case.remote.update_change_request_comment.call_args.args[2]
     assert f"❌ **CI 失败诊断{label}**" in body
     assert "CI 失败诊断中" not in body and "CI 失败诊断报告" not in body
+    assert COPY_HEADING not in body
     assert "diagnosis-test-secret" not in body and "失败步骤" in body
     if outcome != "cancelled":
         assert "诊断中断 &lt;/pre&gt; ********" in body
@@ -1008,5 +1060,6 @@ async def test_manual_retry_updates_only_existing_current_comment(diagnosis_comm
     if scenario in {"active", "removed"}:
         case.remote.update_change_request_comment.assert_awaited_once()
         assert "测试断言失败" in case.remote.update_change_request_comment.call_args.args[2]
+        assert case.remote.update_change_request_comment.call_args.args[2].count(COPY_HEADING) == 1
     else:
         case.remote.update_change_request_comment.assert_not_called()
