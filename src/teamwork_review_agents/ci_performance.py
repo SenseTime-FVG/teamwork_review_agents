@@ -1,10 +1,13 @@
-"""本地 CI 共享电脑调度与脚本内部耗时统计。"""
+"""本地 CI 共享电脑调度、命令内存峰值与脚本内部耗时统计。"""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from typing import Any, Literal
 
 import psutil
@@ -22,10 +25,10 @@ def _probe_capacity() -> tuple[int, str]:
     try:
         if (psutil.cpu_count() or 1) < 8:
             return 1, "逻辑 CPU 少于 8 核"
-        if psutil.virtual_memory().available < 6 * 1024**3:
-            return 1, "可用内存低于 6 GiB"
-        if psutil.cpu_percent(interval=0.1) >= 60:
-            return 1, "CPU 使用率达到 60%"
+        if psutil.virtual_memory().available < 3 * 1024**3:
+            return 1, "可用内存低于 3 GiB"
+        if psutil.cpu_percent(interval=0.1) >= 75:
+            return 1, "CPU 使用率达到 75%"
         return 2, "共享电脑模式"
     except (OSError, RuntimeError, psutil.Error):
         return 1, "资源采样不可用"
@@ -43,6 +46,86 @@ def command_capacity(shared: bool, ceiling: int | None) -> tuple[int | None, str
             _sample_expiry = time.monotonic() + 2
         limit, reason = _sample
     return min(ceiling, limit) if ceiling else limit, reason
+
+
+def _process_tree_rss(roots: tuple[int, ...]) -> int:
+    """只汇总本轮仍可读取的命令及后代，同一 PID 在一次采样中只计一次。"""
+
+    processes: dict[int, psutil.Process] = {}
+    for pid in roots:
+        try:
+            root = psutil.Process(pid)
+            processes[pid] = root
+            for child in root.children(recursive=True):
+                processes[child.pid] = child
+        except (psutil.Error, OSError):
+            # 根进程可能已退出，继续读取其他并行分支。
+            continue
+    total = 0
+    for process in processes.values():
+        try:
+            total += process.memory_info().rss
+        except (psutil.Error, OSError):
+            # 测试经常创建短命子进程，不能因此丢弃整次采样。
+            continue
+    return total
+
+
+class CIMemorySampler:
+    """同一 CI 的各分支共享采样时刻，跨阶段只保留一个驻留内存峰值。"""
+
+    def __init__(self, performance: dict[str, Any], publish: Callable[[int], None] | None) -> None:
+        self._performance = performance
+        self._publish = publish
+        self._published = 0
+        self._next_publish = 0.0
+        self._commands: set[asyncio.subprocess.Process] = set()
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    def watch(self, process: asyncio.subprocess.Process) -> None:
+        """命令获准且成功创建后立即唤醒采样器，纯排队阶段不枚举进程。"""
+
+        self._commands.add(process)
+        self._wake.set()
+        if self._task is None:
+            self._task = asyncio.create_task(self._sample())
+
+    async def _sample(self) -> None:
+        """进程查询和限频写入均放到工作线程，不阻塞输出、超时和取消。"""
+
+        while True:
+            self._wake.clear()
+            self._commands = {p for p in self._commands if p.returncode is None}
+            if not self._commands:
+                await self._wake.wait()
+                continue
+            try:
+                total = await asyncio.to_thread(_process_tree_rss, tuple(p.pid for p in self._commands))
+                peak = max(total, self._performance.get("peak_rss_bytes", 0))
+                if peak:
+                    self._performance["peak_rss_bytes"] = peak
+                # 首次有值立即展示，以后最多每三秒发布一次增长，终态由运行记录完整落库。
+                if self._publish and peak > self._published and time.monotonic() >= self._next_publish:
+                    self._next_publish = time.monotonic() + 3
+                    await asyncio.to_thread(self._publish, peak)
+                    self._published = peak
+            except Exception:
+                # 观测故障不改变测试结果，也不把内部错误写入 CI 输出。
+                logging.getLogger(__name__).warning("本地 CI 内存峰值采样或更新失败", exc_info=True)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=0.5)
+            except TimeoutError:
+                pass
+
+    async def finish_phase(self) -> None:
+        """准备或检查阶段退出时回收采样任务，避免快照处理期间继续跟踪旧命令。"""
+
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        self._commands.clear()
 
 
 class CIExecutionClock:

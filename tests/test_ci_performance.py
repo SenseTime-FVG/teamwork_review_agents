@@ -159,6 +159,9 @@ async def test_only_source_head_stops_automatic_ci(tmp_path, monkeypatch, snapsh
     assert result.status == ("superseded" if enabled else "success")
     detail = store.get_preflight_run(result.run_id)
     assert detail["performance"]["check_seconds"] > 0
+    # 旧提交被替换时也保留已经采集的峰值，复用记录沿用首次执行数据。
+    assert detail["performance"]["peak_rss_bytes"] > 0
+    assert store.get_event_detail(event.id)["preflight"]["peak_rss_bytes"] == detail["performance"]["peak_rss_bytes"]
     assert detail["steps"][0]["status"] == ("cancelled" if enabled else "success")
     assert statuses.await_args.kwargs["state"] == ("cancelled" if enabled else "success")
     if not source_changed:
@@ -362,7 +365,12 @@ def test_shared_host_capacity(monkeypatch):
     assert timing.command_capacity(True, 1)[0] == 1
     assert timing.command_capacity(False, 5)[0] == 5
     assert timing.command_capacity(False, None)[0] is None
-    assert sample(cores=4) == sample(available=5) == sample(cpu=60) == 1
+    assert sample(cores=8, available=3, cpu=74.9) == 2
+    assert sample(available=5, cpu=60) == 2
+    assert sample(cores=7) == sample(available=2.99) == 1
+    assert timing.command_capacity(True, None) == (1, "可用内存低于 3 GiB")
+    assert sample(cpu=75) == 1
+    assert timing.command_capacity(True, None) == (1, "CPU 使用率达到 75%")
 
     def unavailable():
         raise OSError("无权限")
@@ -370,6 +378,155 @@ def test_shared_host_capacity(monkeypatch):
     monkeypatch.setattr(timing.psutil, "cpu_count", unavailable)
     monkeypatch.setattr(timing, "_sample_expiry", 0)
     assert timing.command_capacity(True, None) == (1, "资源采样不可用")
+
+
+def test_ci_rss_counts_only_readable_unique_descendants(monkeypatch):
+    """重叠分支去重，短命、无权限进程不影响其他进程的读数。"""
+
+    from types import SimpleNamespace
+    from teamwork_review_agents import ci_performance as timing
+
+    class Process:
+        def __init__(self, pid):
+            if pid == 5:
+                raise timing.psutil.NoSuchProcess(pid)
+            self.pid = pid
+
+        def children(self, *, recursive):
+            assert recursive
+            return [Process(3), Process(4)]
+
+        def memory_info(self):
+            if self.pid == 4:
+                raise timing.psutil.AccessDenied(self.pid)
+            return SimpleNamespace(rss=self.pid * 1024)
+
+    monkeypatch.setattr(timing.psutil, "Process", Process)
+    assert timing._process_tree_rss((1, 2, 5)) == (1 + 2 + 3) * 1024
+    assert timing._process_tree_rss((5,)) == 0
+
+
+@pytest.mark.parametrize("prepare_peak", [100, 400])
+async def test_ci_peak_spans_phases_and_parallel_branches(tmp_path, monkeypatch, prepare_peak):
+    """并行时只加同一时点的读数，准备阶段的高峰也可成为本次最终峰值。"""
+
+    from teamwork_review_agents import ci_performance as timing
+
+    config = configuration(
+        tmp_path, parallel_enabled=True,
+        prepare_steps=[{"name": "准备", "command": [sys.executable, "-c", "import time; time.sleep(0.2)"]}],
+        steps=[{"name": name, "depends_on": [], "command": [
+            sys.executable, "-c", "import time; time.sleep(0.35)"]} for name in ("甲", "乙")],
+    )
+    config.runtime.ci_shared_host = False
+    prepared = False
+    samples = []
+
+    async def record(update):
+        """以准备完成事件划分采样阶段。"""
+
+        nonlocal prepared
+        if update.step_index == 0 and update.status == "success":
+            prepared = True
+
+    def sample(roots):
+        samples.append((prepared, len(roots)))
+        return 150 * len(roots) if prepared else prepare_peak
+
+    monkeypatch.setattr(timing, "_process_tree_rss", sample)
+    stats = {}
+    published = []
+    result = await run_ci_pipeline(
+        config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+        on_step_update=record, on_output=AsyncMock(), performance=stats, secrets=(), publish_peak=published.append,
+    )
+    assert result.status == "success"
+    assert (False, 1) in samples and (True, 2) in samples
+    assert stats["peak_rss_bytes"] == max(prepare_peak, 300)
+    assert published[0] == prepare_peak
+
+
+async def test_ci_peak_includes_real_child_and_survives_failure(tmp_path, monkeypatch):
+    """用真实父子进程验证采样范围，命令失败后仍保留最大一次合计。"""
+
+    from teamwork_review_agents import ci_performance as timing
+
+    # 操作系统可以随时压缩闲置页，记录每轮实际读取的 PID 和 RSS，避免假设固定内存量。
+    readings = []
+    read_memory = timing.psutil.Process.memory_info
+    sample = timing._process_tree_rss
+
+    def observe(process):
+        info = read_memory(process)
+        readings[-1][process.pid] = info.rss
+        return info
+
+    def collect(roots):
+        readings.append({})
+        return sample(roots)
+
+    monkeypatch.setattr(timing.psutil.Process, "memory_info", observe)
+    monkeypatch.setattr(timing, "_process_tree_rss", collect)
+    child = "import os,time; print(os.getpid(), flush=True); time.sleep(1.3)"
+    config = configuration(tmp_path, steps=[{"name": "测试", "command": [
+        sys.executable, "-c", "import os,subprocess,sys; print(os.getpid(), flush=True); "
+        f"subprocess.check_call([sys.executable, '-c', {child!r}]); sys.exit(1)",
+    ]}])
+    stats = {}
+    result = await run_ci_pipeline(
+        config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+        on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(),
+    )
+    assert result.status == "failure" and result.exit_code == 1
+    pids = {int(line) for line in result.output.splitlines() if line.isdecimal()}
+    assert len(pids) == 2 and any(set(row) == pids for row in readings)
+    assert stats["peak_rss_bytes"] == max(sum(row.values()) for row in readings) > 0
+
+
+async def test_unavailable_rss_never_fails_ci_or_invents_zero(tmp_path, monkeypatch):
+    """采样异常和无有效样本均不能伪造数值或影响成功命令。"""
+
+    from teamwork_review_agents import ci_performance as timing
+
+    def unavailable(roots):
+        raise OSError("无法查询进程")
+
+    config = configuration(tmp_path, steps=[{"name": "测试", "command": [
+        sys.executable, "-c", "import time; time.sleep(0.15)"]}])
+    for sample in (unavailable, lambda roots: 0):
+        monkeypatch.setattr(timing, "_process_tree_rss", sample)
+        stats = {}
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+            on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(),
+        )
+        assert result.status == "success" and "peak_rss_bytes" not in stats
+
+
+async def test_manual_peak_visible_before_cancellation(tmp_path):
+    """超长手动命令只在首次实时峰值落库后取消，运行中和取消后均能读取数值。"""
+
+    config = configuration(tmp_path, steps=[{"name": "等待取消", "command": [
+        sys.executable, "-c", "import time; time.sleep(15)"]}])
+    store = StateStore(config.database.path)
+    store.initialize()
+    store.create_manual_preflight_run(run_id="manual", repository_id="demo", config_revision="1")
+    stats = {}
+    cancel = asyncio.Event()
+    task = asyncio.create_task(run_ci_pipeline(
+        config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
+        on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(), unlimited=True,
+        publish_peak=lambda peak: store.update_preflight_peak("manual", 1, peak), cancel_check=cancel.is_set,
+    ))
+    try:
+        async with asyncio.timeout(5):
+            while not (peak := store.list_preflight_runs()[0]["peak_rss_bytes"]):
+                await asyncio.sleep(0.03)
+        assert not task.done()
+    finally:
+        cancel.set()
+        result = await task
+    assert result.status == "cancelled" and stats["peak_rss_bytes"] >= peak > 0
 
 
 async def test_shared_admission_for_manual_and_event_commands(tmp_path, monkeypatch):

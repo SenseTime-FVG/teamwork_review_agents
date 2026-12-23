@@ -2658,7 +2658,7 @@ function GlobalEnvironment(props: {
           <div className="field">
             <Toggle label="CI 共享电脑模式" checked={props.document.runtime.ci_shared_host ?? true}
               onChange={value => patchSection("runtime", "ci_shared_host", value)} />
-            <small>空闲时最多同时运行 2 条 CI 命令，CPU 或内存紧张时限为 1 条。脚本内部进程数不变。</small>
+            <small>至少 8 个逻辑核、可用内存至少 3 GiB 且 CPU 使用率低于 75% 时最多并行 2 条命令，否则限 1 条。脚本内部进程数不变。</small>
           </div>
           <Field label="全局 CI 命令并发上限" type="number" placeholder="留空沿用调度设置"
             value={props.document.runtime.ci_step_concurrency_limit ?? ""}
@@ -9534,6 +9534,7 @@ function EventDetailDrawer(props: {
                           <span>
                             <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
                             <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
+                            {preflight.peak_rss_bytes != null && <small>内存峰值 {gitBytesText(preflight.peak_rss_bytes)}</small>}
                           </span>
                           <EventElapsed run={preflight} active={active} reused={!!preflight.reused} />
                           <EventCheckStatuses check={preflight} />
@@ -9609,7 +9610,7 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
   ] as const;
   return <section className="event-detail-section">
     <div className="event-detail-section-title">
-      <h3>CI 阶段耗时</h3>
+      <h3>CI 耗时与资源</h3>
       <div className="ci-cache-summary">
         {value.snapshot && <span className={value.snapshot === "hit" ? "status-pill status-completed" : "event-detail-count"}>
           依赖快照 · {labels[value.snapshot]}
@@ -9619,8 +9620,15 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
         </span>}
       </div>
     </div>
-    <dl className="ci-times">{phases.map(([name, seconds]) => seconds != null &&
-      <div key={name}><dt>{name}</dt><dd>{durationLabel(seconds)}</dd></div>)}</dl>
+    <dl className="ci-times">
+      {/* 峰值按同一时刻的进程树汇总，历史记录没有样本时不补零。 */}
+      {value.peak_rss_bytes != null && <div><dt>内存峰值（RSS）</dt><dd>{gitBytesText(value.peak_rss_bytes)}</dd></div>}
+      {phases.map(([name, seconds]) => seconds != null &&
+        <div key={name}><dt>{name}</dt><dd>{durationLabel(seconds)}</dd></div>)}
+    </dl>
+    {value.peak_rss_bytes != null && <p className="section-note">
+      约每 0.5 秒合计本次 CI 命令及其子进程的驻留内存，取最高值。共享内存可能重复计入，短时峰值可能漏采。
+    </p>}
     {value.command_limit != null && <p className="section-note">
       最近一次调度上限 {value.command_limit} 条命令 · {value.limit_reason}
       {showCumulative && <> · 各命令累计排队 {durationLabel(cumulative)}{idle == null
@@ -10626,7 +10634,10 @@ function RunsView(props: {
                   <span className="run-source-cell"><strong>{preflight.trigger_source === "manual" ? "仓库手动执行" : preflight.event_type ?? "事件检查"}</strong><small>{preflight.trigger_source === "manual" ? "不触发 Agent、不回写 PR 状态" : preflight.reused_event_count > 0 ? `被 ${preflight.reused_event_count} 个事件复用` : "本批次新执行"}</small></span>
                   <span className="run-status-cell"><span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>{preflight.failed_step && <small>{preflight.failed_step}</small>}</span>
                   <span className="run-time-cell"><strong>{timeText(preflight.started_at)}</strong></span>
-                  <span className="run-duration-cell"><strong>{durationText(preflight.started_at, preflight.finished_at)}</strong></span>
+                  <span className="run-duration-cell">
+                    <strong>{durationText(preflight.started_at, preflight.finished_at)}</strong>
+                    {preflight.peak_rss_bytes != null && <small>峰值 {gitBytesText(preflight.peak_rss_bytes)}</small>}
+                  </span>
                   <span className="run-row-arrow" aria-hidden="true">›</span>
                 </button>
               );

@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 import yaml
 
-from .ci_performance import CIExecutionClock, ScriptStages, command_capacity
+from .ci_performance import CIExecutionClock, CIMemorySampler, ScriptStages, command_capacity
 from .ci_snapshot import CISnapshot
 from .workspace_snapshot import WorkspaceSnapshotError, WorkspaceSnapshotCancelled
 from .config import AgentWorkspaceConfig, AppConfig, PreflightConfig, RepositoryConfig
@@ -257,7 +257,7 @@ async def _execute_parallel_checks(
     on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
     cancel_check: CancelCheck | None, clock: CIExecutionClock, command_wrapper: CommandWrapper | None,
     operation_name: str, cancellation_message: str, redactor: SecretRedactor | None,
-    script_stages: list[dict[str, Any]] | None,
+    script_stages: list[dict[str, Any]] | None, memory: CIMemorySampler | None,
 ) -> StepExecutionOutcome:
     """按前置关系补充可运行的检查，所有分支共享执行预算。"""
 
@@ -315,7 +315,7 @@ async def _execute_parallel_checks(
             single, cwd=cwd, environment=environment, on_step_update=record, on_output=log,
             cancel_check=cancelled, clock=clock, command_wrapper=command_wrapper,
             operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
-            script_stages=script_stages,
+            script_stages=script_stages, memory=memory,
         )
 
         # 在通知调度器前就关闭启动入口，避免同时完成的成功分支抢先补位。
@@ -389,6 +389,7 @@ async def execute_preflight_steps(
     cancellation_message: str = "用户取消了手动 CI",
     redactor: SecretRedactor | None = None,
     script_stages: list[dict[str, Any]] | None = None,
+    memory: CIMemorySampler | None = None,
     clock: CIExecutionClock | None = None,
 ) -> StepExecutionOutcome:
     """按配置选择正式检查调度方式。准备阶段、Agent 和旧配置保留原执行顺序。"""
@@ -413,7 +414,7 @@ async def execute_preflight_steps(
             on_step_update=record if isinstance(config, PreflightConfig) else on_step_update, on_output=on_output,
             cancel_check=cancel_check, clock=clock, command_wrapper=command_wrapper,
             operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
-            script_stages=script_stages,
+            script_stages=script_stages, memory=memory,
         )
     finally:
         clock.finish_phase()
@@ -424,7 +425,7 @@ async def _execute_serial_steps(
     on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
     cancel_check: CancelCheck | None, clock: CIExecutionClock, command_wrapper: CommandWrapper | None,
     operation_name: str, cancellation_message: str, redactor: SecretRedactor | None,
-    script_stages: list[dict[str, Any]] | None,
+    script_stages: list[dict[str, Any]] | None, memory: CIMemorySampler | None,
 ) -> StepExecutionOutcome:
     """串行执行命令。并行分支也用此入口，但不重置共享的执行预算。"""
 
@@ -542,6 +543,9 @@ async def _execute_serial_steps(
                 error=str(exc),
             )
 
+        # 准备和正式命令走同一个入口，独立的 Agent 工作区准备不参与统计。
+        if memory is not None:
+            memory.watch(process)
         assert process.stdout is not None
         latest_step_output = bytearray()
         # 各并行命令先独立识别脱敏标题，避免混入并行输出的步骤前缀。
@@ -699,6 +703,7 @@ async def run_ci_pipeline(
     on_step_update: StepUpdateCallback, on_output: OutputCallback, performance: dict[str, Any],
     secrets: tuple[str, ...], cancel_check: CancelCheck | None = None, unlimited: bool = False,
     scope: tuple[int, str | None] | None = None,
+    publish_peak: Callable[[int], None] | None = None,
 ) -> StepExecutionOutcome:
     """共享自动门禁和手动预热逻辑。准备成功或快照命中后仍完整执行检查。"""
 
@@ -711,6 +716,7 @@ async def run_ci_pipeline(
     environment.update(variables)
     redactor = SecretRedactor([*secrets, *(v for k, v in variables.items() if ci.environment[k].secret)])
     clock = CIExecutionClock(None if unlimited else ci.timeout_seconds)
+    memory = CIMemorySampler(performance, publish_peak)
     message = "用户取消了手动 CI" if unlimited else "已有新提交，旧版 CI 已停止"
     performance["snapshot"] = "disabled"
     snapshot = None
@@ -764,10 +770,11 @@ async def run_ci_pipeline(
             outcome = await execute_preflight_steps(
                 phase, cwd=cwd, environment=environment, on_step_update=record, on_output=on_output,
                 cancel_check=cancel_check, clock=clock, cancellation_message=message, redactor=redactor,
-                script_stages=stages,
+                script_stages=stages, memory=memory,
             )
             return replace(outcome, error=redactor.text(outcome.error) if outcome.error else None)
         finally:
+            await memory.finish_phase()
             clock.record_wait(performance)
             if stages:
                 # 取消期间未结束的标题没有可靠耗时，不能作为已完成的阶段发送给前端。
@@ -1774,6 +1781,9 @@ class PreflightExecutor:
                     outcome = await run_ci_pipeline(
                         self.config, repository,
                         performance=performance,
+                        publish_peak=lambda peak: self.store.update_preflight_peak(
+                            reservation.run_id, reservation.attempts, peak,
+                        ),
                         secrets=(*repository_process_environment.secret_values, git_credentials.token),
                         scope=(event.number, snapshot.source_project),
                         cancel_check=superseded.is_set if watch_head else None,
