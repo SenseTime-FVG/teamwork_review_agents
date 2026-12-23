@@ -1994,6 +1994,12 @@ def create_app(
         detail = await asyncio.to_thread(manager.store.get_event_detail, event_id)
         if detail is None:
             raise HTTPException(status_code=404, detail="事件不存在")
+        # 失败后可能仍在退避。与调度器共用「首次执行 + 允许重试次数」的上限。
+        detail["retry_pending"] = (
+            detail["status"] == "failed"
+            and bool(detail["retryable"])
+            and detail["attempts"] < manager.config.runtime.event_retry_count + 1
+        )
         return detail
 
     async def create_manual_event_replay(event_id: str, *, batch_id: str | None = None):

@@ -1816,6 +1816,18 @@ def test_event_list_exposes_linked_preflight_summary(
     assert "output" not in detail["preflight"]
     assert detail["preflight"]["reused"] == 0
     assert detail["preflights"][0]["run_id"] == reservation.run_id
+    # 诊断单独排队和完成，事件详情只需时间字段，不读报告或错误正文。
+    assert detail["preflight"]["diagnosis_status"] is None
+    assert store.begin_preflight_diagnosis(reservation.run_id, "diagnoser")
+    queued = store.get_event_detail(event.id)["preflights"][0]
+    assert queued["diagnosis_status"] == "queued"
+    assert queued["diagnosis_created_at"] >= queued["finished_at"]
+    assert queued["diagnosis_finished_at"] is None
+    store.finish_preflight_diagnosis(reservation.run_id, status="completed", report="不返回诊断正文")
+    diagnosed = store.get_event_detail(event.id)["preflight"]
+    assert diagnosed["diagnosis_status"] == "completed"
+    assert diagnosed["diagnosis_finished_at"] >= queued["diagnosis_created_at"]
+    assert "不返回诊断正文" not in str(diagnosed)
 
     with store.connect() as connection:
         connection.execute(

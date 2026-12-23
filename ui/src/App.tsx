@@ -14,8 +14,8 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
-import { agentTimingLive } from "./agentPerformance";
-import { AgentElapsed, AgentTiming, EventElapsed } from "./AgentTiming";
+import { agentTimingLive, eventTimeline } from "./agentPerformance";
+import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
@@ -8968,14 +8968,6 @@ function preflightStepStatusClass(status: string): string {
   return "failed";
 }
 
-function eventDetailNeedsRefresh(detail: EventDetailRecord): boolean {
-  if (["pending", "processing", "waiting_for_space"].includes(detail.status)) return true;
-  if (detail.preflights?.some((preflight) => preflight.status === "running") || detail.preflight?.status === "running") return true;
-  if (detail.agent_queued_count + detail.agent_preparing_count + detail.agent_running_count > 0) return true;
-  if (detail.dispatches.some((dispatch) => ["queued", "preparing", "running"].includes(dispatch.run_status ?? ""))) return true;
-  return (detail.agent_runs ?? []).some((run) => ["queued", "preparing", "running"].includes(run.run_status));
-}
-
 function eventStatusExplanation(event: EventRecord): string {
   if (event.status === "waiting_for_space") {
     return "本地 CI 因磁盘空间不足暂停，每分钟检查一次，空间恢复后自动重跑。等待不消耗重试次数，也不会启动审核或失败诊断。";
@@ -9363,7 +9355,8 @@ function EventDetailDrawer(props: {
         if (!disposed) {
           setDetail(next);
           setError("");
-          refreshAgain = eventDetailNeedsRefresh(next);
+          // 详情轮询和总计时共用结束条件，失败后等待自动重试时也要持续拉取。
+          refreshAgain = eventTimeline(next).status === "running";
         }
       } catch (reason) {
         if (!disposed) setError(reason instanceof Error ? reason.message : "事件详情加载失败");
@@ -9392,6 +9385,7 @@ function EventDetailDrawer(props: {
 
   if (!event) return null;
   const current = detail ?? ("event_type" in event ? event : null);
+  const timeline = detail && eventTimeline(detail);
   const preflights = detail?.preflights ?? (detail?.preflight ? [detail.preflight] : []);
   const agentRows = detail
     ? buildEventAgentTreeRows(detail.dispatches, detail.agent_runs ?? [])
@@ -9415,7 +9409,7 @@ function EventDetailDrawer(props: {
                 >
                   #{current.number}
                 </a>
-              ) : `#${current.number}`} · {dateTimeText(current.occurred_at)}
+              ) : `#${current.number}`} · 事件发生于 {dateTimeText(current.occurred_at)}
             </p>
           </div> : <h2>事件状态详情</h2>}
           <div className="run-drawer-actions">
@@ -9433,6 +9427,13 @@ function EventDetailDrawer(props: {
                   <div><span className="eyebrow">EVENT</span><h3>处理结论</h3></div>
                   <EventStatusPill event={detail} />
                 </div>
+                {timeline && <div className="event-timeline">
+                  <span className="event-total"><span>事件总耗时</span><TotalElapsed run={timeline} active={active} /></span>
+                  <span title="TRA 首次记录本次事件的时间"><span>发现时间</span><strong>{timeText(timeline.started_at)}</strong></span>
+                  <span><span>结束时间</span><strong>{timeline.status === "running"
+                    ? (detail.retry_pending ? "等待重试" : "进行中")
+                    : timeText(timeline.finished_at)}</strong></span>
+                </div>}
                 <p className="event-detail-explanation">{eventStatusExplanation(detail)}</p>
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
                 <dl className="run-metadata">
@@ -10132,7 +10133,7 @@ function AgentRunDetailDrawer(props: {
                 <div className="run-result-panel">
                   <div className="run-result-summary">
                     <div><span>状态</span><StatusPill value={detail.status} /></div>
-                    <div><span>本次尝试总耗时</span><AgentElapsed run={detail} active={!childRunId} /></div>
+                    <div><span>本次尝试总耗时</span><TotalElapsed run={detail} active={!childRunId} /></div>
                     <div><span>配置版本</span><strong>{shortRevision(detail.config_revision)}</strong></div>
                   </div>
                   <h3>Agent 最终消息</h3>
