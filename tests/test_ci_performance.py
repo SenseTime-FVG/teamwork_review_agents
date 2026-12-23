@@ -612,11 +612,17 @@ async def test_prepare_and_check_share_budget_across_queues(tmp_path):
             admitted.append(update.timeout_seconds)
 
     stats = {}
+    transitions = []
     async with asyncio.timeout(5):
         result = await run_ci_pipeline(
             config, config.repositories[0], cwd=tmp_path, environment=build_preflight_environment(),
             on_step_update=admit, on_output=AsyncMock(), performance=stats, secrets=(),
+            publish_queue=lambda seconds, start: transitions.append((seconds, start)),
         )
+    # 两阶段各只发布一次进入和退出，重复申请不写入，上一段等待只计一次。
+    assert [start is not None for _, start in transitions] == [True, False, True, False]
+    assert transitions[0][0] == 0
+    assert 0 < transitions[1][0] == transitions[2][0] < transitions[3][0] == stats["queue_only_seconds"]
     assert result.status == "success" and attempts == [4, 4]
     assert 0 < admitted[1] <= admitted[0] - 0.3
     assert stats["queue_seconds"] == stats["queue_only_seconds"] >= 1.2

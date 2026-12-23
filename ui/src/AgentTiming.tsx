@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { agentPhases, agentTimingLive, contextUsage, eventDuration, eventTimingLive, totalDuration } from "./agentPerformance";
+import { agentPhases, agentTimingLive, contextUsage, eventDuration, eventTimingLive, splitDuration, totalDuration } from "./agentPerformance";
 import type { EventTiming, TotalTiming } from "./agentPerformance";
 import type { RunDetail } from "./types";
 
@@ -18,11 +18,16 @@ function useElapsedClock(ticking: boolean) {
   return now;
 }
 
-// 事件详情中的每一行独立计时，不把子 Agent 的用时叠加到父运行。
+// 事件详情与运行列表共用每行独立的计时，不把子 Agent 的用时叠加到父运行。
 export function EventElapsed({ run, active, reused }: { run: EventTiming; active: boolean; reused?: boolean }) {
   const now = useElapsedClock(active && eventTimingLive(run));
+  const split = splitDuration(run, now);
+  if (split) return <span className="event-elapsed" title={reused ? "显示原 CI 运行的耗时" : undefined}>
+    <span>执行耗时</span><strong>{split.execution}</strong>
+    <span>排队耗时</span><strong>{split.queue}</strong>
+  </span>;
   return <span className="event-elapsed">
-    <span>{reused ? "原始耗时" : "耗时"}</span>
+    <span>{reused ? "原始耗时" : "总耗时"}</span>
     <strong>{eventDuration(run, now)}</strong>
   </span>;
 }

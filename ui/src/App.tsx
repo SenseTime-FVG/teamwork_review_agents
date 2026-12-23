@@ -8837,7 +8837,7 @@ function EventAgentProgress({ event }: { event: EventRecord }) {
 }
 
 // 将各层运行自身的时间传给卡片，包括找不到父节点的历史记录。
-type EventAgentTreeRow = Pick<EventDispatchDetail, "started_at" | "finished_at"> & {
+type EventAgentTreeRow = Pick<EventDispatchDetail, "started_at" | "finished_at" | "queue_only_seconds" | "queue_started_at"> & {
   key: string;
   agentName: string;
   description: string;
@@ -8872,6 +8872,8 @@ function buildEventAgentTreeRows(
         status: child.run_status,
         started_at: child.started_at,
         finished_at: child.finished_at,
+        queue_only_seconds: child.queue_only_seconds,
+        queue_started_at: child.queue_started_at,
         depth: depth + 1,
       });
       appendChildren(child.run_id, child.agent_name, depth + 1);
@@ -8888,6 +8890,8 @@ function buildEventAgentTreeRows(
       status: dispatch.run_status ?? "queued",
       started_at: dispatch.started_at,
       finished_at: dispatch.finished_at,
+      queue_only_seconds: dispatch.queue_only_seconds,
+      queue_started_at: dispatch.queue_started_at,
       depth: 0,
     });
     if (dispatch.run_id) appendChildren(dispatch.run_id, dispatch.agent_name, 0);
@@ -8904,6 +8908,8 @@ function buildEventAgentTreeRows(
       status: run.run_status,
       started_at: run.started_at,
       finished_at: run.finished_at,
+      queue_only_seconds: run.queue_only_seconds,
+      queue_started_at: run.queue_started_at,
       depth: run.parent_run_id ? 1 : 0,
     });
   }
@@ -9608,6 +9614,9 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
     ["运行环境恢复", value.runtime_restore_seconds], ["正式检查", value.check_seconds],
     ["运行环境保存", value.runtime_save_seconds], ["清理", value.cleanup_seconds],
   ] as const;
+  // 运行刚创建时只有排队初值，等有可展示的指标后再显示面板。
+  if (!value.snapshot && !value.runtime_cache && value.peak_rss_bytes == null && value.command_limit == null
+      && !value.script_stages?.length && phases.every(([, seconds]) => seconds == null)) return null;
   return <section className="event-detail-section">
     <div className="event-detail-section-title">
       <h3>CI 耗时与资源</h3>
@@ -9900,7 +9909,7 @@ function PreflightRunDetailDrawer(props: {
                   <div><dt>执行次数</dt><dd>{detail.attempts}</dd></div>
                   <div><dt>开始时间</dt><dd>{timeText(detail.started_at)}</dd></div>
                   <div><dt>结束时间</dt><dd>{timeText(detail.finished_at)}</dd></div>
-                  <div><dt>耗时</dt><dd>{durationText(detail.started_at, detail.finished_at)}</dd></div>
+                  <div><dt>总耗时</dt><dd>{durationText(detail.started_at, detail.finished_at)}</dd></div>
                   <div><dt>平台状态回写</dt><dd>{detail.trigger_source === "manual" ? "手动 CI 不回写" : detail.status === "superseded" ? "Head 已更新，无需回写" : detail.status_published ? "成功" : "未完成"}</dd></div>
                 </dl>
                 {detail.error && <><h4>错误信息</h4><pre className="detail-pre detail-error">{detail.error}</pre></>}
@@ -10621,7 +10630,7 @@ function RunsView(props: {
                     <span className="run-source-cell"><strong>{run.rule_name ?? "Sub-agent 调用"}</strong><small>{run.trigger_source === "schedule" ? `${run.parent_run_id ? "定时触发 · Sub-agent" : "定时触发 · 根 Agent"} · ${dateTimeText(run.trigger_context?.scheduled_at)}` : run.parent_run_id ? "Sub-agent" : "根 Agent"}</small></span>
                     <span className="run-status-cell"><StatusPill value={run.status} />{run.status === "queued" && queueReasonLabel(run.queue_reason) && <small>{queueReasonLabel(run.queue_reason)}</small>}{run.workspace_status === "retained" && <em className="workspace-retained">工作区待清理</em>}</span>
                     <span className="run-time-cell"><strong>{timeText(run.started_at)}</strong></span>
-                    <span className="run-duration-cell"><strong>{durationText(run.started_at, run.finished_at)}</strong></span>
+                    <span className="run-duration-cell"><EventElapsed run={run} active={!selected} /></span>
                     <span className="run-row-arrow" aria-hidden="true">›</span>
                   </button>
                 );
@@ -10635,7 +10644,7 @@ function RunsView(props: {
                   <span className="run-status-cell"><span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>{preflight.failed_step && <small>{preflight.failed_step}</small>}</span>
                   <span className="run-time-cell"><strong>{timeText(preflight.started_at)}</strong></span>
                   <span className="run-duration-cell">
-                    <strong>{durationText(preflight.started_at, preflight.finished_at)}</strong>
+                    <EventElapsed run={preflight} active={!selected} />
                     {preflight.peak_rss_bytes != null && <small>峰值 {gitBytesText(preflight.peak_rss_bytes)}</small>}
                   </span>
                   <span className="run-row-arrow" aria-hidden="true">›</span>

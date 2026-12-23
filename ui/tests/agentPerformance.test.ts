@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail } from "../src/agentPerformance.ts";
+import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration } from "../src/agentPerformance.ts";
 import type { AgentPerformance, EventDetailRecord, EventPreflightSummary } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -81,6 +81,46 @@ test("事件耗时按整秒递增，结束后固定并使用原运行时间", ()
   const reused = { ...ended, status: "success", reused: 1, linked_at: 900 };
   assert.equal(eventDuration(reused, 1100), "7 分 25 秒");
   assert.equal(eventDuration({ ...ended, finished_at: 10.4 }, 2000), "< 1 秒");
+});
+
+// 新 Agent 从入队开始计时，准备及模型执行期间保持已结算的排队时长。
+test("Agent 排队、准备和运行计时互斥，排队取消时执行耗时为零", () => {
+  const queued = { status: "queued", started_at: 10, queue_started_at: 10, queue_only_seconds: 0 };
+  assert.equal(eventTimingLive(queued), true);
+  assert.deepEqual(splitDuration(queued, 20.2), { execution: "0 秒", queue: "10 秒" });
+  const cancelled = { ...queued, status: "cancelled", finished_at: 24 };
+  assert.equal(eventTimingLive(cancelled), false);
+  assert.deepEqual(splitDuration(cancelled, 800), { execution: "0 秒", queue: "14 秒" });
+  const preparing = { ...queued, status: "preparing", queue_started_at: null, queue_only_seconds: 14 };
+  assert.deepEqual(splitDuration(preparing, 32), { execution: "8 秒", queue: "14 秒" });
+  assert.deepEqual(splitDuration({ ...preparing, status: "running" }, 84), { execution: "1 分 0 秒", queue: "14 秒" });
+});
+
+test("CI 多次排队时只累加当前区间，恢复后停止排队计时", () => {
+  const waiting = { status: "running", started_at: 10, queue_only_seconds: 15, queue_started_at: 29 };
+  assert.deepEqual(splitDuration(waiting, 32), { execution: "4 秒", queue: "18 秒" });
+  assert.deepEqual(splitDuration(waiting, 34), { execution: "4 秒", queue: "20 秒" });
+  const resumed = { ...waiting, queue_only_seconds: 20, queue_started_at: null };
+  assert.deepEqual(splitDuration(resumed, 42), { execution: "12 秒", queue: "20 秒" });
+  assert.deepEqual(splitDuration({ ...resumed, finished_at: 43 }, 100), { execution: "13 秒", queue: "20 秒" });
+});
+
+test("历史 CI 复用原始记录，仅有命令累计排队或无可靠时间时保留总耗时", () => {
+  const original = { status: "success", started_at: 100, finished_at: 939.964194, queue_seconds: 730 };
+  const reused = { ...original, queue_only_seconds: 285.230234, linked_at: 2000, reused: true };
+  assert.deepEqual(splitDuration(reused, 3000), { execution: "9 分 15 秒", queue: "4 分 45 秒" });
+  assert.equal(splitDuration(original, 3000), null);
+  assert.equal(eventDuration(original, 3000), "13 分 59 秒");
+  assert.equal(splitDuration({ ...original, queue_only_seconds: null }, 3000), null);
+  assert.equal(splitDuration({ ...reused, finished_at: null }, 3000), null);
+  assert.equal(splitDuration({ ...reused, started_at: null }, 3000), null);
+});
+
+test("无排队、极短等待和客户端时钟滞后都不会显示负耗时", () => {
+  const run = { status: "running", started_at: 10, queue_only_seconds: 0 };
+  assert.deepEqual(splitDuration(run, 9), { execution: "0 秒", queue: "0 秒" });
+  assert.deepEqual(splitDuration(run, 11), { execution: "1 秒", queue: "0 秒" });
+  assert.deepEqual(splitDuration({ ...run, queue_only_seconds: 0.2 }, 10.7), { execution: "< 1 秒", queue: "< 1 秒" });
 });
 
 // 用相对秒模拟平台先发生、TRA 后入库、并发任务结束后再写回事件状态。

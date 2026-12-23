@@ -157,7 +157,7 @@ class ManualPreflightManager:
             error="手动 CI 未正常开始",
         )
         started = time.monotonic()
-        performance: dict[str, Any] = {}
+        performance: dict[str, Any] = {"queue_only_seconds": 0.0}
         manager = None
         checkout: Path | None = None
         git_credentials = GitCredentialContext(
@@ -296,6 +296,7 @@ class ManualPreflightManager:
                         config, repository,
                         performance=performance,
                         # 手动预热每次创建独立的运行记录，执行次数固定从 1 开始。
+                        publish_queue=lambda seconds, start: store.update_preflight_queue(run_id, 1, seconds, start),
                         publish_peak=lambda peak: store.update_preflight_peak(run_id, 1, peak),
                         secrets=(*repository_process_environment.secret_values, git_credentials.token),
                         cwd=checkout,
