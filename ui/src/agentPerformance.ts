@@ -1,8 +1,8 @@
-import type { AgentPerformance, EventDetailRecord, RunSummary } from "./types";
+import type { AgentPerformance, EventDetailRecord, QueueTiming, RunSummary } from "./types";
 
 export type TotalTiming = Pick<RunSummary, "started_at" | "finished_at" | "status">;
 // 事件可能只有调度记录，关联的运行尚未创建。
-export type EventTiming = { status: string; started_at?: number | null; finished_at?: number | null };
+export type EventTiming = QueueTiming & { status: string; started_at?: number | null; finished_at?: number | null };
 
 // 先转换成百分之一秒再进位，避免在分钟边界显示 60.00 秒。
 export function durationLabel(seconds: number) {
@@ -29,9 +29,33 @@ export function totalDuration(run: TotalTiming, now: number) {
   return agentTimingLive(run) ? durationLabel(Math.floor(now - run.started_at)) : "—";
 }
 
-// Agent 入队时就写入开始时间，事件卡片等到实际准备或执行时才显示计时。
+// 调度占位和旧队列没有准确的排队起点，不能按运行中计时。
 export function eventTimingLive(run: EventTiming) {
-  return run.started_at != null && run.finished_at == null && (run.status === "preparing" || run.status === "running");
+  return run.started_at != null && run.finished_at == null && (
+    run.status === "preparing" || run.status === "running"
+    || (run.status === "queued" && run.queue_started_at != null && run.queue_only_seconds != null)
+  );
+}
+
+// CI 只扣除没有并行命令执行的等待区间。旧记录的命令累计等待不能替代纯排队。
+export function splitDuration(run: EventTiming, now: number) {
+  const { started_at: start, queue_only_seconds: settled, queue_started_at: waiting } = run;
+  const end = run.finished_at ?? (eventTimingLive(run) ? now : null);
+  if (start == null || end == null || settled == null || !Number.isFinite(settled) || settled < 0) return null;
+
+  // 排队时用等待起点固定执行耗时，取消时两项均截止到结束时间。
+  const total = Math.max(0, end - start);
+  const execution = Math.max(0, Math.min(waiting ?? end, end) - start - settled);
+  const queue = Math.min(total, settled + (waiting == null ? 0 : Math.max(0, end - waiting)));
+  // 已结算的阶段按最近的整秒展示，正在走的时钟只显示走完的秒数。
+  const label = (seconds: number, ticking: boolean) => {
+    if (seconds > 0 && seconds < 1) return "< 1 秒";
+    return durationLabel(ticking ? Math.floor(seconds) : Math.round(seconds));
+  };
+  return {
+    execution: label(execution, run.finished_at == null && waiting == null),
+    queue: label(queue, run.finished_at == null && waiting != null),
+  };
 }
 
 // 列表按整秒显示，复用 CI 也只读取原运行的起止时间。

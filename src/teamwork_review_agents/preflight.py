@@ -404,6 +404,7 @@ async def execute_preflight_steps(
             clock.update(update.step_index, "waiting" if accepted is False else "running")
         else:
             clock.update(update.step_index, "finished")
+        await clock.publish_wait()
         return accepted
 
     parallel = isinstance(config, PreflightConfig) and config.parallel_enabled
@@ -418,6 +419,7 @@ async def execute_preflight_steps(
         )
     finally:
         clock.finish_phase()
+        await clock.publish_wait()
 
 
 async def _execute_serial_steps(
@@ -704,6 +706,7 @@ async def run_ci_pipeline(
     secrets: tuple[str, ...], cancel_check: CancelCheck | None = None, unlimited: bool = False,
     scope: tuple[int, str | None] | None = None,
     publish_peak: Callable[[int], None] | None = None,
+    publish_queue: Callable[[float, float | None], None] | None = None,
 ) -> StepExecutionOutcome:
     """共享自动门禁和手动预热逻辑。准备成功或快照命中后仍完整执行检查。"""
 
@@ -715,7 +718,7 @@ async def run_ci_pipeline(
         raise ValueError("CI 变量与平台管理的环境变量冲突")
     environment.update(variables)
     redactor = SecretRedactor([*secrets, *(v for k, v in variables.items() if ci.environment[k].secret)])
-    clock = CIExecutionClock(None if unlimited else ci.timeout_seconds)
+    clock = CIExecutionClock(None if unlimited else ci.timeout_seconds, publish_queue)
     memory = CIMemorySampler(performance, publish_peak)
     message = "用户取消了手动 CI" if unlimited else "已有新提交，旧版 CI 已停止"
     performance["snapshot"] = "disabled"
@@ -1621,7 +1624,7 @@ class PreflightExecutor:
         disk_full_output = False
         output_tail = ""
         started = time.monotonic()
-        performance: dict[str, Any] = {}
+        performance: dict[str, Any] = {"queue_only_seconds": 0.0}
         monitor = asyncio.create_task(monitor_head()) if watch_head else None
         try:
             if superseded.is_set():
@@ -1781,6 +1784,9 @@ class PreflightExecutor:
                     outcome = await run_ci_pipeline(
                         self.config, repository,
                         performance=performance,
+                        publish_queue=lambda seconds, start: self.store.update_preflight_queue(
+                            reservation.run_id, reservation.attempts, seconds, start,
+                        ),
                         publish_peak=lambda peak: self.store.update_preflight_peak(
                             reservation.run_id, reservation.attempts, peak,
                         ),

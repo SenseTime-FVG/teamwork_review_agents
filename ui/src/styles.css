@@ -684,7 +684,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .runs-list-actions .select-combobox-trigger, .runs-list-actions input { height: 34px; border-color: #293647; background: #0a111a; color: #aebccd; padding: 0 9px; font-size: 10px; }
 .runs-list-actions .select-combobox-trigger:focus-visible, .runs-list-actions input:focus { border-color: #47775d; box-shadow: 0 0 0 3px rgba(96, 211, 148, .07); }
 .run-table { overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: #09101a; }
-.run-table-head, .run-row { display: grid; grid-template-columns: minmax(170px, 1.1fr) minmax(230px, 1.4fr) minmax(140px, .8fr) 165px 165px 90px 18px; gap: 14px; align-items: center; }
+.run-table-head, .run-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) minmax(0, .8fr) 135px 135px 150px 18px; gap: 14px; align-items: center; }
 .run-table-head { padding: 10px 14px; border-bottom: 1px solid var(--line); background: #0d1521; color: #627087; font-size: 9px; letter-spacing: .04em; }
 .run-items { display: flex; flex-direction: column; gap: 5px; }
 .run-row { position: relative; width: 100%; min-height: 67px; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--line-soft); background: transparent; color: inherit; cursor: pointer; text-align: left; }
@@ -804,15 +804,16 @@ tbody tr:last-child td { border-bottom: 0; }
 .diagnosis-history { margin-top: 14px; font-size: 11px; color: var(--muted); }
 .diagnosis-history summary { cursor: pointer; color: var(--text); }
 .diagnosis-history > .event-dispatch-card { margin-top: 8px; overflow-wrap: anywhere; }
-.event-elapsed { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 7px; color: var(--muted); font-size: 10px; }
-.event-elapsed strong { color: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 统一耗时标签和值的起点，保留小屏和长时间运行时的换行空间。 */
+.event-elapsed { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 3px 7px; color: var(--muted); font-size: 10px; }
+.event-elapsed strong { white-space: normal; color: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 /* 事件总耗时突出显示，抽屉变窄时起止时间依次换行。 */
 .event-timeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); gap: 12px 18px; align-items: center; margin: 16px 0; }
 .event-timeline > span { display: grid; gap: 5px; color: #a5b4c8; font-size: 11px; }
 .event-timeline strong { color: var(--text); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .event-timeline .event-total strong { color: var(--bright); font-size: 20px; font-weight: 650; }
 /* 抽屉较窄时允许耗时独占第二行，给状态和长名称留出空间。 */
-@container (max-width: 440px) {
+@container (max-width: 540px) {
   .event-execution-card { grid-template-columns: minmax(0, 1fr) auto 12px; gap: 6px 8px; }
   .event-execution-card .event-elapsed { grid-row: 2; grid-column: 1 / -1; }
 }
@@ -1038,7 +1039,7 @@ tbody tr:last-child td { border-bottom: 0; }
   .sidebar-footer > div { display: none; }
   .sidebar-footer { justify-content: center; }
   .metric-grid { grid-template-columns: repeat(2, 1fr); }
-  .run-table-head, .run-row { grid-template-columns: minmax(150px, 1fr) minmax(210px, 1.25fr) 100px 150px 75px 15px; }
+  .run-table-head, .run-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) 92px 115px 148px 15px; gap: 8px; }
   .run-table-head > span:nth-child(3), .run-source-cell { display: none; }
   .env-row { grid-template-columns: 1fr 130px 1.4fr auto auto auto 31px; }
   .agent-config-table-head, .agent-config-row { grid-template-columns: minmax(190px, 1.25fr) minmax(160px, 1fr) minmax(100px, .65fr) minmax(95px, .65fr) 68px 18px; }

@@ -131,7 +131,13 @@ class CIMemorySampler:
 class CIExecutionClock:
     """整次 CI 共享执行预算。只有本次运行纯等全局名额时才暂停计时。"""
 
-    def __init__(self, timeout_seconds: float | None) -> None:
+    def __init__(
+        self, timeout_seconds: float | None,
+        publish_queue: Callable[[float, float | None], None] | None = None,
+    ) -> None:
+        self._publish_queue = publish_queue
+        self._publish_lock = asyncio.Lock()
+        self._published_wait: tuple[float, float | None] = (0.0, None)
         self._started = time.monotonic()
         self._timeout = timeout_seconds
         self._running: set[int] = set()
@@ -165,6 +171,25 @@ class CIExecutionClock:
         elif self._paused_at is not None:
             self._paused_seconds += now - self._paused_at
             self._paused_at = None
+
+    async def publish_wait(self) -> None:
+        """按顺序同步已结算的等待和当前等待起点，重复申请名额不重复写库。"""
+
+        if self._publish_queue is None:
+            return
+        async with self._publish_lock:
+            # 并行分支可能在等待写入期间已切换状态，在锁内读取最新进度。
+            state = (self._paused_seconds, self._paused_at)
+            if state == self._published_wait:
+                return
+            # 执行预算使用单调时钟，浏览器需要可与运行起止时间比较的时间戳。
+            started_at = None if self._paused_at is None else time.time() - (time.monotonic() - self._paused_at)
+            try:
+                await asyncio.to_thread(self._publish_queue, self._paused_seconds, started_at)
+                self._published_wait = state
+            except Exception:
+                # 短暂写入失败不影响 CI 结果，下次更新或终态记录会补齐。
+                logging.getLogger(__name__).warning("本地 CI 排队进度更新失败", exc_info=True)
 
     def finish_phase(self) -> None:
         """取消或异常可能没有步骤终态，结清等待后下一阶段可复用步骤编号。"""

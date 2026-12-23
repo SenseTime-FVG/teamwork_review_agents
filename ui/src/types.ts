@@ -603,7 +603,13 @@ export type ManualEventReplayBatchResponse = {
   reason: string;
 };
 
-export type RunSummary = {
+// 已结算的纯排队秒数不含正在等待的区间，缺失表示旧记录无法拆分。
+export type QueueTiming = {
+  queue_only_seconds?: number | null;
+  queue_started_at?: number | null;
+};
+
+export type RunSummary = QueueTiming & {
   run_id: string;
   root_run_id: string;
   parent_run_id?: string | null;
@@ -767,7 +773,7 @@ export type EventRecord = {
   updated_at: number;
 };
 
-export type EventDispatchDetail = {
+export type EventDispatchDetail = QueueTiming & {
   idempotency_key: string;
   rule_name: string;
   agent_name: string;
@@ -783,7 +789,7 @@ export type EventDispatchDetail = {
   finished_at?: number | null;
 };
 
-export type EventAgentRunSummary = {
+export type EventAgentRunSummary = QueueTiming & {
   run_id: string;
   root_run_id: string;
   parent_run_id?: string | null;
@@ -798,8 +804,8 @@ export type EventAgentRunSummary = {
   finished_at?: number | null;
 };
 
-export type EventPreflightSummary = {
-  // 摘要只携带本轮命令的采样峰值，历史记录可能没有采样。
+export type EventPreflightSummary = QueueTiming & {
+  // 历史记录可能没有本轮命令的采样峰值。
   peak_rss_bytes?: number | null;
   run_id: string;
   repository_id: string;
@@ -833,7 +839,7 @@ export type EventDetailRecord = EventRecord & {
   preflight?: EventPreflightSummary | null;
 };
 
-export type PreflightRunSummary = {
+export type PreflightRunSummary = QueueTiming & {
   peak_rss_bytes?: number | null;
   disk_wait?: DiskSpaceWait | null;
   run_id: string;

@@ -259,6 +259,43 @@ def test_connection_context_closes_on_success_and_failure(tmp_path) -> None:
         failed_connection.execute("SELECT 1")
 
 
+def test_agent_queue_timing_across_handoff_retry_and_cancel(tmp_path, monkeypatch) -> None:
+    """热更新延续同一段排队，准备后不再累加；重试和排队取消各自计时。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    now = 100
+    monkeypatch.setattr("teamwork_review_agents.state.time.time", lambda: now)
+
+    def reserve():
+        """用同一个幂等键移交和重试。"""
+
+        return store.begin_agent_run(
+            proposed_run_id="run", root_run_id=None, parent_run_id=None, idempotency_key="key",
+            event_id=None, rule_name=None, agent_name="reviewer", resource_key="demo",
+            prompt="", max_attempts=2,
+        )
+
+    assert reserve().attempts == 1
+    assert store.list_runs()[0]["queue_started_at"] == 100
+    assert store.defer_queued_run("run")
+    now = 109
+    assert reserve().attempts == 1
+    assert store.mark_agent_run_preparing("run")
+    now = 122
+    assert store.mark_agent_run_running("run")
+    store.finish_agent_run(AgentResult(run_id="run", root_run_id="run", agent_name="reviewer", status="failed"))
+    run = store.list_runs()[0]
+    assert (run["started_at"], run["queue_only_seconds"], run["queue_started_at"]) == (100, 9, None)
+
+    now = 130
+    assert reserve().attempts == 2
+    now = 134
+    assert store.request_cancel_run("run") == ["run"]
+    run = store.list_runs()[0]
+    assert (run["started_at"], run["queue_only_seconds"], run["queue_started_at"], run["finished_at"]) == (130, 0, 130, 134)
+
+
 def test_agent_run_capacity_combines_global_and_per_agent_limits(tmp_path) -> None:
     """根任务使用全局额度，同名根任务与 sub-agent 共用 Agent 额度。"""
 
@@ -1006,6 +1043,11 @@ def test_event_dispatch_and_agent_progress_are_tracked_separately(
     event_detail = store.get_event_detail(closed.id)
     assert event_detail is not None
     assert len(event_detail["dispatches"]) == 1
+    # 根任务、直接运行的子任务及列表使用相同的准入时间。
+    waits = {row["run_id"]: row["queue_only_seconds"] for row in filtered_runs}
+    for row in event_detail["dispatches"] + event_detail["agent_runs"]:
+        assert row["queue_started_at"] is None
+        assert row["queue_only_seconds"] == waits[row["run_id"]] >= 0
     assert {
         run["run_id"]: run["parent_run_id"]
         for run in event_detail["agent_runs"]
@@ -1774,9 +1816,17 @@ def test_event_list_exposes_linked_preflight_summary(
         0,
         status="running",
         timeout_seconds=30,
-        performance={"peak_rss_bytes": 512, "command_limit": 2},
+        performance={"peak_rss_bytes": 512, "command_limit": 2, "queue_only_seconds": 99},
     )
-    assert store.get_preflight_run(reservation.run_id)["performance"] == {"peak_rss_bytes": 2048, "command_limit": 2}
+    assert store.get_preflight_run(reservation.run_id)["performance"] == {
+        "peak_rss_bytes": 2048, "command_limit": 2, "queue_only_seconds": 0,
+    }
+    # 排队中只写已结算的部分，页面根据当前起点续算。
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 2.5, 105)
+    waiting = store.get_event_detail(event.id)["preflight"]
+    assert (waiting["queue_only_seconds"], waiting["queue_started_at"]) == (2.5, 105)
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 6, None)
+    assert store.list_preflight_runs()[0]["queue_only_seconds"] == 6
     store.update_preflight_step(
         reservation.run_id,
         0,
@@ -1808,9 +1858,10 @@ def test_event_list_exposes_linked_preflight_summary(
             exit_code=1,
             output="不应进入事件列表的完整输出",
         ),
-        performance={"peak_rss_bytes": 4096, "command_limit": 2},
+        performance={"peak_rss_bytes": 4096, "command_limit": 2, "queue_only_seconds": 6},
     )
     # 已经结束的命令不可被迟到的采样改写。
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 45, 150)
     store.update_preflight_peak(reservation.run_id, reservation.attempts, 8192)
     failed = store.list_events()[0]
     assert failed["preflight_status"] == "failure"
@@ -1903,6 +1954,8 @@ def test_event_list_exposes_linked_preflight_summary(
     reused_detail = store.get_event_detail(reused_event.id)
     assert reused_detail is not None
     assert reused_detail["preflight"]["peak_rss_bytes"] == 4096
+    assert reused_detail["preflight"]["queue_only_seconds"] == 6
+    assert reused_detail["preflight"]["queue_started_at"] is None
     assert reused_detail["preflight"]["run_id"] == reservation.run_id
     assert reused_detail["preflight"]["reused"] == 1
     assert reused_detail["preflight"]["diagnosis_status"] == "completed"
@@ -1976,6 +2029,8 @@ def test_recovery_marks_running_preflight_as_retryable_error(tmp_path) -> None:
     assert retried.run_id == "preflight-1"
     assert retried.attempts == 2
     # 复用运行 ID 时清空上一轮峰值，旧采样迟到时也不得污染新一轮。
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 300, 105)
+    assert store.list_preflight_runs()[0]["queue_only_seconds"] == 0
     store.update_preflight_peak(reservation.run_id, reservation.attempts, 16384)
     assert store.list_preflight_runs()[0]["peak_rss_bytes"] is None
     store.update_preflight_peak(retried.run_id, retried.attempts, 1024)

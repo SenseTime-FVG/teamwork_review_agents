@@ -213,6 +213,8 @@ class StateStore:
                     cancel_source TEXT,
                     concurrency_acquired INTEGER NOT NULL DEFAULT 0,
                     queue_reason TEXT,
+                    queue_only_seconds REAL,
+                    queue_started_at REAL,
                     started_at REAL NOT NULL,
                     finished_at REAL
                 );
@@ -542,6 +544,9 @@ class StateStore:
                 "INTEGER NOT NULL DEFAULT 0",
             )
             self._ensure_column(connection, "agent_runs", "queue_reason", "TEXT")
+            # 历史运行没有可靠的准入时间，保留空值与新运行的零等待区分。
+            self._ensure_column(connection, "agent_runs", "queue_only_seconds", "REAL")
+            self._ensure_column(connection, "agent_runs", "queue_started_at", "REAL")
             self._ensure_column(connection, "agent_runs", "model_snapshot", "TEXT")
             self._ensure_column(
                 connection,
@@ -2313,9 +2318,9 @@ class StateStore:
                     INSERT INTO preflight_runs (
                         run_id, idempotency_key, event_id, repository_id, number,
                         head_sha, source_generation, config_revision, trigger_source, phase,
-                        status, attempts, started_at
+                        status, attempts, started_at, performance
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'event', 'preparing',
-                              'running', 1, ?)
+                              'running', 1, ?, json_object('queue_only_seconds', 0))
                     """,
                     (
                         proposed_run_id,
@@ -2358,9 +2363,9 @@ class StateStore:
                     INSERT INTO preflight_runs (
                         run_id, idempotency_key, event_id, repository_id, number,
                         head_sha, source_generation, config_revision, trigger_source, phase,
-                        status, attempts, started_at
+                        status, attempts, started_at, performance
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'event', 'preparing',
-                              'running', 1, ?)
+                              'running', 1, ?, json_object('queue_only_seconds', 0))
                     """,
                     (
                         proposed_run_id,
@@ -2386,7 +2391,8 @@ class StateStore:
                 SET status = 'running', attempts = ?, event_id = ?,
                     source_generation = ?, config_revision = ?,
                     trigger_source = 'event', phase = 'preparing',
-                    branch = NULL, cache_path = NULL, performance = NULL, cancel_requested = 0,
+                    branch = NULL, cache_path = NULL, cancel_requested = 0,
+                    performance = json_object('queue_only_seconds', 0),
                     remote_status_target = NULL, status_published = 0,
                     failed_step = NULL, exit_code = NULL, output = '', error = NULL,
                     started_at = ?, finished_at = NULL
@@ -2415,9 +2421,9 @@ class StateStore:
                 INSERT INTO preflight_runs (
                     run_id, idempotency_key, event_id, repository_id, number,
                     head_sha, config_revision, trigger_source, phase,
-                    status, attempts, started_at
+                    status, attempts, started_at, performance
                 ) VALUES (?, ?, NULL, ?, NULL, '', ?, 'manual', 'queued',
-                          'running', 1, ?)
+                          'running', 1, ?, json_object('queue_only_seconds', 0))
                 """,
                 (
                     run_id,
@@ -2559,6 +2565,22 @@ class StateStore:
                 ],
             )
 
+    def update_preflight_queue(
+        self, run_id: str, attempt: int, seconds: float, started_at: float | None,
+    ) -> None:
+        """仅在整次 CI 进入或退出纯等待时写入，拒绝旧尝试和终态后的更新。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE preflight_runs
+                SET performance = json_set(COALESCE(performance, '{}'),
+                    '$.queue_only_seconds', ?, '$.queue_started_at', ?)
+                WHERE run_id = ? AND attempts = ? AND status = 'running'
+                """,
+                (seconds, started_at, run_id, attempt),
+            )
+
     def update_preflight_peak(self, run_id: str, attempt: int, peak: int) -> None:
         """只更新当前执行轮次的峰值，迟到的采样不能覆盖重试或终态。"""
 
@@ -2632,8 +2654,9 @@ class StateStore:
             )
 
             if performance:
-                # 并行分支的准入快照可能早于最新采样，运行中只由采样器更新峰值。
-                metrics = {key: value for key, value in performance.items() if key != "peak_rss_bytes"}
+                # 并行分支的准入快照可能过期，峰值和纯排队进度由各自的采集逻辑维护。
+                metrics = {key: value for key, value in performance.items()
+                           if key not in {"peak_rss_bytes", "queue_only_seconds", "queue_started_at"}}
                 connection.execute(
                     """UPDATE preflight_runs SET performance = json_patch(COALESCE(performance, '{}'), ?)
                        WHERE run_id = ? AND status = 'running'""",
@@ -3145,9 +3168,9 @@ class StateStore:
                         event_id, rule_name, agent_name, resource_key,
                         repository_id, trigger_source, trigger_context,
                         status, attempts, prompt, environment, config_revision,
-                        model_snapshot, started_at
+                        model_snapshot, started_at, queue_started_at, queue_only_seconds
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1,
-                              ?, ?, ?, ?, ?)
+                              ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         proposed_run_id,
@@ -3173,6 +3196,7 @@ class StateStore:
                             if model_snapshot is not None
                             else None
                         ),
+                        now,
                         now,
                     ),
                 )
@@ -3204,6 +3228,8 @@ class StateStore:
                 and bool(row["workspace_path"])
                 and (repository_id is None or row["repository_id"] == repository_id)
             )
+            # 热更新只移交尚未执行的任务，等待沿用本轮起点，真正重试则重新计时。
+            started_at = row["started_at"] if deferred else now
             # 旧库首次重试时仍能从尚未覆盖的 started_at 取得原尝试时间。
             workspace_start = row["workspace_started_at"] if row["workspace_started_at"] is not None else row["started_at"]
             connection.execute(
@@ -3218,7 +3244,7 @@ class StateStore:
                     workspace_path = ?, workspace_status = ?, workspace_reason = ?,
                     workspace_started_at = ?, cancel_requested = 0,
                     cancel_source = NULL, concurrency_acquired = 0,
-                    queue_reason = NULL,
+                    queue_reason = NULL, queue_started_at = ?, queue_only_seconds = 0,
                     started_at = ?, finished_at = NULL
                 WHERE run_id = ?
                 """,
@@ -3243,7 +3269,8 @@ class StateStore:
                     "retained" if keep_workspace else None,
                     row["workspace_reason"] if keep_workspace else None,
                     workspace_start if keep_workspace else None,
-                    now,
+                    started_at,
+                    started_at,
                     row["run_id"],
                 ),
             )
@@ -3453,34 +3480,33 @@ class StateStore:
             ).fetchone()
         return None if row is None else str(row["status"])
 
-    def mark_agent_run_running(self, run_id: str) -> bool:
-        """在 Codex CLI 即将启动时把 Agent 从排队切换为执行中。"""
+    def _start_agent_phase(self, run_id: str, phase: str) -> bool:
+        """首次进入准备或直接运行时结清等待，后续阶段转换保留原值。"""
 
         with self.connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE agent_runs
-                SET status = 'running', queue_reason = NULL
-                WHERE run_id = ? AND status IN ('queued', 'preparing')
-                    AND cancel_requested = 0
+                SET status = ?, queue_reason = NULL,
+                    queue_only_seconds = CASE WHEN queue_started_at IS NOT NULL
+                        THEN MAX(0, ? - queue_started_at) ELSE queue_only_seconds END,
+                    queue_started_at = NULL
+                WHERE run_id = ? AND cancel_requested = 0
+                  AND (status = 'queued' OR (status = 'preparing' AND ? = 'running'))
                 """,
-                (run_id,),
+                (phase, time.time(), run_id, phase),
             )
         return cursor.rowcount == 1
+
+    def mark_agent_run_running(self, run_id: str) -> bool:
+        """模型即将启动时将 Agent 切换为执行中。"""
+
+        return self._start_agent_phase(run_id, "running")
 
     def mark_agent_run_preparing(self, run_id: str) -> bool:
-        """取得仓库管理锁后把 Agent 从排队切换为准备工作区。"""
+        """取得并发名额和资源锁后开始准备运行环境。"""
 
-        with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                UPDATE agent_runs
-                SET status = 'preparing', queue_reason = NULL
-                WHERE run_id = ? AND status = 'queued' AND cancel_requested = 0
-                """,
-                (run_id,),
-            )
-        return cursor.rowcount == 1
+        return self._start_agent_phase(run_id, "preparing")
 
     def agent_run_cancel_requested(self, run_id: str) -> bool:
         """返回某次运行是否已收到持久化取消请求。"""
@@ -4137,7 +4163,8 @@ class StateStore:
             children = connection.execute(
                 """
                 SELECT run_id, agent_name, status, started_at, finished_at,
-                       queue_reason, workspace_path, workspace_status,
+                       queue_reason, queue_only_seconds, queue_started_at,
+                       workspace_path, workspace_status,
                        workspace_reason, error, error_code, retryable
                 FROM agent_runs WHERE parent_run_id = ? ORDER BY started_at ASC
                 """,
@@ -4267,7 +4294,7 @@ class StateStore:
                        agent_runs.resource_key, agent_runs.status,
                        agent_runs.attempts, agent_runs.error,
                        agent_runs.error_code, agent_runs.retryable,
-                       agent_runs.queue_reason,
+                       agent_runs.queue_reason, agent_runs.queue_only_seconds, agent_runs.queue_started_at,
                        agent_runs.cancel_requested, agent_runs.cancel_source,
                        agent_runs.workspace_path, agent_runs.workspace_status,
                        agent_runs.workspace_reason, agent_runs.started_at,
@@ -4582,7 +4609,7 @@ class StateStore:
                        run.status AS run_status,
                        run.error AS run_error, run.error_code AS run_error_code,
                        run.retryable AS run_retryable, run.started_at,
-                       run.finished_at
+                       run.finished_at, run.queue_only_seconds, run.queue_started_at
                 FROM event_agent_dispatches AS dispatch
                 LEFT JOIN agent_runs AS run
                     ON run.idempotency_key = dispatch.idempotency_key
@@ -4601,7 +4628,7 @@ class StateStore:
                        family.error AS run_error,
                        family.error_code AS run_error_code,
                        family.retryable AS run_retryable, family.started_at,
-                       family.finished_at
+                       family.finished_at, family.queue_only_seconds, family.queue_started_at
                 FROM event_agent_dispatches AS dispatch
                 JOIN agent_runs AS root_run
                     ON root_run.idempotency_key = dispatch.idempotency_key
@@ -4623,6 +4650,8 @@ class StateStore:
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
                        json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
+                       json_extract(preflight.performance, '$.queue_only_seconds') AS queue_only_seconds,
+                       json_extract(preflight.performance, '$.queue_started_at') AS queue_started_at,
                        link.reused, link.linked_at,
                        diagnosis.status AS diagnosis_status,
                        diagnosis.attempt AS diagnosis_attempt,
@@ -4706,6 +4735,8 @@ class StateStore:
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
                        json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
+                       json_extract(preflight.performance, '$.queue_only_seconds') AS queue_only_seconds,
+                       json_extract(preflight.performance, '$.queue_started_at') AS queue_started_at,
                        event.event_type,
                        json_extract(snapshot.payload, '$.title')
                            AS change_request_title,

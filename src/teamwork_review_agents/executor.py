@@ -845,6 +845,10 @@ class AgentExecutor:
                 timeout_seconds=self.config.runtime.lock_timeout_seconds,
                 cancel_check=check_queue,
             ):
+                # 并发额度、写锁、Git 管理锁和缓存使用锁均已取得。环境检查属于执行时间。
+                check_queue()
+                if not await asyncio.to_thread(self.store.mark_agent_run_preparing, reservation.run_id):
+                    raise WorkspaceCancelled("运行在准备前已取消")
                 if preflight_run_id is None:
                     git_credentials.start()
                 if preflight_run_id is None and isinstance(runner, (CodexRunner, CodexModelRunner)):
@@ -872,22 +876,12 @@ class AgentExecutor:
                         **(resolution.as_dict() if resolution else {"codex_required": False}),
                     }))
                 if preflight_run_id is not None:
-                    if not await asyncio.to_thread(self.store.mark_agent_run_preparing, reservation.run_id):
-                        raise WorkspaceCancelled("CI 诊断在准备前已取消")
                     # 源码由固定 SHA 的 Git 对象工具读取；仓库缺失也能分析 CI 错误日志。
                     active_workspace = configured_repository.workspace if configured_repository.workspace.is_dir() else self.config.config_path.parent
                     change_ref = event.current_snapshot.head_sha
                     workspace_mode = "ci-diagnosis-read-only"
                     workspace_reason = "只读检索 CI 日志和固定提交源码，无需检出或安装依赖"
                 elif task is not None and inherit_workspace:
-                    preparing = await asyncio.to_thread(
-                        self.store.mark_agent_run_preparing,
-                        reservation.run_id,
-                    )
-                    if not preparing:
-                        raise WorkspaceCancelled(
-                            "运行在继承父工作区前被管理员取消"
-                        )
                     if parent_workspace is None:
                         raise AgentExecutionError(
                             "工作区继承已开启，但父 Agent 工作目录缺失"
@@ -915,16 +909,6 @@ class AgentExecutor:
                         reservation.run_id,
                     )
                     async with git_admin_lease:
-                        # 加锁线程返回前可能刚好进入更新等待期。
-                        check_queue()
-                        preparing = await asyncio.to_thread(
-                            self.store.mark_agent_run_preparing,
-                            reservation.run_id,
-                        )
-                        if not preparing:
-                            raise WorkspaceCancelled(
-                                "运行在 Git 工作区准备前被管理员取消"
-                            )
                         event_loop = asyncio.get_running_loop()
 
                         def report_git_progress(
