@@ -14,7 +14,7 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
-import { agentTimingLive, eventTimeline } from "./agentPerformance";
+import { agentTimingLive, durationLabel, eventTimeline } from "./agentPerformance";
 import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
@@ -2644,10 +2644,16 @@ function GlobalEnvironment(props: {
           <Field label="配置检测（秒）" type="number" value={Number(props.document.web.config_poll_seconds)} onChange={(value) => patchSection("web", "config_poll_seconds", Number(value))} />
           <Field label="日志保留（天）" type="number" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
           <Field label="全局并发上限" type="number" value={Number(props.document.runtime.max_concurrent_agents ?? 5)} onChange={(value) => patchSection("runtime", "max_concurrent_agents", Number(value))} help="默认 5；与运行时 Agent 并发数取较小值" />
-          <Field label="全局 CI 命令并发上限" type="number" placeholder="留空不额外限制"
+          {/* 主机负载只限制新命令的启动，已有任务继续执行。 */}
+          <div className="field">
+            <Toggle label="CI 共享电脑模式" checked={props.document.runtime.ci_shared_host ?? true}
+              onChange={value => patchSection("runtime", "ci_shared_host", value)} />
+            <small>空闲时最多同时运行 2 条 CI 命令，CPU 或内存紧张时限为 1 条。脚本内部进程数不变。</small>
+          </div>
+          <Field label="全局 CI 命令并发上限" type="number" placeholder="留空沿用调度设置"
             value={props.document.runtime.ci_step_concurrency_limit ?? ""}
             onChange={value => patchSection("runtime", "ci_step_concurrency_limit", value ? Number(value) : null)}
-            help="所有仓库的自动 CI、手动预热共用名额，包含依赖准备和正式检查。" />
+            help="自动 CI 和手动预热共用名额。与共享电脑模式取较小值，设为 1 可让所有 CI 命令串行执行。" />
           <Field label="Agent 运行并发数" type="number" value={Number(props.document.runtime.agent_concurrency_limit ?? 5)} onChange={(value) => patchSection("runtime", "agent_concurrency_limit", Number(value))} help="与全局并发上限取较小值" />
           <Field label="基础仓库初始化无进展超时（秒）" type="number" value={Number(props.document.runtime.repository_initialization_timeout_seconds ?? 1800)} onChange={(value) => patchSection("runtime", "repository_initialization_timeout_seconds", Number(value))} help="仅连续无有效进展才超时；持续下载不受总耗时限制。" />
           <Field label="Git 无进展超时（秒）" type="number" value={Number(props.document.runtime.git_timeout_seconds ?? 600)} onChange={(value) => patchSection("runtime", "git_timeout_seconds", Number(value))} help="用于 fetch、运行 clone 和工作区操作；仓库锁等待另行计时。" />
@@ -5439,6 +5445,21 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
                 {(!preflight.prepare_steps.length || !preflight.snapshot_paths.length) &&
                   <p className="error-text">请添加准备步骤并填写产物目录。</p>}
               </>}
+            </details>
+            {/* 与依赖快照分开，支持只配置一条脚本的仓库。 */}
+            <details className="ci-options">
+              <summary>运行环境缓存 <span>{!preflight.cache_enabled ? "仓库缓存已关闭" :
+                preflight.runtime_cache_paths.length ? `${preflight.runtime_cache_paths.length} 个目录` : "未开启"}</span></summary>
+              <p className="section-note">适合脚本自行安装的工具。检查前恢复，全部通过后首次保存，每次仍执行完整检查。只填写可迁移的工具目录，避免包含源码、凭据或测试结果。</p>
+              <div className="form-grid">
+                <SnapshotFiles label="工具目录（留空关闭）" placeholder=".ci-tools/node" value={preflight.runtime_cache_paths}
+                  onChange={runtime_cache_paths => updatePreflight({ runtime_cache_paths })} />
+                <SnapshotFiles label="影响工具版本的文件" placeholder="ci/runtime-version.txt" value={preflight.runtime_cache_inputs}
+                  onChange={runtime_cache_inputs => updatePreflight({ runtime_cache_inputs })} />
+              </div>
+              <p className="section-note">{preflight.cache_enabled
+                ? "自动识别常用依赖清单与入口脚本。工具目录应与依赖快照目录分开，已存在的目录不会被覆盖。"
+                : "开启仓库级依赖缓存后生效。"}</p>
             </details>
             <details className="ci-options repository-environment">
               <summary>CI 独立环境变量 <span>{Object.keys(preflight.environment).length} 个变量</span></summary>
@@ -9521,17 +9542,35 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
   const phases = [
     ["工作区与状态准备", value.setup_seconds], ["查找与恢复", value.restore_seconds],
     ["依赖安装", value.prepare_seconds], ["快照保存", value.save_seconds],
-    ["正式检查", value.check_seconds], ["清理", value.cleanup_seconds],
+    ["运行环境恢复", value.runtime_restore_seconds], ["正式检查", value.check_seconds],
+    ["运行环境保存", value.runtime_save_seconds], ["清理", value.cleanup_seconds],
   ] as const;
   return <section className="event-detail-section">
     <div className="event-detail-section-title">
       <h3>CI 阶段耗时</h3>
-      {value.snapshot && <span className={value.snapshot === "hit" ? "status-pill status-completed" : "event-detail-count"}>
-        依赖快照 · {labels[value.snapshot]}
-      </span>}
+      <div className="ci-cache-summary">
+        {value.snapshot && <span className={value.snapshot === "hit" ? "status-pill status-completed" : "event-detail-count"}>
+          依赖快照 · {labels[value.snapshot]}
+        </span>}
+        {value.runtime_cache && <span className={value.runtime_cache === "hit" ? "status-pill status-completed" : "event-detail-count"}>
+          运行环境 · {value.runtime_cache === "miss" && value.runtime_save_seconds != null ? "首次保存" : labels[value.runtime_cache]}
+        </span>}
+      </div>
     </div>
     <dl className="ci-times">{phases.map(([name, seconds]) => seconds != null &&
-      <div key={name}><dt>{name}</dt><dd>{seconds < 0.01 ? "< 0.01" : seconds.toFixed(2)} 秒</dd></div>)}</dl>
+      <div key={name}><dt>{name}</dt><dd>{durationLabel(seconds)}</dd></div>)}</dl>
+    {value.command_limit != null && <p className="section-note">
+      最近一次调度上限 {value.command_limit} 条命令 · {value.limit_reason}
+      {value.queue_seconds != null && <> · 各命令累计排队 {durationLabel(value.queue_seconds)}（已计入阶段耗时）</>}
+    </p>}
+    {/* 按脚本输出顺序显示，每个并行分支单独计时。 */}
+    {!!value.script_stages?.length && <details className="ci-options" open>
+      <summary>脚本内部耗时 <span>{value.script_stages.length} 个阶段</span></summary>
+      <dl className="ci-script-stages">{value.script_stages.map((stage, index) =>
+        <div key={index}><dt><small>{stage.step}</small>{stage.name}</dt><dd>{durationLabel(stage.seconds)}</dd></div>
+      )}</dl>
+      <p className="section-note">按日志标题之间的时间估算。并行步骤的耗时可能重叠。</p>
+    </details>}
   </section>;
 }
 

@@ -13,10 +13,11 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Awaitable, Callable, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 import yaml
 
+from .ci_performance import ScriptStages, command_capacity
 from .ci_snapshot import CISnapshot
 from .workspace_snapshot import WorkspaceSnapshotError, WorkspaceSnapshotCancelled
 from .config import AgentWorkspaceConfig, AppConfig, PreflightConfig, RepositoryConfig
@@ -116,6 +117,8 @@ class PreflightStepUpdate:
     timeout_seconds: float | None = None
     exit_code: int | None = None
     error: str | None = None
+    # 只在运行准入时传给状态库，名额申请和状态切换使用同一事务。
+    concurrency_limit: int | None = None
 
 
 # 申请运行名额时返回 False 表示仍需等待，原有无返回值的回调继续有效。
@@ -254,6 +257,7 @@ async def _execute_parallel_checks(
     on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
     cancel_check: CancelCheck | None, unlimited: bool, command_wrapper: CommandWrapper | None,
     operation_name: str, cancellation_message: str, redactor: SecretRedactor | None,
+    script_stages: list[dict[str, Any]] | None,
 ) -> StepExecutionOutcome:
     """按前置关系补充可运行的检查，所有分支共享总截止时间。"""
 
@@ -316,6 +320,7 @@ async def _execute_parallel_checks(
             single, cwd=cwd, environment=environment, on_step_update=record, on_output=log,
             cancel_check=cancelled, unlimited=unlimited, command_wrapper=command_wrapper,
             operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
+            script_stages=script_stages,
         )
 
         # 在通知调度器前就关闭启动入口，避免同时完成的成功分支抢先补位。
@@ -388,6 +393,7 @@ async def execute_preflight_steps(
     operation_name: str = "Preflight",
     cancellation_message: str = "用户取消了手动 CI",
     redactor: SecretRedactor | None = None,
+    script_stages: list[dict[str, Any]] | None = None,
 ) -> StepExecutionOutcome:
     """按配置选择正式检查调度方式。准备阶段、Agent 和旧配置保留原执行顺序。"""
 
@@ -396,6 +402,7 @@ async def execute_preflight_steps(
             config, cwd=cwd, environment=environment, on_step_update=on_step_update, on_output=on_output,
             cancel_check=cancel_check, unlimited=unlimited, command_wrapper=command_wrapper,
             operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
+            script_stages=script_stages,
         )
 
     loop = asyncio.get_running_loop()
@@ -515,12 +522,25 @@ async def execute_preflight_steps(
 
         assert process.stdout is not None
         latest_step_output = bytearray()
+        # 各并行命令先独立识别脱敏标题，避免混入并行输出的步骤前缀。
+        tracker = None
+        if script_stages is not None:
+            tracker = ScriptStages(redactor.text(step.name) if redactor else step.name, script_stages)
+
+        async def observe(text: str) -> None:
+            """原始输出仍按原有批次写入日志，耗时统计不改写任何文本。"""
+
+            if tracker:
+                tracker.feed(text)
+            if on_output:
+                await on_output(text)
+
         output_reader = asyncio.create_task(
             _read_bounded_stream(
                 process.stdout,
                 config.max_output_bytes,
                 latest_step_output,
-                on_output,
+                observe if tracker else on_output,
                 batch=isinstance(config, PreflightConfig), redactor=redactor,
             )
         )
@@ -577,6 +597,8 @@ async def execute_preflight_steps(
             if cleanup_pending:
                 await asyncio.gather(*cleanup_pending, return_exceptions=True)
                 await asyncio.sleep(0)
+            if tracker:
+                tracker.finish()
             output = _append_bounded_output(
                 output,
                 step_output.encode("utf-8"),
@@ -605,6 +627,8 @@ async def execute_preflight_steps(
             )
 
         step_output = output_reader.result()
+        if tracker:
+            tracker.finish()
         output = _append_bounded_output(
             output,
             step_output.encode("utf-8"),
@@ -648,7 +672,7 @@ def _ci_variables(ci: PreflightConfig) -> dict[str, str]:
 
 async def run_ci_pipeline(
     config: AppConfig, repository: RepositoryConfig, *, cwd: Path, environment: dict[str, str],
-    on_step_update: StepUpdateCallback, on_output: OutputCallback, performance: dict[str, str | float],
+    on_step_update: StepUpdateCallback, on_output: OutputCallback, performance: dict[str, Any],
     secrets: tuple[str, ...], cancel_check: CancelCheck | None = None, unlimited: bool = False,
     scope: tuple[int, str | None] | None = None,
 ) -> StepExecutionOutcome:
@@ -674,18 +698,46 @@ async def run_ci_pipeline(
 
         return bool(cancel_check and cancel_check()) or (deadline is not None and time.monotonic() >= deadline)
 
+    stages: list[dict[str, Any]] = []
+
     async def execute(preparing: bool) -> StepExecutionOutcome:
         """两个阶段共用总超时和连续的步骤编号。"""
 
         offset = 0 if preparing else len(ci.prepare_steps)
+        waiting: dict[int, float] = {}
+
+        def finish_wait(index: int) -> None:
+            """按命令累计排队时间，含并行分支重叠的部分。"""
+
+            if index in waiting:
+                elapsed = time.monotonic() - waiting.pop(index)
+                performance["queue_seconds"] = performance.get("queue_seconds", 0.0) + elapsed
 
         async def record(update: PreflightStepUpdate) -> bool | None:
             """以全局编号回写步骤，保护可能含敏感值的启动错误。"""
 
-            return await on_step_update(replace(
-                update, step_index=offset + update.step_index,
+            index = offset + update.step_index
+            limit = None
+            if update.status == "running":
+                limit, reason = await asyncio.to_thread(
+                    command_capacity, config.runtime.ci_shared_host, config.runtime.ci_step_concurrency_limit,
+                )
+                # 采样期间也可能到达总超时或收到取消请求，让执行器先结算状态。
+                if interrupted():
+                    return False
+                if limit is not None:
+                    performance.update(command_limit=limit, limit_reason=reason)
+            accepted = await on_step_update(replace(
+                update, step_index=index, concurrency_limit=limit,
                 error=redactor.text(update.error) if update.error else None,
             ))
+            if update.status == "running" and accepted is False:
+                if index not in waiting:
+                    waiting[index] = time.monotonic()
+                    await on_output(f"\n[CI 调度] 步骤 {index + 1} 等待全局名额（{reason}，上限 {limit}）。\n")
+            else:
+                finish_wait(index)
+            return accepted
 
         remaining = ci.timeout_seconds if deadline is None else deadline - time.monotonic()
         phase = ci.model_copy(update={
@@ -698,27 +750,62 @@ async def run_ci_pipeline(
             outcome = await execute_preflight_steps(
                 phase, cwd=cwd, environment=environment, on_step_update=record, on_output=on_output,
                 cancel_check=cancel_check, unlimited=unlimited, cancellation_message=message, redactor=redactor,
+                script_stages=stages,
             )
             return replace(outcome, error=redactor.text(outcome.error) if outcome.error else None)
         finally:
+            for index in list(waiting):
+                finish_wait(index)
+            if stages:
+                # 取消期间未结束的标题没有可靠耗时，不能作为已完成的阶段发送给前端。
+                performance["script_stages"] = [stage for stage in stages if "seconds" in stage]
             performance["prepare_seconds" if preparing else "check_seconds"] = time.monotonic() - start
 
-    if ci.snapshot_enabled:
+    async def restore(*, runtime: bool) -> tuple[CISnapshot | None, bool]:
+        """依赖和工具在各自阶段恢复，归档损坏时保留计划供成功后重建。"""
+
+        key = "runtime_cache" if runtime else "snapshot"
+        label = "运行环境缓存" if runtime else "依赖快照"
+        start = time.monotonic()
+        plan = None
+        try:
+            plan = await asyncio.to_thread(
+                CISnapshot.plan, config, repository, cwd, environment, variables, scope, interrupted,
+                runtime=runtime,
+            )
+            restored = await asyncio.to_thread(plan.restore, environment, interrupted)
+            performance[key] = "hit" if restored else "miss"
+            return plan, restored
+        except WorkspaceSnapshotCancelled:
+            performance[key] = "interrupted"
+            return None, False
+        except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+            performance[key] = "fallback"
+            reason = str(exc) if isinstance(exc, WorkspaceSnapshotError) else "快照不可用"
+            await on_output(f"\n[{label}] {redactor.text(reason)}，继续正常执行。\n")
+            return plan, False
+        finally:
+            performance["runtime_restore_seconds" if runtime else "restore_seconds"] = time.monotonic() - start
+
+    async def save(plan: CISnapshot, *, runtime: bool) -> None:
+        """缓存失败不能改变已经完成的检查结论。"""
+
+        key = "runtime_cache" if runtime else "snapshot"
+        label = "运行环境缓存" if runtime else "依赖快照"
         start = time.monotonic()
         try:
-            snapshot = await asyncio.to_thread(
-                CISnapshot.plan, config, repository, cwd, environment, variables, scope, interrupted,
-            )
-            hit = await asyncio.to_thread(snapshot.restore, environment, interrupted)
-            performance["snapshot"] = "hit" if hit else "miss"
+            await asyncio.to_thread(plan.save, environment, interrupted)
+            await on_output(f"\n[{label}] 已保存。\n")
         except WorkspaceSnapshotCancelled:
-            performance["snapshot"] = "interrupted"
-        except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
-            performance["snapshot"] = "fallback"
-            reason = str(exc) if isinstance(exc, WorkspaceSnapshotError) else "快照不可用"
-            await on_output(f"\n[依赖快照] {redactor.text(reason)}，重新执行准备步骤。\n")
+            performance[key] = "interrupted"
+        except (OSError, ValueError, RuntimeError, tarfile.TarError):
+            performance[key] = "save_failed"
+            await on_output(f"\n[{label}] 保存失败，本次结果不受影响。\n")
         finally:
-            performance["restore_seconds"] = time.monotonic() - start
+            performance["runtime_save_seconds" if runtime else "save_seconds"] = time.monotonic() - start
+
+    if ci.snapshot_enabled:
+        snapshot, hit = await restore(runtime=False)
     if hit:
         await on_output("\n[依赖快照] 已命中，跳过准备步骤，继续执行全部检查。\n")
         for index in range(len(ci.prepare_steps)):
@@ -729,19 +816,20 @@ async def run_ci_pipeline(
             return prepared
         output = prepared.output
         if snapshot is not None and not interrupted():
-            start = time.monotonic()
-            try:
-                await asyncio.to_thread(snapshot.save, environment, interrupted)
-                await on_output("\n[依赖快照] 已保存本次依赖。\n")
-            except WorkspaceSnapshotCancelled:
-                performance["snapshot"] = "interrupted"
-            except (OSError, ValueError, RuntimeError, tarfile.TarError):
-                # 缓存不可写不能改变当前工作区已准备成功的结论。
-                performance["snapshot"] = "save_failed"
-                await on_output("\n[依赖快照] 保存失败，继续执行检查。\n")
-            finally:
-                performance["save_seconds"] = time.monotonic() - start
+            await save(snapshot, runtime=False)
+
+    # 工具缓存命中不跳过任何正式检查。只有成功完成整条流水线才允许首次写入。
+    runtime_plan = None
+    if ci.cache_enabled and ci.runtime_cache_paths and not interrupted():
+        runtime_plan, restored = await restore(runtime=True)
+        if restored:
+            await on_output("\n[运行环境缓存] 已命中，继续执行全部检查。\n")
+            runtime_plan = None
     checked = await execute(False)
+    if runtime_plan and checked.status == "success" and not interrupted():
+        await save(runtime_plan, runtime=True)
+        if cancel_check and cancel_check():
+            checked = replace(checked, status="cancelled", error=message)
     return replace(checked, output=_append_bounded_output(output, checked.output.encode(), ci.max_output_bytes))
 
 
@@ -762,6 +850,8 @@ def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> s
     extra = repository.preflight.model_dump(exclude_defaults=True, include={
         "prepare_steps", "snapshot_enabled", "snapshot_paths", "snapshot_inputs", "environment",
     })
+    if repository.preflight.cache_enabled and repository.preflight.runtime_cache_paths:
+        extra["runtime_cache"] = [repository.preflight.runtime_cache_paths, repository.preflight.runtime_cache_inputs]
     if repository.preflight.parallel_enabled:
         extra["parallel"] = {
             "max_parallel_steps": repository.preflight.max_parallel_steps,
@@ -1485,7 +1575,7 @@ class PreflightExecutor:
         disk_full_output = False
         output_tail = ""
         started = time.monotonic()
-        performance: dict[str, str | float] = {}
+        performance: dict[str, Any] = {}
         monitor = asyncio.create_task(monitor_head()) if watch_head else None
         try:
             if superseded.is_set():
@@ -1523,10 +1613,8 @@ class PreflightExecutor:
                     status=update.status,
                     timeout_seconds=update.timeout_seconds,
                     exit_code=update.exit_code,
-                    concurrency_limit=self.config.runtime.ci_step_concurrency_limit,
-                    performance=performance if update.status == "running" and update.step_index in (
-                        0, len(repository.preflight.prepare_steps),
-                    ) else None,
+                    concurrency_limit=update.concurrency_limit,
+                    performance=performance.copy() if update.status == "running" else None,
                     error=update.error,
                 )
 

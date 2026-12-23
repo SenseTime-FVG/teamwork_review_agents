@@ -1255,6 +1255,13 @@ tbody tr:last-child td { border-bottom: 0; }
   .ci-options .env-row { grid-template-columns: minmax(110px, 1fr) minmax(110px, 140px) minmax(120px, 1.4fr) auto auto 31px; }
 }
 /* 运行详情只显示实际执行过的阶段。 */
+/* 标题较长或抽屉较窄时，保留右侧时长并允许脚本名称换行。 */
+.ci-cache-summary { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.ci-script-stages { margin: 10px 0 0; }
+.ci-script-stages div { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 9px 0; }
+.ci-script-stages dt { overflow-wrap: anywhere; color: var(--bright); font-size: 12px; }
+.ci-script-stages dt small { display: block; color: var(--muted); margin-bottom: 3px; }
+.ci-script-stages dd { flex: none; margin: 0; font: 600 12px var(--mono); }
 .ci-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 14px; margin: 12px 0 0; }
 .ci-times dt { color: var(--muted); font-size: 11px; }
 .ci-times dd { margin: 5px 0 0; color: var(--bright); font: 600 13px var(--mono); }

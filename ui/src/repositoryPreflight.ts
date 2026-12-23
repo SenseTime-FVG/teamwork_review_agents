@@ -31,6 +31,8 @@ export function preflightDefaults(value?: RepositoryPreflight): Required<Reposit
     snapshot_enabled: value?.snapshot_enabled ?? false,
     snapshot_paths: value?.snapshot_paths ?? [],
     snapshot_inputs: value?.snapshot_inputs ?? [],
+    runtime_cache_paths: value?.runtime_cache_paths ?? [],
+    runtime_cache_inputs: value?.runtime_cache_inputs ?? [],
     cancel_superseded: value?.cancel_superseded ?? false,
     environment: value?.environment ?? {},
   };

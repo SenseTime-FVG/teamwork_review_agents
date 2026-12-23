@@ -31,6 +31,10 @@ database:
 #   max_concurrent_agents: 5
 #   # 当前 Agent 调度执行额度；与全局上限取较小值。
 #   agent_concurrency_limit: 5
+#   # 共享主机按 CPU 和内存允许 1 或 2 条 CI 命令并行，不改变脚本内部的并行度。
+#   ci_shared_host: true
+#   # 可选的固定上限，设置为 1 后自动和手动 CI 命令共用一个名额。
+#   ci_step_concurrency_limit: null
 #   # 等待 MR/PR 或工作目录写锁的最长秒数。
 #   lock_timeout_seconds: 300
 #   # 写锁租约有效秒数；运行期间会自动续租。
@@ -319,6 +323,9 @@ web:
 #       enabled: true
 #       # 同一仓库的全部分支和 MR / PR 共享常用依赖下载缓存；工作区仍逐次隔离。
 #       cache_enabled: true
+#       # 可选，填写脚本自行安装的工具目录及版本输入文件，保持为空则不归档。
+#       runtime_cache_paths: []
+#       runtime_cache_inputs: []
 #       # 自动 MR / PR CI 失败时创建或更新同一条评论；后续通过后删除。
 #       # 成功结果和手动仓库 CI 不发布评论。
 #       publish_failure_comment: false
