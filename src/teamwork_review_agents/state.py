@@ -150,6 +150,17 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_event_inbox_change_request
                 ON event_inbox(repository_id, number, created_at DESC);
 
+                -- 将原始时间排序表达式和分页需要的字段放在同一索引，避免逐行读取大段事件正文。
+                CREATE INDEX IF NOT EXISTS idx_event_inbox_timeline
+                ON event_inbox(
+                    julianday(json_extract(payload, '$.occurred_at')) DESC,
+                    repository_id ASC, number DESC, created_at DESC, event_id DESC, status
+                );
+
+                -- 状态放在首列，选定仓库或跨仓库按编号筛选时都能在索引内计数。
+                CREATE INDEX IF NOT EXISTS idx_event_inbox_status_repository
+                ON event_inbox(status, repository_id, number);
+
                 CREATE INDEX IF NOT EXISTS idx_event_inbox_manual_batch
                 ON event_inbox(json_extract(payload, '$.batch_id'))
                 WHERE json_extract(payload, '$.origin') = 'manual';
@@ -4392,6 +4403,34 @@ class StateStore:
             "change_requests": change_requests,
         }
 
+    @staticmethod
+    def _event_list_filter(
+        status: str | Sequence[str] | None,
+        repository_id: str | None,
+        number: int | None,
+        event_id: str | None,
+    ) -> tuple[str, list[Any]]:
+        """分页和总数共用事件表条件，所有筛选值都通过参数绑定。"""
+
+        conditions: list[str] = []
+        parameters: list[Any] = []
+        statuses = [status] if isinstance(status, str) else list(status or ())
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            conditions.append(f"status IN ({placeholders})")
+            parameters.extend(statuses)
+        if repository_id:
+            conditions.append("repository_id = ?")
+            parameters.append(repository_id)
+        if number is not None:
+            conditions.append("number = ?")
+            parameters.append(number)
+        if event_id:
+            conditions.append("event_id = ?")
+            parameters.append(event_id)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where, parameters
+
     def list_events(
         self,
         limit: int | None = 50,
@@ -4420,30 +4459,27 @@ class StateStore:
         sort_expression = sort_expressions[sort_by]
         order_direction = normalized_direction.upper()
 
-        conditions: list[str] = []
-        parameters: list[Any] = []
-        statuses = [status] if isinstance(status, str) else list(status or ())
-        if statuses:
-            placeholders = ", ".join("?" for _ in statuses)
-            conditions.append(f"event_inbox.status IN ({placeholders})")
-            parameters.extend(statuses)
-        if repository_id:
-            conditions.append("event_inbox.repository_id = ?")
-            parameters.append(repository_id)
-        if number is not None:
-            conditions.append("event_inbox.number = ?")
-            parameters.append(number)
-        if event_id:
-            conditions.append("event_inbox.event_id = ?")
-            parameters.append(event_id)
-        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        limit_clause = ""
-        if limit is not None:
-            limit_clause = "LIMIT ? OFFSET ?"
-            parameters.extend((limit, max(0, offset)))
+        where, parameters = self._event_list_filter(status, repository_id, number, event_id)
+        # 精确定位沿用主键或 MR / PR 索引。宽范围筛选只扫时间索引，
+        # 防止 SQLite 选用单列状态索引后，回表解析所有命中事件的正文再排序。
+        index = "INDEXED BY idx_event_inbox_timeline"
+        if event_id or (repository_id and number is not None):
+            index = ""
+        # 内外排序保持一致，即使多个扫描事件时间相同或历史时间缺失也能稳定翻页。
+        order = f"""sort_value {order_direction} NULLS LAST,
+                    event_inbox.repository_id ASC, event_inbox.number DESC,
+                    event_inbox.created_at DESC, event_inbox.event_id DESC"""
+        parameters.extend((limit, max(0, offset)) if limit is not None else (-1, 0))
         with self.connect() as connection:
             rows = connection.execute(
                 f"""
+                WITH event_page AS (
+                    SELECT event_id, {sort_expression} AS sort_value
+                    FROM event_inbox {index}
+                    {where}
+                    ORDER BY {order}
+                    LIMIT ? OFFSET ?
+                )
                 SELECT event_inbox.event_id, event_inbox.event_type,
                        event_inbox.repository_id, event_inbox.number,
                        event_inbox.status, event_inbox.attempts,
@@ -4497,7 +4533,8 @@ class StateStore:
                            AS agent_timed_out_count,
                        COALESCE(dispatch_stats.agent_cancelled_count, 0)
                            AS agent_cancelled_count
-                FROM event_inbox
+                FROM event_page
+                JOIN event_inbox ON event_inbox.event_id = event_page.event_id
                 LEFT JOIN (
                     SELECT dispatch.event_id,
                            COUNT(DISTINCT dispatch.idempotency_key)
@@ -4532,6 +4569,8 @@ class StateStore:
                         ON root_run.idempotency_key = dispatch.idempotency_key
                     LEFT JOIN agent_runs AS family
                         ON family.root_run_id = root_run.run_id
+                    -- 只汇总当页事件，保留同一事件的全部根任务和子任务。
+                    WHERE dispatch.event_id IN (SELECT event_id FROM event_page)
                     GROUP BY dispatch.event_id
                 ) AS dispatch_stats
                     ON dispatch_stats.event_id = event_inbox.event_id
@@ -4545,14 +4584,7 @@ class StateStore:
                     )
                 LEFT JOIN preflight_runs AS preflight
                     ON preflight.run_id = preflight_link.run_id
-                {where}
-                ORDER BY CASE WHEN {sort_expression} IS NULL THEN 1 ELSE 0 END ASC,
-                         {sort_expression} {order_direction},
-                         event_inbox.repository_id ASC,
-                         event_inbox.number DESC,
-                         event_inbox.created_at DESC,
-                         event_inbox.event_id DESC
-                {limit_clause}
+                ORDER BY {order}
                 """,
                 parameters,
             ).fetchall()
@@ -4573,23 +4605,7 @@ class StateStore:
     ) -> int:
         """返回与事件列表筛选条件一致的记录总数。"""
 
-        conditions: list[str] = []
-        parameters: list[Any] = []
-        statuses = [status] if isinstance(status, str) else list(status or ())
-        if statuses:
-            placeholders = ", ".join("?" for _ in statuses)
-            conditions.append(f"status IN ({placeholders})")
-            parameters.extend(statuses)
-        if repository_id:
-            conditions.append("repository_id = ?")
-            parameters.append(repository_id)
-        if number is not None:
-            conditions.append("number = ?")
-            parameters.append(number)
-        if event_id:
-            conditions.append("event_id = ?")
-            parameters.append(event_id)
-        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        where, parameters = self._event_list_filter(status, repository_id, number, event_id)
         with self.connect() as connection:
             row = connection.execute(
                 f"SELECT COUNT(*) AS count FROM event_inbox {where}",

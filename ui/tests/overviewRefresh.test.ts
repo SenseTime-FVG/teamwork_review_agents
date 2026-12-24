@@ -59,6 +59,35 @@ test("重复点击和多次轮询共用请求，不让慢响应饥饿或提前�
   assert.equal(calls, 2);
 });
 
+test("只取消旧范围请求，同条件轮询继续复用，迟到的取消不影响当前结果", async () => {
+  const signals: AbortSignal[] = [];
+  const current = deferred<string>();
+  const results: string[] = [];
+  const states: OverviewRefreshState[] = [];
+  const refresher = createOverviewRefresher((path, signal) => {
+    signals.push(signal);
+    if (path === "/new") return current.promise;
+    // 模拟 fetch 的取消错误，验证它不会显示在新条件的界面上。
+    return new Promise<string>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }, result => results.push(result), state => states.push(state));
+  const old = refresher.refresh("/old");
+  await Promise.resolve();
+  assert.equal(old, refresher.refresh("/old", true));
+  assert.equal(signals[0].aborted, false);
+  const next = refresher.refresh("/new", true);
+  assert.equal(signals[0].aborted, true);
+  await old;
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+  assert.equal(next, refresher.refresh("/new"));
+  current.resolve("新条件");
+  await next;
+  assert.deepEqual(results, ["新条件"]);
+  assert.ok(states.every(state => !state.error && !state.disconnected));
+});
+
 test("两张表和统计独立，局部失败不会回滚已成功列表或一直锁住顶部按钮", async () => {
   const eventRequest = deferred<string[]>();
   const changeRequest = deferred<string[]>();
@@ -264,7 +293,13 @@ test("三个刷新入口分工明确，保留轮询且不接入配置加载、�
   assert.doesNotMatch(resources, /setDocument|setSavedDocument|setEditing|setSelected|location/);
   assert.match(app, /onRefreshChangeRequests=\{\(\) => \{ void refreshChangeRequests\(true\); \}\}/);
   assert.match(app, /onRefreshEvents=\{\(\) => \{ void refreshEvents\(true\); \}\}/);
-  assert.match(app, /window.setInterval\(\(\) => \{ void refreshOverviewData\(\); \}, 3000\)/);
+  // 仅对应数据源的回调依赖变化时立即刷新，定时任务保持三秒一次。
+  assert.equal((resources.match(/cache: "no-store", signal/g) ?? []).length, 3);
+  for (const refresh of ["refreshOverviewStatus", "refreshChangeRequests", "refreshEvents"]) {
+    assert.ok(app.includes("useOverviewPolling(" + refresh + ");"));
+  }
+  assert.match(app, /function useOverviewPolling[\s\S]*?void refresh\(\);[\s\S]*?window.setInterval\(\(\) => \{ void refresh\(\); \}, 3000\)/);
+  assert.doesNotMatch(app, /void refreshOverviewData\(\);/);
   // 统计未加载或加载失败时，两张表和各自重试入口仍然展示。
   assert.ok(overview.indexOf("<section className=\"section-card\">", overview.indexOf("!overviewStatus")) > overview.indexOf("\n      )}", overview.indexOf("!overviewStatus")));
   assert.match(overview, /MR \/ PR 刷新失败：[\s\S]*当前保留上次列表/);

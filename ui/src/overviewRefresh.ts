@@ -21,13 +21,14 @@ export function visibleRefresh(state: OverviewRefreshState, reconnect: OverviewR
 }
 
 export function createOverviewRefresher<T>(
-  load: (path: string) => Promise<T>,
+  load: (path: string, signal: AbortSignal) => Promise<T>,
   accept: (result: T) => void,
   publish: (state: OverviewRefreshState) => void,
 ) {
   let scope: string | undefined;
   let generation = 0;
   let pending: Promise<void> | null = null;
+  let controller: AbortController | null = null;
   let state: OverviewRefreshState = { busy: false, error: "" };
 
   const update = (next: OverviewRefreshState) => {
@@ -35,8 +36,10 @@ export function createOverviewRefresher<T>(
     publish(next);
   };
   const invalidate = () => {
-    // 筛选或分页改变时立即隔离旧响应，包括迟到的错误及按钮收尾。
+    // 先隔离迟到的响应和错误，再取消旧请求，释放浏览器连接。
     generation++;
+    controller?.abort();
+    controller = null;
     scope = undefined;
     pending = null;
     update({ busy: false, error: "" });
@@ -52,7 +55,10 @@ export function createOverviewRefresher<T>(
       if (manual) update({ ...state, busy: true, error: "" });
       if (pending) return pending;
       const request = ++generation;
-      pending = Promise.resolve().then(() => load(path)).then((result) => {
+      controller = new AbortController();
+      // 捕获本次请求的信号，避免同一轮连续切换时误用下一次的控制器。
+      const { signal } = controller;
+      pending = Promise.resolve().then(() => load(path, signal)).then((result) => {
         if (generation !== request) return;
         accept(result);
         update({ busy: state.busy, error: "" });
@@ -66,6 +72,7 @@ export function createOverviewRefresher<T>(
         });
       }).finally(() => {
         if (generation !== request) return;
+        controller = null;
         pending = null;
         update({ ...state, busy: false });
       });
