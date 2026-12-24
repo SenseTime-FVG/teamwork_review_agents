@@ -108,7 +108,7 @@ class ManagedCommentService:
 
         visited = {event.id}
         while (source_id := event.source_event_id) and source_id not in visited:
-            source = self.store.load_event(source_id)
+            source = self.store.load_event_context(source_id)
             if source is None:
                 return source_id
             if (

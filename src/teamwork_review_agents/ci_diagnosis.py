@@ -55,7 +55,7 @@ async def diagnose_ci_failure(
         return False
 
     # 复用 CI 时仍按原始记录绑定源码，不受后续 MR 分支移动影响。
-    original = await asyncio.to_thread(store.load_event, run["event_id"]) if run["event_id"] else None
+    original = await asyncio.to_thread(store.load_event_context, run["event_id"]) if run["event_id"] else None
     await _run_diagnosis(config, store, executor, original or event, run, attempt=1)
     return True
 
@@ -183,7 +183,7 @@ class DiagnosisRetryManager:
             raise ValueError("仓库已关闭 CI 失败诊断")
         if settings.failure_diagnosis_agent not in config.agents:
             raise ValueError("当前指定的诊断 Agent 不存在，请先更新仓库配置")
-        event = await asyncio.to_thread(store.load_event, run["event_id"]) if run["event_id"] else None
+        event = await asyncio.to_thread(store.load_event_context, run["event_id"]) if run["event_id"] else None
         if not event or event.repository_id != repository.id or event.number != run["number"]:
             raise ValueError("缺少匹配的原始 CI 事件，无法重新诊断")
         executor = AgentExecutor(config, store)

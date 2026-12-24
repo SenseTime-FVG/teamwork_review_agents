@@ -23,6 +23,7 @@ from .workspace_snapshot import SNAPSHOT_DIRECTORY_NAME
 
 REPOSITORY_TABLES = (
     "event_inbox",
+    "event_receipts",
     "provider_activity_cursors",
     "agent_runs",
     "preflight_runs",
@@ -259,21 +260,23 @@ def migrate_repository_state(
                 row["snapshot_key"],
             ),
         )
-    for row in connection.execute(
-        "SELECT event_id, payload FROM event_inbox WHERE repository_id=?", (old.id,)
-    ).fetchall():
-        payload = json.loads(row["payload"])
-        payload["repository_id"] = new.id
-        for field in ("old", "new", "current"):
-            if (
-                isinstance(payload.get(field), dict)
-                and payload[field].get("repository_id") == old.id
-            ):
-                payload[field]["repository_id"] = new.id
-        connection.execute(
-            "UPDATE event_inbox SET payload=? WHERE event_id=?",
-            (json.dumps(payload, ensure_ascii=False), row["event_id"]),
-        )
+    # 已清理事件的重放候选和诊断上下文也必须切换到新仓库标识。
+    for table in ("event_inbox", "event_receipts"):
+        for row in connection.execute(
+            f"SELECT event_id, payload FROM {table} WHERE repository_id=? AND payload IS NOT NULL", (old.id,)
+        ).fetchall():
+            payload = json.loads(row["payload"])
+            payload["repository_id"] = new.id
+            for field in ("old", "new", "current"):
+                if (
+                    isinstance(payload.get(field), dict)
+                    and payload[field].get("repository_id") == old.id
+                ):
+                    payload[field]["repository_id"] = new.id
+            connection.execute(
+                f"UPDATE {table} SET payload=? WHERE event_id=?",
+                (json.dumps(payload, ensure_ascii=False), row["event_id"]),
+            )
     for table in REPOSITORY_TABLES:
         connection.execute(
             f"UPDATE {table} SET repository_id=? WHERE repository_id=?",

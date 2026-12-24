@@ -14,6 +14,7 @@ from typing import Any, Iterable, Iterator, Sequence
 
 from .agent_performance import agent_performance
 from .ci_analysis import analyze_test_timings, config_change_reason
+from .event_retention import latest_detected_row, prune_event_history
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
 from .models import (
     AgentResult,
@@ -160,6 +161,23 @@ class StateStore:
                 -- 状态放在首列，选定仓库或跨仓库按编号筛选时都能在索引内计数。
                 CREATE INDEX IF NOT EXISTS idx_event_inbox_status_repository
                 ON event_inbox(status, repository_id, number);
+
+                -- 已过期的历史正文不再对外可见，仅保存幂等凭据和必要的精简上下文。
+                CREATE TABLE IF NOT EXISTS event_receipts (
+                    event_id TEXT PRIMARY KEY,
+                    repository_id TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    position INTEGER NOT NULL,
+                    replay INTEGER NOT NULL DEFAULT 0,
+                    keep_context INTEGER NOT NULL DEFAULT 0,
+                    payload TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_event_receipts_type
+                ON event_receipts(repository_id, number, event_type);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_event_receipts_replay
+                ON event_receipts(repository_id, number) WHERE replay=1;
 
                 CREATE INDEX IF NOT EXISTS idx_event_inbox_manual_batch
                 ON event_inbox(json_extract(payload, '$.batch_id'))
@@ -588,6 +606,17 @@ class StateStore:
                 # 历史记录默认仍可重试；迁移不改变旧任务的调度语义。
                 self._ensure_column(connection, table, "retryable", "INTEGER NOT NULL DEFAULT 1")
                 self._ensure_column(connection, table, "error_code", "TEXT")
+            # 旧库补齐 retryable 列后再建立索引，日常清理无需扫描事件和运行正文。
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_event_retention
+                ON event_inbox(updated_at, created_at, event_id, status, attempts, retryable, repository_id, number)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_runs_event_status ON agent_runs(event_id, status, root_run_id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_preflight_status_event ON preflight_runs(status, event_id, run_id)
+            """)
             cancel_source_added = self._ensure_column(
                 connection,
                 "agent_runs",
@@ -1095,7 +1124,8 @@ class StateStore:
                 INSERT OR IGNORE INTO event_inbox (
                     event_id, event_type, repository_id, number, payload,
                     status, attempts, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                ) SELECT ?, ?, ?, ?, ?, 'pending', 0, ?, ?
+                  WHERE NOT EXISTS (SELECT 1 FROM event_receipts WHERE event_id = ?)
                 """,
                 (
                     event.id,
@@ -1105,6 +1135,7 @@ class StateStore:
                     payload,
                     now,
                     now,
+                    event.id,
                 ),
             )
             inserted += cursor.rowcount
@@ -1214,6 +1245,19 @@ class StateStore:
             return None
         return ChangeEvent.model_validate_json(row["payload"])
 
+    def load_event_context(self, event_id: str) -> ChangeEvent | None:
+        """仅供 CI 诊断和审批链读取过期上下文，历史重放接口仍只读活动表。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT payload FROM event_inbox WHERE event_id = :id
+                   UNION ALL
+                   SELECT payload FROM event_receipts WHERE event_id = :id AND payload IS NOT NULL
+                   LIMIT 1""",
+                {"id": event_id},
+            ).fetchone()
+        return ChangeEvent.model_validate_json(row["payload"]) if row else None
+
     def has_event_type(
         self,
         repository_id: str,
@@ -1226,7 +1270,9 @@ class StateStore:
             row = connection.execute(
                 """
                 SELECT 1 FROM event_inbox
-                WHERE repository_id = ? AND number = ? AND event_type = ?
+                WHERE repository_id = ?1 AND number = ?2 AND event_type = ?3
+                UNION ALL SELECT 1 FROM event_receipts
+                WHERE repository_id = ?1 AND number = ?2 AND event_type = ?3
                 LIMIT 1
                 """,
                 (repository_id, number, event_type),
@@ -1236,28 +1282,9 @@ class StateStore:
     def load_latest_detected_event(self, snapshot: ChangeRequestSnapshot) -> ChangeEvent | None:
         """只选当前源版本的真实扫描事件，不把手动重放再次当成检测结果。"""
 
-        generation = self.source_generation(snapshot.repository_id, snapshot.number)
         with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT payload FROM event_inbox
-                WHERE repository_id = ? AND number = ?
-                  AND json_extract(payload, '$.provider') = ?
-                  AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
-                  AND COALESCE(json_extract(payload, '$.source_generation'), 1) = ?
-                  AND COALESCE(json_extract(payload, '$.current.head_sha'), json_extract(payload, '$.new.head_sha')) = ?
-                  AND COALESCE(json_extract(payload, '$.current.state'), json_extract(payload, '$.new.state')) = ?
-                  AND COALESCE(json_extract(payload, '$.current.target_head_sha'), json_extract(payload, '$.new.target_head_sha'), '') = ?
-                ORDER BY julianday(json_extract(payload, '$.occurred_at')) DESC,
-                         created_at DESC,
-                         CASE WHEN event_type = 'change_request.updated' THEN 1 ELSE 0 END,
-                         rowid DESC
-                LIMIT 1
-                """,
-                (snapshot.repository_id, snapshot.number, snapshot.provider,
-                 generation or 1, snapshot.head_sha, snapshot.state, snapshot.target_head_sha),
-            ).fetchone()
-        return ChangeEvent.model_validate_json(row["payload"]) if row is not None else None
+            row = latest_detected_row(connection, snapshot)
+        return ChangeEvent.model_validate_json(row["payload"]) if row else None
 
     def list_snapshots(
         self,
@@ -1323,6 +1350,11 @@ class StateStore:
                            WHERE event.repository_id = json_extract(snapshots.payload, '$.repository_id')
                              AND event.number = json_extract(snapshots.payload, '$.number')
                              AND event.event_type = 'change_request.discovered'
+                           UNION ALL
+                           SELECT 1 FROM event_receipts receipt
+                           WHERE receipt.repository_id = json_extract(snapshots.payload, '$.repository_id')
+                             AND receipt.number = json_extract(snapshots.payload, '$.number')
+                             AND receipt.event_type = 'change_request.discovered'
                        ) AS discovered_event_emitted
                 FROM snapshots
                 LEFT JOIN provider_activity_cursors AS activity
@@ -4821,7 +4853,7 @@ class StateStore:
                        json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
                        json_extract(preflight.performance, '$.queue_only_seconds') AS queue_only_seconds,
                        json_extract(preflight.performance, '$.queue_started_at') AS queue_started_at,
-                       event.event_type,
+                       COALESCE(event.event_type, receipt.event_type) AS event_type,
                        json_extract(snapshot.payload, '$.title')
                            AS change_request_title,
                        json_extract(snapshot.payload, '$.web_url')
@@ -4833,6 +4865,7 @@ class StateStore:
                 FROM preflight_runs AS preflight
                 LEFT JOIN event_inbox AS event
                     ON event.event_id = preflight.event_id
+                LEFT JOIN event_receipts AS receipt ON receipt.event_id = preflight.event_id
                 LEFT JOIN snapshots AS snapshot
                     ON snapshot.snapshot_key = (
                         preflight.repository_id || ':' || preflight.number
@@ -4873,7 +4906,7 @@ class StateStore:
                        preflight.source_generation, preflight.remote_status_target,
                        preflight.status_published, preflight.started_at,
                        preflight.finished_at,
-                       event.event_type,
+                       COALESCE(event.event_type, receipt.event_type) AS event_type,
                        json_extract(snapshot.payload, '$.title')
                            AS change_request_title,
                        json_extract(snapshot.payload, '$.web_url')
@@ -4881,6 +4914,7 @@ class StateStore:
                 FROM preflight_runs AS preflight
                 LEFT JOIN event_inbox AS event
                     ON event.event_id = preflight.event_id
+                LEFT JOIN event_receipts AS receipt ON receipt.event_id = preflight.event_id
                 LEFT JOIN snapshots AS snapshot
                     ON snapshot.snapshot_key = (
                         preflight.repository_id || ':' || preflight.number
@@ -5063,40 +5097,13 @@ class StateStore:
             )
         return run_cursor.rowcount + preflight_cursor.rowcount
 
-    def prune_terminal_target_events(
-        self,
-        older_than: float,
-        *,
-        max_attempts: int,
+    def prune_events(
+        self, *, older_than: float, unmatched_older_than: float, max_events: int, max_attempts: int,
     ) -> int:
-        """删除过期终态目标事件，活动事件及其手动批次的去重依据继续保留。"""
+        """按独立保留期和全局上限清理终态事件，保留调度与重放依据。"""
 
         with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                DELETE FROM event_inbox
-                WHERE event_type = ?
-                  AND (
-                      status IN ('completed', 'unmatched', 'cancelled')
-                      OR (status = 'failed' AND (attempts >= ? OR retryable = 0))
-                  )
-                  AND updated_at < ?
-                  AND NOT (
-                      COALESCE(json_extract(payload, '$.origin'), '') = 'manual'
-                      AND COALESCE(json_extract(payload, '$.batch_id'), '') != ''
-                      AND EXISTS (
-                          SELECT 1 FROM event_inbox AS member
-                          WHERE json_extract(member.payload, '$.origin') = 'manual'
-                            AND json_extract(member.payload, '$.batch_id') =
-                                json_extract(event_inbox.payload, '$.batch_id')
-                            AND (
-                                member.status IN ('pending', 'processing', 'triggered', 'waiting_for_space')
-                                OR (member.status = 'failed' AND member.attempts < ?
-                                    AND member.retryable = 1)
-                            )
-                      )
-                  )
-                """,
-                (TARGET_COMMITS_CHANGED_EVENT, max_attempts, older_than, max_attempts),
+            return prune_event_history(
+                connection, older_than=older_than, unmatched_older_than=unmatched_older_than,
+                max_events=max_events, max_attempts=max_attempts,
             )
-        return cursor.rowcount
