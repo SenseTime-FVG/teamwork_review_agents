@@ -47,6 +47,7 @@ import {
 } from "./eventStatusPresentation";
 import { overviewQuery, overviewRepositoryOptions, overviewStatusPath, toggleOverviewSort } from "./overviewScope";
 import type { OverviewFilter, OverviewSortField } from "./overviewScope";
+import { readOverviewFilter, readOverviewScope, saveOverviewFilter, saveOverviewScope, type OverviewList } from "./overviewPreferences";
 import { createOverviewRefresher, reconnectState, RESTART_TIMEOUT_MS, visibleRefresh } from "./overviewRefresh";
 import { createSingleFlight } from "./singleFlight";
 import { runtimeHealth } from "./runtimeHealth";
@@ -229,6 +230,19 @@ const CHANGE_REQUEST_STATUS_OPTIONS = [
   { value: "closed", label: "已关闭" },
   { value: "merged", label: "已合并" },
 ];
+
+// 首次查询前恢复菜单原值，在版本更新可能触发整页重载之前保存当前筛选。
+function useOverviewFilter(list: OverviewList) {
+  const [filter, setFilter] = useState(() => {
+    if (list === "change-requests") {
+      return readOverviewFilter(list, DEFAULT_CHANGE_REQUEST_FILTER, CHANGE_REQUEST_STATUS_OPTIONS);
+    }
+    const saved = readOverviewFilter(list, DEFAULT_EVENT_FILTER, EVENT_STATUS_FILTER_OPTIONS);
+    return { ...saved, statuses: selectEventStatuses([], saved.statuses) };
+  });
+  useLayoutEffect(() => saveOverviewFilter(list, filter), [list, filter]);
+  return [filter, setFilter] as const;
+}
 
 let bodyScrollLockCount = 0;
 let bodyScrollOriginalOverflow: string | null = null;
@@ -10729,7 +10743,10 @@ export default function App() {
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [savedDocument, setSavedDocument] = useState<ConfigDocument | null>(null);
   const [status, setStatus] = useState<RuntimeStatus>(EMPTY_STATUS);
-  const [overviewRepositoryId, setOverviewRepositoryId] = usePageLocation<string>("scope", "");
+  // 自动更新优先用当前标签页的导航位置，普通刷新和重新打开采用浏览器记住的范围。
+  const [savedScope] = useState(readOverviewScope);
+  const [overviewRepositoryId, setOverviewRepositoryId] = usePageLocation<string>("scope", savedScope);
+  useLayoutEffect(() => saveOverviewScope(overviewRepositoryId), [overviewRepositoryId]);
   const [overviewStatus, setOverviewStatus] = useState<RuntimeStatus | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [preflightRuns, setPreflightRuns] = useState<PreflightRunSummary[]>([]);
@@ -10739,12 +10756,8 @@ export default function App() {
     EMPTY_OVERVIEW_PAGE,
   );
   const [eventPage, setEventPage] = useState<OverviewPage>(EMPTY_OVERVIEW_PAGE);
-  const [changeRequestFilter, setChangeRequestFilter] = useState<OverviewFilter>(
-    DEFAULT_CHANGE_REQUEST_FILTER,
-  );
-  const [eventFilter, setEventFilter] = useState<OverviewFilter>(
-    DEFAULT_EVENT_FILTER,
-  );
+  const [changeRequestFilter, setChangeRequestFilter] = useOverviewFilter("change-requests");
+  const [eventFilter, setEventFilter] = useOverviewFilter("events");
   const [changeRequestRefresh, setChangeRequestRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
   const [eventRefresh, setEventRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
   const [statusRefresh, setStatusRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
@@ -11476,7 +11489,8 @@ export default function App() {
   }, [savedDocument, overviewRepositoryId, overviewRepositories, changeOverviewRepository]);
 
   useEffect(() => {
-    // 配置删除或改名后，局部仓库条件也及时回到全部，避免隐形的失效筛选。
+    // 首次加载前仓库选项暂为空，只有已保存配置能确认某个仓库确实被删除或改名。
+    if (!savedDocument) return;
     const ids = new Set(overviewRepositories.map((item) => item.id));
     if (changeRequestFilter.repositoryId && !ids.has(changeRequestFilter.repositoryId)) {
       changeRequestRefresher.invalidate();
@@ -11488,7 +11502,7 @@ export default function App() {
       cancelEventSelection();
       setEventFilter((current) => ({ ...current, repositoryId: "", page: 1 }));
     }
-  }, [overviewRepositories, changeRequestFilter.repositoryId, eventFilter.repositoryId, changeRequestRefresher, eventRefresher]);
+  }, [savedDocument, overviewRepositories, changeRequestFilter.repositoryId, eventFilter.repositoryId, changeRequestRefresher, eventRefresher]);
 
   useEffect(() => {
     const enabledIds = new Set(enabledRepositories.map((repository) => repository.id));
