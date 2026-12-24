@@ -493,7 +493,11 @@ export type RuntimeStatus = {
   config_error?: string | null;
   last_started_at?: number | null;
   last_finished_at?: number | null;
-  last_summary?: Record<string, unknown> | null;
+  // 旧后台没有仓库级失败明细，仍按 last_error 展示。
+  last_summary?: (Record<string, unknown> & {
+    repositories?: number;
+    repository_failures?: Record<string, string>;
+  }) | null;
   last_error?: string | null;
   last_dispatch_started_at?: number | null;
   last_dispatch_finished_at?: number | null;

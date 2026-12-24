@@ -194,6 +194,7 @@ async def test_github_provider_auto_pages_and_honors_item_limit(snapshot_factory
         ],
         2: [
             {"number": 3, "updated_at": "2026-08-17T10:00:00Z"},
+            {"number": 4, "updated_at": "2026-08-17T09:00:00Z"},
         ],
     }
 
@@ -221,7 +222,8 @@ async def test_github_provider_auto_pages_and_honors_item_limit(snapshot_factory
         await provider.close()
 
     assert [snapshot.number for snapshot in snapshots] == [1, 2, 3]
-    assert [call["per_page"] for call in calls] == [2, 1]
+    # 第二页仍从第三条开始，只处理剩余的一条，缩成每页一条会重复读取第二条。
+    assert [(call["page"], call["per_page"]) for call in calls] == [(1, 2), (2, 2)]
     assert repository.project == "owner/demo"
 
 

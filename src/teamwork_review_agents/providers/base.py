@@ -7,6 +7,7 @@ import math
 import os
 from abc import ABC, abstractmethod
 from asyncio import sleep
+from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import BinaryIO, Literal
@@ -100,13 +101,17 @@ class BaseProvider(ABC):
     async def __aexit__(self, *_: object) -> None:
         await self.close()
 
-    async def _get_with_retry(self, path: str, **kwargs: object) -> httpx.Response:
+    async def _get_with_retry(
+        self, path: str, *, on_repeated_disconnect: Callable[[], None] | None = None, **kwargs: object,
+    ) -> httpx.Response:
         """完整读取响应后返回；短暂断流、超时和服务端繁忙时有限重试。"""
 
+        disconnects = 0
         for attempt in range(1, _GET_MAX_ATTEMPTS + 1):
             response = None
             try:
                 response = await self.client.get(path, **kwargs)
+                disconnects = 0
                 if (
                     response.status_code not in _GET_RETRY_STATUS_CODES
                     or attempt == _GET_MAX_ATTEMPTS
@@ -117,6 +122,10 @@ class BaseProvider(ABC):
                 if attempt == _GET_MAX_ATTEMPTS:
                     raise
                 reason = type(exc).__name__
+                # 只有连续读取断流才调整下一次请求，连接失败、超时、限流都沿用原参数。
+                disconnects = disconnects + 1 if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)) else 0
+                if disconnects == 2 and on_repeated_disconnect is not None:
+                    on_repeated_disconnect()
             delay = _get_retry_delay(attempt, response)
             if response is not None:
                 await response.aclose()

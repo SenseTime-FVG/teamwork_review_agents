@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import datetime
 from typing import Any, Literal
@@ -19,6 +20,8 @@ from ..models import (
     stable_hash,
 )
 from .base import BaseProvider, ProviderCommentTooLong, ProviderError, parse_datetime
+
+logger = logging.getLogger(__name__)
 
 
 class GitHubProvider(BaseProvider):
@@ -39,6 +42,8 @@ class GitHubProvider(BaseProvider):
     }
     TIMELINE_PAGE_SIZE = 100
     MAX_TIMELINE_PAGES_PER_SCAN = 100
+    # 列表响应体连续断流时降低单次传输量，仅影响当前仓库本轮分页。
+    REDUCED_PULL_PAGE_SIZE = 20
 
     def headers(self) -> dict[str, str]:
         return {
@@ -257,36 +262,47 @@ class GitHubProvider(BaseProvider):
     ) -> list[ChangeRequestSnapshot]:
         """自动分页读取最近更新的 PR，并在时间水位处提前停止。"""
 
-        pulls: list[dict[str, Any]] = []
-        page = 1
-        reached_watermark = False
-        while len(pulls) < self.scanner.max_items_per_repository:
-            remaining = self.scanner.max_items_per_repository - len(pulls)
-            page_size = min(self.scanner.api_page_size, remaining)
+        pulls: dict[int, dict[str, Any]] = {}
+        limit = self.scanner.max_items_per_repository
+        page_size = min(self.scanner.api_page_size, limit)
+        offset = 0
+        while offset < limit:
+            # GitHub 根据页号和每页数量共同计算起点，末页只截取结果，不再改变每页数量。
+            params = {
+                "state": "all", "sort": "updated", "direction": "desc",
+                "per_page": page_size, "page": offset // page_size + 1,
+            }
+
+            def reduce_page_size() -> None:
+                """从覆盖未读位置的小页继续，不能沿用原页号或向上舍入跳过 PR。"""
+
+                nonlocal page_size
+                if page_size <= self.REDUCED_PULL_PAGE_SIZE:
+                    return
+                logger.warning("仓库 %s 的 PR 列表连续断流，本轮每页从 %d 条降至 %d 条",
+                               repository.id, page_size, self.REDUCED_PULL_PAGE_SIZE)
+                page_size = self.REDUCED_PULL_PAGE_SIZE
+                params.update(per_page=page_size, page=offset // page_size + 1)
+
             payload = await self.get_json(
-                f"repos/{repository.project}/pulls",
-                params={
-                    "state": "all",
-                    "sort": "updated",
-                    "direction": "desc",
-                    "per_page": page_size,
-                    "page": page,
-                },
+                f"repos/{repository.project}/pulls", params=params, on_repeated_disconnect=reduce_page_size,
             )
             if not isinstance(payload, list):
                 raise ProviderError("GitHub Pull Request 列表返回格式异常")
+            reached_watermark = False
             for item in payload:
                 if not isinstance(item, dict):
                     continue
                 if updated_since and parse_datetime(item.get("updated_at")) < updated_since:
                     reached_watermark = True
                     break
-                pulls.append(item)
-                if len(pulls) >= self.scanner.max_items_per_repository:
+                # 例如前 50 条已读，20 条一页的第 3 页会包含已经处理过的第 41～50 条。
+                pulls.setdefault(int(item["number"]), item)
+                if len(pulls) >= limit:
                     break
-            if reached_watermark or len(payload) < page_size:
+            if reached_watermark or len(payload) < page_size or len(pulls) >= limit:
                 break
-            page += 1
+            offset = (offset // page_size + 1) * page_size
 
         semaphore = asyncio.Semaphore(8)
 
@@ -294,7 +310,7 @@ class GitHubProvider(BaseProvider):
             async with semaphore:
                 return await self._build_snapshot(repository, item)
 
-        return await asyncio.gather(*(guarded(item) for item in pulls))
+        return await asyncio.gather(*(guarded(item) for item in pulls.values()))
 
     @staticmethod
     def _timeline_item_id(item: dict[str, Any]) -> str:

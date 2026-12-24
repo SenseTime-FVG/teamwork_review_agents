@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -58,6 +59,8 @@ class CycleSummary:
     preflight_errors: int = 0
     agent_runs: int = 0
     scheduled_occurrences: int = 0
+    # 单仓异常同时保留在命令行的完整错误列表，管理后台按仓库单独提示。
+    repository_failures: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -563,7 +566,11 @@ class Orchestrator:
                     ) as provider:
                         await self._scan_repository(provider, repository, scan_batch_id, local)
                 except Exception as exc:
-                    local.errors.append(f"扫描仓库 {repository.id} 失败：{exc}")
+                    message = f"扫描仓库 {repository.id} 失败：{exc}"
+                    local.errors.append(message)
+                    # 数据库和本机存储故障可能影响其他仓库，不能降为仓库告警。
+                    if not isinstance(exc, (sqlite3.Error, OSError)):
+                        local.repository_failures[repository.id] = message
                 finally:
                     # 即使后续平台请求失败，已提交的事件也可以交给原有调度循环。
                     self._scan_barriers.pop(key).set()
@@ -583,6 +590,7 @@ class Orchestrator:
             summary.repositories += local.repositories
             summary.snapshots += local.snapshots
             summary.new_events += local.new_events
+            summary.repository_failures.update(local.repository_failures)
             summary.errors.extend(local.errors)
 
     async def _run_agent(
