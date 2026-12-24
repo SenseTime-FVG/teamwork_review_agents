@@ -25,6 +25,7 @@ from .models import (
     PreflightResult,
 )
 from .sqlite_diagnostics import log_sqlite_failure
+from . import run_retention
 
 
 CANCEL_SOURCE_ADMINISTRATOR = "administrator"
@@ -671,6 +672,7 @@ class StateStore:
             )
             if cancel_source_added:
                 self._recover_legacy_shutdown_cancellations(connection)
+            run_retention.initialize_run_retention(connection)
             self._migrate_managed_comment_state(connection)
 
     @staticmethod
@@ -2751,6 +2753,31 @@ class StateStore:
                 (new_key, old_key),
             )
 
+    def restore_preflight_result(self, key: str, event: ChangeEvent) -> PreflightResult | None:
+        """仅真实事件命中同一门禁键时恢复结论，并在同一事务中建立新引用。"""
+
+        with self.connect() as connection:
+            cursor = connection.execute("""
+                INSERT OR IGNORE INTO preflight_runs (
+                    run_id, idempotency_key, event_id, repository_id, number, head_sha,
+                    source_generation, config_revision, phase, status, failed_step, exit_code,
+                    started_at, finished_at, status_published, performance
+                )
+                SELECT run_id, idempotency_key, :event, repository_id, number, head_sha,
+                       source_generation, config_revision, 'finished', status, failed_step, exit_code,
+                       started_at, finished_at, status_published, '{"history_expired":true}'
+                FROM preflight_receipts
+                WHERE idempotency_key=:key AND repository_id=:repository AND number=:number AND head_sha=:head
+                  AND EXISTS (SELECT 1 FROM event_inbox WHERE event_id=:event)
+            """, {"key": key, "event": event.id, "repository": event.repository_id,
+                  "number": event.number, "head": event.current_snapshot.head_sha})
+            if cursor.rowcount:
+                run_id = connection.execute(
+                    "SELECT run_id FROM preflight_receipts WHERE idempotency_key=?", (key,),
+                ).fetchone()[0]
+                self._link_events_to_preflight(connection, (event.id,), run_id, reused=True, linked_at=time.time())
+        return self.load_preflight_result(key) if cursor.rowcount else None
+
     def load_preflight_result(self, idempotency_key: str) -> PreflightResult | None:
         """按幂等键读取当前 CI 结果。"""
 
@@ -2759,7 +2786,7 @@ class StateStore:
                 """
                 SELECT run_id, repository_id, number, head_sha, status,
                        source_generation, failed_step, exit_code, output, error,
-                       status_published, remote_status_target,
+                       status_published, remote_status_target, json_extract(performance,'$.history_expired') AS expired,
                        (SELECT payload FROM preflight_disk_waits WHERE run_id = preflight_runs.run_id) AS disk_wait
                 FROM preflight_runs WHERE idempotency_key = ?
                 """,
@@ -2777,6 +2804,7 @@ class StateStore:
             failed_step=row["failed_step"],
             exit_code=row["exit_code"],
             output=str(row["output"] or ""),
+            history_expired=bool(row["expired"]),
             error=row["error"],
             status_published=bool(row["status_published"]),
             disk_wait=json.loads(row["disk_wait"]) if row["disk_wait"] else None,
@@ -3865,25 +3893,20 @@ class StateStore:
 
         with self.connect() as connection:
             return bool(connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=? AND head_sha=? "
-                "AND status IN ('success','failure','error','timed_out','cancelled') AND finished_at < ?) "
-                "AND NOT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=? "
+                "SELECT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=?1 AND head_sha=?2 "
+                "AND status IN ('success','failure','error','timed_out','cancelled') AND finished_at < ?3 "
+                "UNION ALL SELECT 1 FROM preflight_checkout_history "
+                "WHERE repository_id=?1 AND head_sha=?2 AND finished_at < ?3) "
+                "AND NOT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=?1 "
                 "AND (status='running' OR finished_at IS NULL))",
-                (repository_id, head, cutoff, repository_id),
+                (repository_id, head, cutoff),
             ).fetchone()[0])
 
     def trim_expired_event_copies(self, older_than: float) -> int:
-        """小批释放过期日志的事件副本，任务详情、结论和去重信息始终保留。"""
+        """分批释放已结束 Agent 的过期消息副本。"""
 
         with self.connect() as connection:
-            cursor = connection.execute(
-                "UPDATE agent_runs SET events=NULL WHERE run_id IN ("
-                "SELECT run_id FROM agent_runs WHERE finished_at < ? "
-                "AND status IN ('completed','failed','cancelled','timed_out') "
-                "AND events IS NOT NULL LIMIT 100)",
-                (older_than,),
-            )
-            count = cursor.rowcount
+            count = run_retention.trim_expired_copies(connection, older_than, ci=False)
         # 对已支持增量回收的库限制单批耗时，大库的剩余空页供后续写入复用。
         with self.connect() as connection:
             if connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
@@ -5084,18 +5107,23 @@ class StateStore:
         return payload
 
     def prune_run_logs(self, older_than: float) -> int:
-        """删除超过保留期的 Agent 与 CI 实时日志。"""
+        """清理实时日志、消息副本及 CI 输出，删除条数仍按实时日志计算。"""
 
         with self.connect() as connection:
-            run_cursor = connection.execute(
-                "DELETE FROM run_logs WHERE created_at < ?",
-                (older_than,),
+            run_retention.trim_expired_copies(connection, older_than, ci=False)
+            run_retention.trim_expired_copies(connection, older_than, ci=True)
+            return run_retention.prune_logs(connection, older_than)
+
+    def prune_run_history(
+        self, *, ci_cutoff: float, ci_limit: int, agent_cutoff: float, agent_limit: int, max_attempts: int,
+    ) -> tuple[int, int]:
+        """回收失去最后一个事件的终态运行，并单独限制无事件的运行历史。"""
+
+        with self.connect() as connection:
+            return run_retention.prune_run_history(
+                connection, ci_cutoff=ci_cutoff, ci_limit=ci_limit, agent_cutoff=agent_cutoff,
+                agent_limit=agent_limit, max_attempts=max_attempts,
             )
-            preflight_cursor = connection.execute(
-                "DELETE FROM preflight_logs WHERE created_at < ?",
-                (older_than,),
-            )
-        return run_cursor.rowcount + preflight_cursor.rowcount
 
     def prune_events(
         self, *, older_than: float, unmatched_older_than: float, max_events: int, max_attempts: int,

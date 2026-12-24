@@ -366,6 +366,11 @@ class WebConfig(BaseModel):
     event_retention_days: int = Field(default=60, gt=0, strict=True)
     unmatched_event_retention_days: int = Field(default=30, gt=0, strict=True)
     event_retention_limit: int = Field(default=10_000, gt=0, strict=True)
+    # 无关联事件的手动 CI 和定时 Agent 分别计算期限与全局上限。
+    standalone_ci_retention_days: int = Field(default=60, gt=0, strict=True)
+    standalone_ci_retention_limit: int = Field(default=5_000, gt=0, strict=True)
+    standalone_agent_retention_days: int = Field(default=60, gt=0, strict=True)
+    standalone_agent_retention_limit: int = Field(default=5_000, gt=0, strict=True)
 
     @field_validator("public_url")
     @classmethod

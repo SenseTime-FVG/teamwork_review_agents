@@ -406,6 +406,10 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
       event_retention_days: 60,
       unmatched_event_retention_days: 30,
       event_retention_limit: 10000,
+      standalone_ci_retention_days: 60,
+      standalone_ci_retention_limit: 5000,
+      standalone_agent_retention_days: 60,
+      standalone_agent_retention_limit: 5000,
       ...(value.web ?? {}),
     },
     environment: { global: value.environment?.global ?? {} },
@@ -2689,12 +2693,17 @@ function GlobalEnvironment(props: {
           <Field label="同时扫描的仓库数" type="number" min={1} value={Number(props.document.scanner.max_concurrent_repositories)} onChange={(value) => patchSection("scanner", "max_concurrent_repositories", Number(value))} help="默认 2，设为 1 可逐仓扫描。CI 命令和 Agent 的并发数单独设置。" />
           <Field label="每个仓库每轮最多扫描 MR / PR" type="number" value={Number(props.document.scanner.max_items_per_repository ?? 100)} onChange={(value) => patchSection("scanner", "max_items_per_repository", Number(value))} help="默认 100 条；后台自动分页，并在到达上次成功扫描时间后提前停止" />
           <Field label="配置检测（秒）" type="number" value={Number(props.document.web.config_poll_seconds)} onChange={(value) => patchSection("web", "config_poll_seconds", Number(value))} />
-          <Field label="日志保留（天）" type="number" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
+          <Field label="日志保留（天）" type="number" min={1} help="默认 30 天，适用于实时日志、Agent 消息副本和 CI 输出。运行记录先清理时，日志也会一起删除。" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
           <Field label="全局并发上限" type="number" value={Number(props.document.runtime.max_concurrent_agents ?? 5)} onChange={(value) => patchSection("runtime", "max_concurrent_agents", Number(value))} help="默认 5；与运行时 Agent 并发数取较小值" />
           {/* 事件保留期独立于日志，所有仓库共用条数上限。 */}
           <Field label="事件保留（天）" type="number" min={1} value={Number(props.document.web.event_retention_days)} onChange={(value) => patchSection("web", "event_retention_days", Number(value))} help="默认 60 天，从事件最后更新时间起算。到期或超过总条数上限时清理，已清理事件无法从历史列表重放。" />
           <Field label="未触发事件保留（天）" type="number" min={1} value={Number(props.document.web.unmatched_event_retention_days)} onChange={(value) => patchSection("web", "unmatched_event_retention_days", Number(value))} help="未触发和已去重事件默认保留 30 天，同样计入总条数。" />
           <Field label="事件保留上限（条）" type="number" min={1} value={Number(props.document.web.event_retention_limit)} onChange={(value) => patchSection("web", "event_retention_limit", Number(value))} help="默认全仓库合计 10,000 条。优先清理最旧的终态记录，活动任务和可重试事件受保护。" />
+          {/* 事件运行随最后一个关联事件清理，独立运行各有全局上限。 */}
+          <Field label="独立 CI 保留（天）" type="number" min={1} value={Number(props.document.web.standalone_ci_retention_days)} onChange={(value) => patchSection("web", "standalone_ci_retention_days", Number(value))} help="手动 CI 等无事件运行按结束时间保留。事件 CI 在最后一个关联事件清理后回收。" />
+          <Field label="独立 CI 上限（条）" type="number" min={1} value={Number(props.document.web.standalone_ci_retention_limit)} onChange={(value) => patchSection("web", "standalone_ci_retention_limit", Number(value))} help="所有仓库共用。到期或超限时，优先清理最早结束的独立 CI。" />
+          <Field label="独立 Agent 保留（天）" type="number" min={1} value={Number(props.document.web.standalone_agent_retention_days)} onChange={(value) => patchSection("web", "standalone_agent_retention_days", Number(value))} help="定时 Agent 等无事件运行按整棵任务树的结束时间保留。事件 Agent 随最后一个关联事件清理。" />
+          <Field label="独立 Agent 上限（条）" type="number" min={1} value={Number(props.document.web.standalone_agent_retention_limit)} onChange={(value) => patchSection("web", "standalone_agent_retention_limit", Number(value))} help="所有仓库共用，子 Agent 计入条数。到期或超限时按整棵任务树清理，不拆分父子任务。" />
           {/* 主机负载只限制新命令的启动，已有任务继续执行。 */}
           <div className="field">
             <Toggle label="CI 共享电脑模式" checked={props.document.runtime.ci_shared_host ?? true}

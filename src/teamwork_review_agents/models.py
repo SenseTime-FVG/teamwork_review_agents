@@ -170,6 +170,8 @@ class PreflightResult(BaseModel):
     status_published: bool = False
     remote_status_target: CommitStatusTarget | None = None
     reused: bool = False
+    # 已过期的历史只复用门禁结论，不再发布日志或触发失败诊断。
+    history_expired: bool = False
     disk_wait: dict[str, Any] | None = None
 
 

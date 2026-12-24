@@ -208,13 +208,18 @@ web:
   config_poll_seconds: 2
   # 本地 Git 提交包含后端更新且 Python 源码干净时，校验通过并等待活动任务结束后重启。
   backend_auto_update: true
-  # 运行日志在 SQLite 中保留的天数。
+  # 实时日志、Agent 消息副本和 CI 输出保留天数。运行先清理时一起删除。
   log_retention_days: 30
   # 事件按最后更新时间清理，未触发（含已去重）单独计算。
   event_retention_days: 60
   unmatched_event_retention_days: 30
   # 所有仓库合计，超过上限时优先清理最旧的终态事件，保护活动任务和可重试事件。
   event_retention_limit: 10000
+  # 有事件的运行随最后一个关联事件清理。以下设置仅用于无事件的独立运行。
+  standalone_ci_retention_days: 60
+  standalone_ci_retention_limit: 5000
+  standalone_agent_retention_days: 60
+  standalone_agent_retention_limit: 5000
   # 可选：填写“保存管理员 Token 的宿主机环境变量名”，不是 Token 本身。
   # admin_token_env: TEAMWORK_ADMIN_TOKEN
 

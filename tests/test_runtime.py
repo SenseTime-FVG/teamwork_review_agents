@@ -21,6 +21,10 @@ async def test_dispatch_prunes_events_with_independent_runtime_retention(
     config.web.event_retention_days = 55
     config.web.unmatched_event_retention_days = 18
     config.web.event_retention_limit = 4321
+    config.web.standalone_ci_retention_days = 35
+    config.web.standalone_agent_retention_days = 42
+    config.web.standalone_ci_retention_limit = 53
+    config.web.standalone_agent_retention_limit = 62
     config.runtime.event_retry_count = 4
 
     class FakeManager:
@@ -52,6 +56,8 @@ async def test_dispatch_prunes_events_with_independent_runtime_retention(
     )
 
     monkeypatch.setattr(runtime.store, "prune_events", lambda **kwargs: calls.update(kwargs))
+    history = Mock(return_value=(0, 0))
+    monkeypatch.setattr(runtime.store, "prune_run_history", history)
 
     started_at = time.time()
     await runtime._run_dispatch_cycle()
@@ -61,6 +67,17 @@ async def test_dispatch_prunes_events_with_independent_runtime_retention(
         assert started_at - days * 86400 <= calls[key] <= finished_at - days * 86400
     assert calls["max_events"] == 4321
     assert calls["max_attempts"] == config.runtime.event_retry_count + 1
+    options = history.call_args.kwargs
+    assert options["ci_limit"] == 53 and options["agent_limit"] == 62
+    for key, days in [("ci_cutoff", 35), ("agent_cutoff", 42)]:
+        assert started_at - days * 86400 <= options[key] <= finished_at - days * 86400
+    # 同一小时不重复扫描全库日志。期限变更后下一轮立即生效。
+    calls.clear()
+    await runtime._run_dispatch_cycle()
+    assert "log_cutoff" not in calls
+    config.web.log_retention_days = 1
+    await runtime._run_dispatch_cycle()
+    assert "log_cutoff" in calls and history.call_count == 3
 
 
 async def test_busy_dispatch_checks_expiry_between_scans(monkeypatch, configured_app_factory, caplog):
