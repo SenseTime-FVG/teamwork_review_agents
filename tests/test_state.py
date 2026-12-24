@@ -161,7 +161,7 @@ def test_terminal_target_event_is_lightweight_retained_and_pruned_without_losing
             "UPDATE event_inbox SET updated_at = ? WHERE event_id = ?",
             (1.0, event.id),
         )
-    assert store.prune_terminal_target_events(2.0, max_attempts=2) == 1
+    assert store.prune_events(older_than=2, unmatched_older_than=2, max_events=10000, max_attempts=2) == 1
     assert store.list_events(None) == []
 
     detail_after_prune = store.get_run("target-run")
@@ -232,7 +232,7 @@ def test_target_event_retention_prune_only_removes_terminal_statuses(
     active_events.append(retryable_failed_event)
 
     assert (
-        store.prune_terminal_target_events(2.0, max_attempts=2)
+        store.prune_events(older_than=2, unmatched_older_than=2, max_events=10000, max_attempts=2)
         == len(terminal_events)
     )
     assert {record["event_id"] for record in store.list_events(None)} == {

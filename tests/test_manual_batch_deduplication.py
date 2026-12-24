@@ -319,11 +319,11 @@ def test_retention_keeps_manual_dedup_evidence_until_batch_finishes(
     store.finish_event(older.id, status=active_status)
     with store.connect() as connection:
         connection.execute("UPDATE event_inbox SET updated_at = 1")
-    assert store.prune_terminal_target_events(2, max_attempts=2) == 0
+    assert store.prune_events(older_than=2, unmatched_older_than=2, max_events=10000, max_attempts=2) == 0
     store.finish_event(older.id)
     with store.connect() as connection:
         connection.execute("UPDATE event_inbox SET updated_at = 1")
-    assert store.prune_terminal_target_events(2, max_attempts=2) == 2
+    assert store.prune_events(older_than=2, unmatched_older_than=2, max_events=10000, max_attempts=2) == 2
 
 
 async def test_manual_batch_arrives_during_active_dispatch(

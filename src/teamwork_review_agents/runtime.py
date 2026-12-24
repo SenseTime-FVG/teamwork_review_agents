@@ -525,6 +525,8 @@ class BackgroundRuntime:
                 await orchestrator.process_events(summary)
             finally:
                 self._active_orchestrators.discard(orchestrator)
+            # 清理也是本轮调度的一部分，防止自动更新或仓库迁移在清理中途启动。
+            await self._prune_history()
             self.last_dispatch_summary = summary.to_dict()
             self.last_dispatch_error = "; ".join(summary.errors) if summary.errors else None
         except Exception as exc:
@@ -535,15 +537,24 @@ class BackgroundRuntime:
             self.dispatching_events = False
             self.last_dispatch_finished_at = time.time()
             self._persist_status_safely()
-        cutoff = time.time() - self.manager.config.web.log_retention_days * 86400
-        await asyncio.to_thread(self.store.prune_run_logs, cutoff)
-        await asyncio.to_thread(
-            self.store.prune_terminal_target_events,
-            cutoff,
-            max_attempts=self.manager.config.runtime.event_retry_count + 1,
-        )
         if not self.last_dispatch_error:
             self._clear_worker_failure("dispatcher")
+
+    async def _prune_history(self) -> None:
+        """每轮使用同一份热加载配置，日志期限不影响事件历史。"""
+
+        config = self.manager.config
+        now = time.time()
+        await asyncio.to_thread(self.store.prune_run_logs, now - config.web.log_retention_days * 86400)
+        removed = await asyncio.to_thread(
+            self.store.prune_events,
+            older_than=now - config.web.event_retention_days * 86400,
+            unmatched_older_than=now - config.web.unmatched_event_retention_days * 86400,
+            max_events=config.web.event_retention_limit,
+            max_attempts=config.runtime.event_retry_count + 1,
+        )
+        if removed:
+            LOGGER.info("本轮已清理 %d 条到期或超出总数上限的终态事件", removed)
 
     async def _log_upload_loop(self) -> None:
         """附件在独立循环发布，故障由同一监督机制显示到 Dashboard。"""

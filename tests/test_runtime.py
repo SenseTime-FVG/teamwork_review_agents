@@ -8,14 +8,17 @@ from teamwork_review_agents.runtime import BackgroundRuntime
 from teamwork_review_agents.state import StateStore
 
 
-async def test_dispatch_prunes_terminal_target_events_with_runtime_retention(
+async def test_dispatch_prunes_events_with_independent_runtime_retention(
     monkeypatch,
     configured_app_factory,
 ) -> None:
-    """每轮调度结束后应按运行时保留期清理已耗尽重试的目标事件。"""
+    """调度结束后分别读取日志、普通事件和未触发事件的保留期与全局上限。"""
 
     config = configured_app_factory()
     config.web.log_retention_days = 7
+    config.web.event_retention_days = 55
+    config.web.unmatched_event_retention_days = 18
+    config.web.event_retention_limit = 4321
     config.runtime.event_retry_count = 4
 
     class FakeManager:
@@ -46,26 +49,15 @@ async def test_dispatch_prunes_terminal_target_events_with_runtime_retention(
         lambda older_than: calls.update(log_cutoff=older_than),
     )
 
-    def record_target_prune(older_than: float, *, max_attempts: int) -> None:
-        calls["target_cutoff"] = older_than
-        calls["max_attempts"] = max_attempts
-
-    monkeypatch.setattr(
-        runtime.store,
-        "prune_terminal_target_events",
-        record_target_prune,
-    )
+    monkeypatch.setattr(runtime.store, "prune_events", lambda **kwargs: calls.update(kwargs))
 
     started_at = time.time()
     await runtime._run_dispatch_cycle()
     finished_at = time.time()
 
-    expected_seconds = config.web.log_retention_days * 86400
-    target_cutoff = float(calls["target_cutoff"])
-    assert started_at - expected_seconds <= target_cutoff <= (
-        finished_at - expected_seconds
-    )
-    assert target_cutoff == calls["log_cutoff"]
+    for key, days in [("log_cutoff", 7), ("older_than", 55), ("unmatched_older_than", 18)]:
+        assert started_at - days * 86400 <= calls[key] <= finished_at - days * 86400
+    assert calls["max_events"] == 4321
     assert calls["max_attempts"] == config.runtime.event_retry_count + 1
 
 

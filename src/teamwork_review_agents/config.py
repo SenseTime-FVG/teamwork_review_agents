@@ -362,6 +362,10 @@ class WebConfig(BaseModel):
     # 仅常驻进程检测已部署的后端源码，单次扫描不启动监听。
     backend_auto_update: bool = True
     log_retention_days: PositiveInt = 30
+    # 事件按终态更新时间和全局条数单独清理，不受日志保留期影响。
+    event_retention_days: int = Field(default=60, gt=0, strict=True)
+    unmatched_event_retention_days: int = Field(default=30, gt=0, strict=True)
+    event_retention_limit: int = Field(default=10_000, gt=0, strict=True)
 
     @field_validator("public_url")
     @classmethod

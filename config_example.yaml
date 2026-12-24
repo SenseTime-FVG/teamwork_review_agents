@@ -210,6 +210,11 @@ web:
   backend_auto_update: true
   # 运行日志在 SQLite 中保留的天数。
   log_retention_days: 30
+  # 事件按最后更新时间清理，未触发（含已去重）单独计算。
+  event_retention_days: 60
+  unmatched_event_retention_days: 30
+  # 所有仓库合计，超过上限时优先清理最旧的终态事件，保护活动任务和可重试事件。
+  event_retention_limit: 10000
   # 可选：填写“保存管理员 Token 的宿主机环境变量名”，不是 Token 本身。
   # admin_token_env: TEAMWORK_ADMIN_TOKEN
 

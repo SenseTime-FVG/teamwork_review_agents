@@ -156,6 +156,26 @@ def seed_history(
     return event.id
 
 
+def test_migrate_expired_event_receipts(tmp_path, snapshot_factory):
+    """首次发现和当前版本的重放依据在仓库改名后仍然有效。"""
+
+    manager = ConfigManager(write_config(tmp_path))
+    store = manager.store
+    snapshot = snapshot_factory(provider="provider-main", repository_id="first")
+    event = detect_events(None, snapshot, emit_initial=True)[0]
+    store.save_snapshot_and_events(snapshot, [event])
+    store.finish_event(event.id)
+    with store.connect() as db:
+        db.execute("UPDATE event_inbox SET updated_at=1")
+    assert store.prune_events(older_than=2, unmatched_older_than=2, max_events=10, max_attempts=3) == 1
+    save(manager, id="renamed")
+    assert not store.has_event_type("first", 7, event.type)
+    assert store.has_event_type("renamed", 7, event.type)
+    source = store.load_latest_detected_event(store.load_snapshot("renamed:7"))
+    assert source.id == event.id
+    assert source.current_snapshot.repository_id == source.repository_id == "renamed"
+
+
 def test_display_name_does_not_migrate_identity_or_directory(tmp_path):
     """展示名称独立保存，清空后仍保留原来的唯一 ID。"""
 
