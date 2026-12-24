@@ -47,6 +47,8 @@ class BackgroundRuntime:
         self._stop_event = asyncio.Event()
         self._scan_wake_event = asyncio.Event()
         self._dispatch_event = asyncio.Event()
+        # 长任务跨越多轮扫描时，扫描与调度共用一个清理入口。
+        self._event_cleanup_lock = asyncio.Lock()
         # 不同配置快照共享仓库扫描进度，唤醒时仍只有一个调度循环。
         self._scan_barriers: dict[tuple[str, str], asyncio.Event] = {}
         self._schedule_wake_event = asyncio.Event()
@@ -481,6 +483,12 @@ class BackgroundRuntime:
         self.last_started_at = time.time()
         try:
             self._persist_status()
+            # 调度会持续接收新任务，不能一直等到队列清空才回收历史事件。
+            if self.dispatching_events and not self._event_cleanup_lock.locked():
+                try:
+                    await self._prune_events()
+                except Exception as exc:
+                    LOGGER.warning("事件清理暂未完成，本轮继续扫描：%s", self._failure_message(exc))
             summary = CycleSummary()
             orchestrator = self._orchestrator
             self._scanning_orchestrator = orchestrator
@@ -526,7 +534,9 @@ class BackgroundRuntime:
             finally:
                 self._active_orchestrators.discard(orchestrator)
             # 清理也是本轮调度的一部分，防止自动更新或仓库迁移在清理中途启动。
-            await self._prune_history()
+            cutoff = time.time() - self.manager.config.web.log_retention_days * 86400
+            await asyncio.to_thread(self.store.prune_run_logs, cutoff)
+            await self._prune_events()
             self.last_dispatch_summary = summary.to_dict()
             self.last_dispatch_error = "; ".join(summary.errors) if summary.errors else None
         except Exception as exc:
@@ -540,19 +550,19 @@ class BackgroundRuntime:
         if not self.last_dispatch_error:
             self._clear_worker_failure("dispatcher")
 
-    async def _prune_history(self) -> None:
-        """每轮使用同一份热加载配置，日志期限不影响事件历史。"""
+    async def _prune_events(self) -> None:
+        """串行读取最新配置并清理事件，日志期限仍由调度单独处理。"""
 
-        config = self.manager.config
-        now = time.time()
-        await asyncio.to_thread(self.store.prune_run_logs, now - config.web.log_retention_days * 86400)
-        removed = await asyncio.to_thread(
-            self.store.prune_events,
-            older_than=now - config.web.event_retention_days * 86400,
-            unmatched_older_than=now - config.web.unmatched_event_retention_days * 86400,
-            max_events=config.web.event_retention_limit,
-            max_attempts=config.runtime.event_retry_count + 1,
-        )
+        async with self._event_cleanup_lock:
+            config = self.manager.config
+            now = time.time()
+            removed = await asyncio.to_thread(
+                self.store.prune_events,
+                older_than=now - config.web.event_retention_days * 86400,
+                unmatched_older_than=now - config.web.unmatched_event_retention_days * 86400,
+                max_events=config.web.event_retention_limit,
+                max_attempts=config.runtime.event_retry_count + 1,
+            )
         if removed:
             LOGGER.info("本轮已清理 %d 条到期或超出总数上限的终态事件", removed)
 

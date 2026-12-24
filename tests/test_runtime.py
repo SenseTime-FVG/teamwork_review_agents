@@ -2,6 +2,8 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from teamwork_review_agents.orchestrator import CycleSummary
 from teamwork_review_agents.runtime import BackgroundRuntime
@@ -59,6 +61,31 @@ async def test_dispatch_prunes_events_with_independent_runtime_retention(
         assert started_at - days * 86400 <= calls[key] <= finished_at - days * 86400
     assert calls["max_events"] == 4321
     assert calls["max_attempts"] == config.runtime.event_retry_count + 1
+
+
+async def test_busy_dispatch_checks_expiry_between_scans(monkeypatch, configured_app_factory, caplog):
+    """持续有任务时也能回收历史，正在清理时不重入，偶发失败后继续扫描。"""
+
+    config = configured_app_factory()
+    store = StateStore(config.database.path)
+    store.initialize()
+    runtime = BackgroundRuntime(SimpleNamespace(config=config, store=store, last_error=None))
+    scan = AsyncMock()
+    monkeypatch.setattr(runtime._orchestrator, "scan", scan)
+    cleanup = Mock(side_effect=[RuntimeError("模拟临时故障"), 1])
+    monkeypatch.setattr(store, "prune_events", cleanup)
+    # 空闲时仅由常规调度收尾清理，调度已在清理时扫描无需排队。
+    await runtime._run_scan_cycle()
+    runtime.dispatching_events = True
+    async with runtime._event_cleanup_lock:
+        await asyncio.wait_for(runtime._run_scan_cycle(), timeout=1)
+    cleanup.assert_not_called()
+    await runtime._run_scan_cycle()
+    assert "模拟临时故障" in caplog.text
+    assert runtime.last_error is None
+    await runtime._run_scan_cycle()
+    assert cleanup.call_count == 2
+    assert scan.await_count == 4
 
 
 async def test_manual_dispatch_runs_while_paused_without_scanning(
