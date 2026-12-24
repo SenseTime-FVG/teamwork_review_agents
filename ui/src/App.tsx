@@ -47,10 +47,10 @@ import {
 } from "./eventStatusPresentation";
 import { overviewQuery, overviewRepositoryOptions, overviewStatusPath, toggleOverviewSort } from "./overviewScope";
 import type { OverviewFilter, OverviewSortField } from "./overviewScope";
-import { createOverviewRefresher } from "./overviewRefresh";
+import { createOverviewRefresher, reconnectState, RESTART_TIMEOUT_MS, visibleRefresh } from "./overviewRefresh";
 import { createSingleFlight } from "./singleFlight";
 import { runtimeHealth } from "./runtimeHealth";
-import type { OverviewRefreshState } from "./overviewRefresh";
+import type { OverviewReconnect, OverviewRefreshState } from "./overviewRefresh";
 import { preflightRunIdFromHash, withoutPreflightHash } from "./preflightDeepLink";
 import { canRetryDiagnosis, copyDiagnosisMarkdown, diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
 import { overviewSelectionRange, toggleOverviewRecords, refreshOverviewSelection, overviewSelectionScopeChanged } from "./overviewSelection";
@@ -2011,6 +2011,7 @@ type EventSelection = EventRecord | Pick<EventRecord, "event_id">;
 
 function Overview(props: {
   status: RuntimeStatus;
+  health: ReturnType<typeof runtimeHealth>;
   overviewStatus: RuntimeStatus | null;
   repositoryId: string;
   repositoryOptions: SelectOption[];
@@ -2058,7 +2059,7 @@ function Overview(props: {
   const [diagnosisRefresh, setDiagnosisRefresh] = useState(0);
   const refreshEventDiagnosis = () => setDiagnosisRefresh(value => value + 1);
   const overviewStatus = props.overviewStatus;
-  const health = runtimeHealth(props.status);
+  const health = props.health;
   const stats = overviewStatus?.stats ?? EMPTY_STATUS.stats;
   const runTotal = Object.values(stats.runs).reduce((sum, value) => sum + value, 0);
   const eventTotal = Object.values(stats.events).reduce((sum, value) => sum + value, 0);
@@ -10742,6 +10743,19 @@ export default function App() {
   const [changeRequestRefresh, setChangeRequestRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
   const [eventRefresh, setEventRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
   const [statusRefresh, setStatusRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
+  // 两个状态接口都携带全局重启信号。任一先收到时，三个概览区域共用同一次等待。
+  const restarting = status.backend_update?.state === "restarting" || overviewStatus?.backend_update?.state === "restarting";
+  const [reconnect, setReconnect] = useState<OverviewReconnect>("idle");
+  const nextReconnect = reconnectState(reconnect, restarting, [statusRefresh, changeRequestRefresh, eventRefresh]);
+  useLayoutEffect(() => {
+    if (nextReconnect !== reconnect) setReconnect(nextReconnect);
+  }, [reconnect, nextReconnect]);
+  useEffect(() => {
+    // 重复收到重启信号不续期，恢复或卸载时取消超时提醒，不增加任何网络请求。
+    if (reconnect !== "waiting") return;
+    const timer = window.setTimeout(() => setReconnect(current => current === "waiting" ? "timeout" : current), RESTART_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [reconnect]);
   // 三个数据源独立接收结果；只更新记录和分页，不重载配置或清空跨页选择。
   const changeRequestRefresher = useMemo(() => createOverviewRefresher(
     (path) => api<PaginatedOverviewResponse<ChangeRequestRecord>>(path, { cache: "no-store" }),
@@ -11010,6 +11024,7 @@ export default function App() {
 
   const updates = useBrowserUpdates({
     status, revision, loading, tokenEditing,
+    reconnect: tab === "overview" ? reconnect : "idle",
     editing: editing || !!setupDraft || connectionEditing || !!skillIdDraft,
     saving: saving || confirmingOverviewAction,
     refresh: refreshOperationalData,
@@ -11489,7 +11504,7 @@ export default function App() {
     { id: "rules", label: "触发规则", mark: "07" },
     { id: "runs", label: "运行与日志", mark: "08" },
   ], []);
-  const health = runtimeHealth(status);
+  const health = runtimeHealth(status, reconnect);
   const configurableTab = (
     tab === "environment"
     || tab === "skills"
@@ -11584,6 +11599,7 @@ export default function App() {
                 <Overview
                   key={overviewRepositoryId}
                   status={status}
+                  health={health}
                   overviewStatus={overviewStatus}
                   repositoryId={overviewRepositoryId}
                   repositoryOptions={repositoryScopeOptions}
@@ -11593,9 +11609,9 @@ export default function App() {
                   eventFilter={eventFilter}
                   changeRequestPage={changeRequestPage}
                   eventPage={eventPage}
-                  statusRefreshError={statusRefresh.error}
-                  changeRequestRefresh={changeRequestRefresh}
-                  eventRefresh={eventRefresh}
+                  statusRefreshError={visibleRefresh(statusRefresh, reconnect).error}
+                  changeRequestRefresh={visibleRefresh(changeRequestRefresh, reconnect)}
+                  eventRefresh={visibleRefresh(eventRefresh, reconnect)}
                   onRefreshChangeRequests={() => { void refreshChangeRequests(true); }}
                   onRefreshEvents={() => { void refreshEvents(true); }}
                   emittingKey={emittingKey}

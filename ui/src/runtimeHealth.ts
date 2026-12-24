@@ -1,4 +1,5 @@
 import type { RuntimeStatus } from "./types.ts";
+import type { OverviewReconnect } from "./overviewRefresh";
 
 export type RuntimeAlert = {
   key: string;
@@ -24,7 +25,7 @@ function updateIndicator(update: RuntimeStatus["backend_update"]) {
 }
 
 // 后台故障优先于扫描中和暂停，避免进程在线掩盖实际任务已经停止。
-export function runtimeHealth(status: RuntimeStatus) {
+export function runtimeHealth(status: RuntimeStatus, reconnect: OverviewReconnect = "idle") {
   const alerts: RuntimeAlert[] = [];
   const messages = new Set<string>();
   const labels: Record<string, string> = { scanner: "仓库扫描", dispatcher: "Agent 调度", scheduler: "定时调度", ci_logs: "CI 日志附件" };
@@ -51,9 +52,15 @@ export function runtimeHealth(status: RuntimeStatus) {
     messages.add(message);
     alerts.push({ key, message: `${label}：${message}` });
   }
-  const update = updateIndicator(status.backend_update);
-  const hasError = alerts.length > 0;
-  const title = hasError ? "后台运行异常" : status.paused ? "扫描已暂停" : status.running_cycle ? "正在扫描" : status.dispatching_events ? "Agent 调度进行中" : "服务运行正常";
+  // 断开时保留上次统计，避免同时宣称服务正常或一直处于重启中。
+  const update = reconnect === "timeout"
+    ? { label: "重连超时", note: "仍在自动重试", tone: "error" }
+    : updateIndicator(status.backend_update) ?? (reconnect === "waiting"
+      ? { label: "正在恢复连接", note: "等待概览数据更新", tone: "busy" } : null);
+  const hasError = alerts.length > 0 || reconnect === "timeout";
+  const title = alerts.length ? "后台运行异常" : reconnect === "timeout" ? "后台重连超时"
+    : reconnect === "waiting" ? "后台正在更新"
+    : status.paused ? "扫描已暂停" : status.running_cycle ? "正在扫描" : status.dispatching_events ? "Agent 调度进行中" : "服务运行正常";
   const scanner = status.background_tasks?.scanner;
   const scanFailed = Boolean(status.last_error || scanner?.error || scanner?.state === "stopped");
   return {

@@ -1288,6 +1288,8 @@ tbody tr:last-child td { border-bottom: 0; }
 /* 提示随标题栏保持可见，避免替换保存错误或遮住编辑操作。 */
 .browser-update-notice { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 22px; background: #292114; border-bottom: 1px solid #60482b; color: #ffcf92; font-size: 13px; line-height: 1.6; }
 .browser-update-notice .button { white-space: nowrap; font-size: 12px; padding: 7px 12px; }
+/* 重启期间共用已有更新提示，等待超时才使用错误颜色。 */
+.browser-update-notice[role="alert"] { color: #ffaaaa; border-color: #603036; background: #211216; }
 .main > .browser-update-notice { position: sticky; top: 92px; z-index: 19; }
 .main:has(.provider-detail-layer, .skill-document-drawer) > .browser-update-notice { position: fixed; top: 0; left: 0; right: 0; z-index: 90; }
 .main:has(.browser-update-notice) .run-drawer-layer:has(.provider-detail-drawer, .skill-document-drawer) { top: 60px; }

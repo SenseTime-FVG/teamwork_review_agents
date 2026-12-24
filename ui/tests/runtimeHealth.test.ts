@@ -88,3 +88,20 @@ test("源码待提交或 Git 不可用时，侧栏解释更新原因并保留运
   assert.equal(unavailable.sidebarNote, "无法读取 Git 源码版本");
   assert.equal(unavailable.title, "服务运行正常");
 });
+
+test("自动重启等待与超时使用不同提示，恢复后撤掉告警，原有任务异常不会被遮挡", () => {
+  const status: RuntimeStatus = { ...healthy, backend_update: { state: "restarting" } };
+  const waiting = runtimeHealth(status, "waiting");
+  assert.equal(waiting.hasError, false);
+  assert.equal(waiting.title, "后台正在更新");
+  assert.equal(waiting.sidebarLabel, "正在自动重启");
+  assert.equal(runtimeHealth(healthy, "waiting").sidebarLabel, "正在恢复连接");
+  const timeout = runtimeHealth(status, "timeout");
+  assert.equal(timeout.hasError, true);
+  assert.equal(timeout.sidebarTone, "error");
+  assert.equal(timeout.sidebarLabel, "重连超时");
+  assert.equal(runtimeHealth(healthy, "idle").sidebarLabel, "后台在线");
+  const failure = runtimeHealth({ ...status, last_error: "扫描失败" }, "waiting");
+  assert.equal(failure.hasError, true);
+  assert.equal(failure.alerts.length, 1);
+});
