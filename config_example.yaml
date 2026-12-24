@@ -16,6 +16,8 @@ database:
 # scanner:
 #   # 两次自动扫描之间的秒数；300 秒即 5 分钟，服务启动后会先立即扫描一次。
 #   interval_seconds: 300
+#   # 同时扫描的仓库数，设为 1 恢复串行扫描，不影响 CI 命令并发。
+#   max_concurrent_repositories: 2
 #   # 单个仓库每轮最多补充详情的 MR/PR 数量；后台会自动处理 API 分页。
 #   max_items_per_repository: 100
 #   # 高级参数：单次平台列表 API 的分页大小，允许 1～100；通常无需修改。

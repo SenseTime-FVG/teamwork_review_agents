@@ -211,6 +211,8 @@ class Orchestrator:
     def __init__(
         self, config: AppConfig, *, recover_interrupted: bool = True,
         update_pending: Callable[[], bool] | None = None,
+        scan_barriers: dict[tuple[str, str], asyncio.Event] | None = None,
+        notify_events: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.store = StateStore(config.database.path)
@@ -220,6 +222,9 @@ class Orchestrator:
         self.executor = AgentExecutor(config, self.store)
         # 旧配置的编排器也必须看到同一服务的更新状态。
         self.update_pending = update_pending or (lambda: False)
+        # 配置热加载后，新扫描与旧调度器仍需识别同一批尚未写完的事件。
+        self._scan_barriers = scan_barriers if scan_barriers is not None else {}
+        self._notify_events = notify_events
         self.executor.update_pending = self.update_pending
         self.preflight = PreflightExecutor(config, self.store)
         self._shutdown_requested = False
@@ -538,44 +543,47 @@ class Orchestrator:
         )
 
     async def scan(self, summary: CycleSummary) -> None:
-        """按 Provider 分组并使用各仓库自己的凭据执行扫描。"""
+        """仓库之间限并发，单仓库内仍按原顺序提交快照、活动游标与扫描水位。"""
 
         scan_batch_id = uuid.uuid4().hex
-        enabled = [
-            repository
-            for repository in self.config.repositories
-            if repository.enabled
-        ]
-        for provider_name, provider_config in self.config.providers.items():
-            repositories = [
-                repository
-                for repository in enabled
-                if repository.provider == provider_name
-            ]
-            for repository in repositories:
-                summary.repositories += 1
+        slots = asyncio.Semaphore(self.config.scanner.max_concurrent_repositories)
+
+        async def scan_one(repository: RepositoryConfig) -> CycleSummary:
+            """每个仓库独立创建客户端和统计，单仓失败不取消其他仓库。"""
+
+            local = CycleSummary(repositories=1)
+            async with slots:
+                key = (repository.id, scan_batch_id)
+                self._scan_barriers[key] = asyncio.Event()
                 try:
-                    token = resolve_provider_token(
-                        self.config,
-                        provider_config,
-                        repository,
-                    )
+                    provider_config = self.config.providers[repository.provider]
+                    token = resolve_provider_token(self.config, provider_config, repository)
                     async with create_provider(
-                        provider_name,
-                        provider_config,
-                        self.config.scanner,
-                        token=token,
+                        repository.provider, provider_config, self.config.scanner, token=token,
                     ) as provider:
-                        await self._scan_repository(
-                            provider,
-                            repository,
-                            scan_batch_id,
-                            summary,
-                        )
+                        await self._scan_repository(provider, repository, scan_batch_id, local)
                 except Exception as exc:
-                    summary.errors.append(
-                        f"扫描仓库 {repository.id} 失败：{exc}"
-                    )
+                    local.errors.append(f"扫描仓库 {repository.id} 失败：{exc}")
+                finally:
+                    # 即使后续平台请求失败，已提交的事件也可以交给原有调度循环。
+                    self._scan_barriers.pop(key).set()
+                    if local.new_events and self._notify_events:
+                        self._notify_events()
+            return local
+
+        # 沿用 Provider 分组顺序，汇总顺序不受网络响应先后影响。
+        async with asyncio.TaskGroup() as group:
+            tasks = [
+                group.create_task(scan_one(repo))
+                for provider in self.config.providers
+                for repo in self.config.repositories if repo.enabled and repo.provider == provider
+            ]
+        for task in tasks:
+            local = task.result()
+            summary.repositories += local.repositories
+            summary.snapshots += local.snapshots
+            summary.new_events += local.new_events
+            summary.errors.extend(local.errors)
 
     async def _run_agent(
         self,
@@ -780,10 +788,14 @@ class Orchestrator:
     async def _settle_scan_deduplicated_events(
         self,
         summary: CycleSummary,
+        scanning: dict[tuple[str, str], asyncio.Event] | None = None,
     ) -> None:
         """在资源调度前按规则合并等待事件，仍命中其他规则的事件继续排队。"""
 
         events, previous = await asyncio.to_thread(self.store.pending_scan_candidates)
+        # 分支去重的多个维度可能形成连通组，半批事件不能提前淘汰其中的连接项。
+        if scanning:
+            events = [event for event in events if (event.repository_id, event.batch_id) not in scanning]
         if not events:
             return
         winners: set[str] = set()
@@ -837,6 +849,7 @@ class Orchestrator:
         summary: CycleSummary,
         resource: tuple[str, int],
         expected_tip: str | None = None,
+        scanning: dict[tuple[str, str], asyncio.Event] | None = None,
     ) -> str | None:
         """按批次顺序处理单个 PR / MR 当前已经入队的事件。"""
 
@@ -869,6 +882,13 @@ class Orchestrator:
             )
 
         for batch_events in ordered_batches:
+            # 其他仓库可能已经唤醒调度。等同仓本轮写完后重新读取并去重，不能抢跑半批事件。
+            first = batch_events[0]
+            key = (first.repository_id, first.batch_id)
+            barrier = (scanning or {}).get(key) or self._scan_barriers.get(key)
+            if first.origin == "scanner" and barrier is not None:
+                await barrier.wait()
+                return None
             # 未领取的批次留在收件箱，已领取的批次继续结算各自的运行。
             if self.update_pending():
                 return None
@@ -1302,6 +1322,7 @@ class Orchestrator:
             for rule in self.config.rules
         )
         planned_tip: str | None = None
+        planned_scans: dict[tuple[str, str], asyncio.Event] = {}
         active: dict[tuple[str, int], asyncio.Task[str | None]] = {}
         max_attempts = self.config.runtime.event_retry_count + 1
         stop_scheduling = False
@@ -1314,15 +1335,19 @@ class Orchestrator:
             await self._check_disk_waits()
             resources = []
             if not stop_scheduling:
+                # 仓库完成后即使队尾没变，也要基于完整批次重新规划一次。
+                scanning = self._scan_barriers.copy()
                 if deduplicate:
                     # 调度循环在耗时任务期间持续运行，新批次入队就合并，空闲轮次仅读队尾。
                     tip = await asyncio.to_thread(self.store.inbox_tip)
-                    if tip != planned_tip:
-                        await self._settle_scan_deduplicated_events(summary)
+                    if tip != planned_tip or planned_scans != scanning:
+                        await self._settle_scan_deduplicated_events(summary, scanning)
                         planned_tip = tip
+                        planned_scans = scanning
                 resources = await asyncio.to_thread(
                     self.store.pending_event_resources,
                     max_attempts,
+                    scanning=tuple(scanning),
                 )
             resource_set = set(resources)
             for resource in tuple(retry_after):
@@ -1370,7 +1395,7 @@ class Orchestrator:
                     continue
                 retry_after.pop(resource, None)
                 active[resource] = asyncio.create_task(
-                    self._process_resource_events(summary, resource, planned_tip),
+                    self._process_resource_events(summary, resource, planned_tip, scanning),
                     name=f"event-dispatch-{resource[0]}-{resource[1]}",
                 )
 

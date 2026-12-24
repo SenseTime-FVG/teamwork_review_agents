@@ -47,6 +47,8 @@ class BackgroundRuntime:
         self._stop_event = asyncio.Event()
         self._scan_wake_event = asyncio.Event()
         self._dispatch_event = asyncio.Event()
+        # 不同配置快照共享仓库扫描进度，唤醒时仍只有一个调度循环。
+        self._scan_barriers: dict[tuple[str, str], asyncio.Event] = {}
         self._schedule_wake_event = asyncio.Event()
         self._scan_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
@@ -58,6 +60,8 @@ class BackgroundRuntime:
         self._scheduled_occurrence_tasks: set[asyncio.Task[None]] = set()
         self._schedule_deadlines: dict[str, tuple[str, float]] = {}
         self._orchestrator = self._new_orchestrator()
+        # 扫描和分发可以同时使用同一实例，扫描结束不能移除仍在执行的旧配置实例。
+        self._scanning_orchestrator: Orchestrator | None = None
         self._active_orchestrators: set[Orchestrator] = set()
         self._revision = manager.config.revision
         self.repository_migrating = False
@@ -84,6 +88,7 @@ class BackgroundRuntime:
 
         return Orchestrator(
             self.manager.config, recover_interrupted=False, update_pending=lambda: self.draining,
+            scan_barriers=self._scan_barriers, notify_events=self.dispatch_events_now,
         )
 
     def set_draining(self, value: bool) -> None:
@@ -167,6 +172,8 @@ class BackgroundRuntime:
             self._orchestrator,
             *self._active_orchestrators,
         }
+        if self._scanning_orchestrator is not None:
+            orchestrators.add(self._scanning_orchestrator)
         # 自动交接已经等到在途工作完成，不能把保留的排队运行标记为取消。
         if orchestrators and not self.update_handoff:
             await asyncio.gather(
@@ -476,11 +483,11 @@ class BackgroundRuntime:
             self._persist_status()
             summary = CycleSummary()
             orchestrator = self._orchestrator
-            self._active_orchestrators.add(orchestrator)
+            self._scanning_orchestrator = orchestrator
             try:
                 await orchestrator.scan(summary)
             finally:
-                self._active_orchestrators.discard(orchestrator)
+                self._scanning_orchestrator = None
             self.last_summary = summary.to_dict()
             self.last_error = "; ".join(summary.errors) if summary.errors else None
             if not summary.errors:

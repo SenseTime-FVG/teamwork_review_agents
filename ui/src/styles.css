@@ -1314,6 +1314,12 @@ tbody tr:last-child td { border-bottom: 0; }
 .ci-script-stages dt { overflow-wrap: anywhere; color: var(--bright); font-size: 12px; }
 .ci-script-stages dt small { display: block; color: var(--muted); margin-bottom: 3px; }
 .ci-script-stages dd { flex: none; margin: 0; font: 600 12px var(--mono); }
+/* 耗时右对齐，长步骤名称与小屏抽屉都可换行。 */
+.event-record-card > span:first-child small.ci-reason { color: var(--muted); white-space: normal; }
+.ci-shards dt { width: 32%; }
+.ci-shards dd { flex: 1; display: grid; grid-template-columns: 1fr minmax(114px, auto); align-items: center; text-align: right; gap: 8px; }
+.ci-shard-track { height: 6px; background: #202e40; border-radius: 4px; }
+.ci-shard-track i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .ci-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 14px; margin: 12px 0 0; }
 .ci-times dt { color: var(--muted); font-size: 11px; }
 .ci-times dd { margin: 5px 0 0; color: var(--bright); font: 600 13px var(--mono); }
