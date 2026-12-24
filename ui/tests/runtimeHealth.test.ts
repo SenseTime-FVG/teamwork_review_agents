@@ -105,3 +105,49 @@ test("自动重启等待与超时使用不同提示，恢复后撤掉告警，�
   assert.equal(failure.hasError, true);
   assert.equal(failure.alerts.length, 1);
 });
+
+// 只用结构化的本轮仓库结果判断扫描范围，不依赖后台报错文本。
+const partial: RuntimeStatus = {
+  ...healthy,
+  last_summary: { repositories: 6, repository_failures: { demo: "扫描仓库 demo 失败：响应体不完整" } },
+};
+
+test("单仓断流显示黄色告警和具体原因，完整重扫后自动清除", () => {
+  const result = runtimeHealth(partial);
+  assert.equal(result.hasError, false);
+  assert.equal(result.title, "部分仓库扫描异常");
+  assert.equal(result.sidebarTone, "warning");
+  assert.equal(result.sidebarLabel, "扫描告警");
+  assert.equal(result.scanLabel, "部分失败");
+  assert.equal(result.alerts.length, 0);
+  assert.match(result.scanWarning!.summary, /1 \/ 6.*下一轮自动重试/);
+  assert.deepEqual(result.scanWarning!.failures, ["扫描仓库 demo 失败：响应体不完整"]);
+  const retry = runtimeHealth({ ...partial, running_cycle: true });
+  assert.equal(retry.scanLabel, "进行中");
+  assert.match(retry.scanWarning!.summary, /正在重新扫描/);
+  const paused = runtimeHealth({ ...partial, paused: true });
+  assert.equal(paused.title, "扫描已暂停");
+  assert.match(paused.scanWarning!.summary, /恢复扫描后重试/);
+  const recovered = runtimeHealth({ ...partial, last_summary: { repositories: 6, repository_failures: {} } });
+  assert.equal(recovered.title, "服务运行正常");
+  assert.equal(recovered.scanWarning, null);
+  assert.equal(recovered.sidebarLabel, "后台在线");
+});
+
+test("所有仓库都未扫成功时明确标明范围，真正的后台故障始终优先", () => {
+  const all = runtimeHealth({ ...partial, last_summary: { ...partial.last_summary, repositories: 1 } });
+  assert.equal(all.title, "全部仓库扫描失败");
+  assert.equal(all.scanLabel, "全部失败");
+  assert.equal(all.sidebarTone, "warning");
+  const mixed = runtimeHealth({
+    ...partial, background_tasks: { dispatcher: { state: "stopped", error: "调度任务退出" } },
+  });
+  assert.equal(mixed.title, "后台运行异常");
+  assert.equal(mixed.hasError, true);
+  assert.equal(mixed.sidebarTone, "error");
+  assert.equal(mixed.alerts.length, 1);
+  assert.match(mixed.alerts[0]!.message, /调度任务退出/);
+  assert.equal(mixed.scanWarning!.failures.length, 1);
+  assert.equal(runtimeHealth(partial, "timeout").title, "后台重连超时");
+  assert.equal(runtimeHealth({ ...partial, last_error: "数据库不可用" }).scanLabel, "异常");
+});

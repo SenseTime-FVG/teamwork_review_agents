@@ -2072,7 +2072,7 @@ function Overview(props: {
   const selectedEventIds = new Set(selectedEventItems.map((event) => event.event_id));
   return (
     <div className="page-stack">
-      <section className={`hero-card${health.hasError ? " unhealthy" : ""}`}>
+      <section className={`hero-card${health.hasError ? " unhealthy" : health.scanWarning ? " scan-warning" : ""}`}>
         <div>
           <span className="eyebrow">后台调度器 · 全局</span>
           <h1>{health.title}</h1>
@@ -2095,6 +2095,11 @@ function Overview(props: {
           {alert.failedAt && <div>异常时间：{timeText(alert.failedAt)}{alert.retryAt ? ` · 计划自动重试：${timeText(alert.retryAt)}` : alert.recovering ? " · 正在尝试恢复，成功后解除告警" : ""}</div>}
         </div>
       ))}
+      {/* 仓库失败单独提示，与真正的后台故障同时出现时仍保留两类信息。 */}
+      {health.scanWarning && <div className="alert scan-warning runtime-health-alert" role="status">
+        <strong>{health.scanWarning.summary}</strong>
+        {health.scanWarning.failures.map(message => <div key={message}>{message}</div>)}
+      </div>}
       {props.statusRefreshError && <div className="alert error" role="alert">概览统计刷新失败：{props.statusRefreshError}</div>}
       {!overviewStatus ? (!props.statusRefreshError && <div className="empty" role="status">正在加载所选范围的统计…</div>) : overviewStatus.stats_available === false ? (
         <div className="alert error" role="alert">概览统计暂不可用：{overviewStatus.status_error}</div>

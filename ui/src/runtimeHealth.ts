@@ -24,6 +24,22 @@ function updateIndicator(update: RuntimeStatus["backend_update"]) {
   }
 }
 
+// 仓库错误来自最近完成的一轮，重扫期间保留详情，成功后随摘要自动清除。
+function repositoryWarning(status: RuntimeStatus) {
+  const failures = Object.values(status.last_summary?.repository_failures ?? {});
+  if (!failures.length) return null;
+  const total = status.last_summary?.repositories;
+  const all = failures.length === total;
+  const count = total ? `${failures.length} / ${total}` : String(failures.length);
+  const next = status.paused ? "恢复扫描后重试" : status.running_cycle ? "正在重新扫描" : "下一轮自动重试";
+  return {
+    failures,
+    title: all ? "全部仓库扫描失败" : "部分仓库扫描异常",
+    summary: `上轮有 ${count} 个仓库扫描失败，${next}。`,
+    label: all ? "全部失败" : "部分失败",
+  };
+}
+
 // 后台故障优先于扫描中和暂停，避免进程在线掩盖实际任务已经停止。
 export function runtimeHealth(status: RuntimeStatus, reconnect: OverviewReconnect = "idle") {
   const alerts: RuntimeAlert[] = [];
@@ -58,18 +74,21 @@ export function runtimeHealth(status: RuntimeStatus, reconnect: OverviewReconnec
     : updateIndicator(status.backend_update) ?? (reconnect === "waiting"
       ? { label: "正在恢复连接", note: "等待概览数据更新", tone: "busy" } : null);
   const hasError = alerts.length > 0 || reconnect === "timeout";
+  const scanWarning = repositoryWarning(status);
   const title = alerts.length ? "后台运行异常" : reconnect === "timeout" ? "后台重连超时"
     : reconnect === "waiting" ? "后台正在更新"
-    : status.paused ? "扫描已暂停" : status.running_cycle ? "正在扫描" : status.dispatching_events ? "Agent 调度进行中" : "服务运行正常";
+    : status.paused ? "扫描已暂停" : scanWarning ? scanWarning.title
+    : status.running_cycle ? "正在扫描" : status.dispatching_events ? "Agent 调度进行中" : "服务运行正常";
   const scanner = status.background_tasks?.scanner;
   const scanFailed = Boolean(status.last_error || scanner?.error || scanner?.state === "stopped");
   return {
     alerts,
     hasError,
+    scanWarning,
     title,
-    sidebarLabel: update?.label ?? (hasError ? "后台异常" : status.paused ? "已暂停" : "后台在线"),
+    sidebarLabel: update?.label ?? (hasError ? "后台异常" : status.paused ? "已暂停" : scanWarning ? "扫描告警" : "后台在线"),
     sidebarNote: update?.note,
-    sidebarTone: hasError ? "error" : update?.tone ?? (status.paused ? "paused" : status.running_cycle || status.dispatching_events ? "busy" : ""),
-    scanLabel: scanFailed ? "异常" : status.running_cycle ? "进行中" : "已结束",
+    sidebarTone: hasError ? "error" : update?.tone ?? (status.paused ? "paused" : scanWarning ? "warning" : status.running_cycle || status.dispatching_events ? "busy" : ""),
+    scanLabel: scanFailed ? "异常" : status.running_cycle ? "进行中" : scanWarning?.label ?? "已结束",
   };
 }

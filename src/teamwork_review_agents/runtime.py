@@ -489,8 +489,10 @@ class BackgroundRuntime:
             finally:
                 self._scanning_orchestrator = None
             self.last_summary = summary.to_dict()
-            self.last_error = "; ".join(summary.errors) if summary.errors else None
-            if not summary.errors:
+            # 仓库失败随本轮摘要展示。只有后台自身的故障才让扫描循环保持异常状态。
+            warnings = set(summary.repository_failures.values())
+            self.last_error = "; ".join(error for error in summary.errors if error not in warnings) or None
+            if not self.last_error:
                 self._clear_worker_failure("scanner")
         except Exception as exc:
             self.last_error = self._failure_message(exc)

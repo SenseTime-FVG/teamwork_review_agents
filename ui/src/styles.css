@@ -45,6 +45,7 @@ code, .mono { font-family: "SFMono-Regular", Consolas, monospace; }
 .service-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px rgba(96, 211, 148, .1); }
 .service-dot.busy { background: var(--blue); animation: pulse 1.4s infinite; }
 .service-dot.paused { background: var(--orange); box-shadow: 0 0 0 4px rgba(242, 166, 90, .1); }
+.service-dot.warning { background: #f5c65c; box-shadow: 0 0 0 4px rgba(245, 198, 92, .12); }
 .service-dot.error { background: #ff8585; box-shadow: 0 0 0 4px rgba(255, 133, 133, .12); }
 
 .main { min-width: 0; }
@@ -97,6 +98,10 @@ code, .mono { font-family: "SFMono-Regular", Consolas, monospace; }
 .hero-card h1 { margin: 8px 0 6px; color: #edf9f2; font-size: 27px; letter-spacing: -.035em; }
 .hero-card p { margin: 0; color: #90a89b; font-size: 12px; }
 .hero-card.unhealthy { border-color: #7b3b44; background: linear-gradient(115deg, #321b22, #111923); }
+/* 单仓扫描告警不使用后台任务退出的红色样式。 */
+.hero-card.scan-warning { border-color: #715b2b; background: linear-gradient(115deg, #302817, #111923); }
+.hero-card.scan-warning h1, .alert.scan-warning strong { color: #ffdb80; }
+.hero-card.scan-warning p { color: #bcaf8e; }
 .button-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .button { border: 1px solid transparent; border-radius: 8px; padding: 9px 14px; font-size: 12px; font-weight: 700; cursor: pointer; transition: .15s ease; white-space: nowrap; }
 .button:hover:not(:disabled) { transform: translateY(-1px); }
@@ -1005,6 +1010,7 @@ tbody tr:last-child td { border-bottom: 0; }
 
 .alert { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 16px; padding: 11px 14px; border: 1px solid; border-radius: 8px; font-size: 11px; }
 .alert.error { color: #ffaaaa; border-color: #603036; background: #211216; }
+.alert.scan-warning { color: #e0cda0; border-color: #604f2a; background: #211d13; }
 /* 后台故障原因和重试时间分行，长数据库路径也不能撑出告警框。 */
 .alert.runtime-health-alert { display: block; line-height: 1.7; overflow-wrap: anywhere; }
 .alert.success { color: #91e6b7; border-color: #28563d; background: #10241a; }
