@@ -726,6 +726,77 @@ def test_overview_lists_support_configurable_sorting(
         store.list_events(sort_direction="sideways")
 
 
+def test_event_page_upgrade_and_stable_order(tmp_path) -> None:
+    """旧事件补索引后仍按绝对时间、仓库和编号稳定翻页，空时间始终排最后。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    with store.connect() as connection:
+        # 模拟索引上线前同一时刻写入的事件，最后一条缺少历史时间。
+        connection.execute("DROP INDEX idx_event_inbox_timeline")
+        connection.execute("DROP INDEX idx_event_inbox_status_repository")
+        connection.executemany(
+            """INSERT INTO event_inbox
+               (event_id, event_type, repository_id, number, payload, created_at, updated_at)
+               VALUES (?, 'change_request.updated', ?, ?, json_object('occurred_at', ?), ?, 1)""",
+            [
+                ("a", "demo", 2, "2026-08-01T08:00:00Z", 1),
+                ("b", "demo", 2, "2026-08-01T16:00:00+08:00", 1),
+                ("c", "demo", 2, "2026-08-01T08:00:00Z", 2),
+                ("d", "demo", 3, "2026-08-01T08:00:00Z", 1),
+                ("e", "other", 4, "2026-08-01T08:00:00Z", 1),
+                ("f", "demo", 1, "2026-08-01T09:00:00Z", 1),
+                ("g", "demo", 5, None, 1),
+            ],
+        )
+    store.initialize()
+    store.initialize()
+    for direction, expected in [("desc", "fdcbaeg"), ("asc", "dcbaefg")]:
+        ids = [
+            row["event_id"]
+            for offset in range(0, 8, 2)
+            for row in store.list_events(2, offset=offset, sort_direction=direction)
+        ]
+        assert ids == list(expected)
+    assert store.count_events(repository_id="demo", status=["pending", "failed"]) == 6
+    assert store.count_events(number=2, status=["pending", "failed"]) == 3
+    assert [row["event_id"] for row in store.list_events(2, number=2, status="pending")] == ["c", "b"]
+    assert store.list_events(1, offset=6, repository_id="demo") == []
+
+
+def test_event_page_filters_before_aggregating_dispatch_and_ci(tmp_path, snapshot_factory) -> None:
+    """跨页只汇总本页的调度记录、最新 CI，过滤和排序先于分页。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    for number in (1, 2, 3, 4):
+        snapshot = snapshot_factory(number=number)
+        event = detect_events(None, snapshot, emit_initial=True)[0]
+        store.save_snapshot_and_events(snapshot, [event])
+        # 3 号不匹配，其他事件都有不同数量的待执行任务。
+        store.record_event_dispatches(
+            [event.id],
+            [] if number == 3 else [
+                (event.id, f"key-{number}-{i}", "review", "reviewer") for i in range(number)
+            ],
+        )
+        for attempt in (1, 2):
+            run_id = f"ci-{number}-{attempt}"
+            store.begin_preflight_run(
+                proposed_run_id=run_id, idempotency_key=run_id, event_id=event.id,
+                repository_id=snapshot.repository_id, number=number, head_sha=snapshot.head_sha,
+                config_revision="test", max_attempts=1,
+            )
+    filters = {"repository_id": snapshot.repository_id, "status": ["pending", "triggered"]}
+    assert store.count_events(**filters) == 3
+    page = store.list_events(1, offset=1, sort_by="number", **filters)
+    assert len(page) == 1
+    assert page[0]["number"] == 2
+    assert page[0]["trigger_count"] == page[0]["agent_queued_count"] == 2
+    assert page[0]["preflight_run_id"] == "ci-2-2"
+    assert page == store.list_events(None, event_id=page[0]["event_id"])
+
+
 def test_event_claim_respects_attempt_limit(tmp_path, snapshot_factory) -> None:
     store = StateStore(tmp_path / "state.db")
     store.initialize()

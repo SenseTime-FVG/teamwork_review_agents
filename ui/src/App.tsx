@@ -244,6 +244,15 @@ function useOverviewFilter(list: OverviewList) {
   return [filter, setFilter] as const;
 }
 
+// 筛选变化只立即刷新对应的数据源，其余列表和统计按自己的节奏轮询。
+function useOverviewPolling(refresh: () => Promise<void>) {
+  useEffect(() => {
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 3000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
+}
+
 let bodyScrollLockCount = 0;
 let bodyScrollOriginalOverflow: string | null = null;
 
@@ -10776,7 +10785,7 @@ export default function App() {
   }, [reconnect]);
   // 三个数据源独立接收结果；只更新记录和分页，不重载配置或清空跨页选择。
   const changeRequestRefresher = useMemo(() => createOverviewRefresher(
-    (path) => api<PaginatedOverviewResponse<ChangeRequestRecord>>(path, { cache: "no-store" }),
+    (path, signal) => api<PaginatedOverviewResponse<ChangeRequestRecord>>(path, { cache: "no-store", signal }),
     (result) => {
       setChangeRequests(result.items);
       setChangeRequestPage(result);
@@ -10785,7 +10794,7 @@ export default function App() {
     setChangeRequestRefresh,
   ), []);
   const eventRefresher = useMemo(() => createOverviewRefresher(
-    (path) => api<PaginatedOverviewResponse<EventRecord>>(path, { cache: "no-store" }),
+    (path, signal) => api<PaginatedOverviewResponse<EventRecord>>(path, { cache: "no-store", signal }),
     (result) => {
       setEvents(result.items);
       setEventPage(result);
@@ -10794,7 +10803,7 @@ export default function App() {
     setEventRefresh,
   ), []);
   const statusRefresher = useMemo(() => createOverviewRefresher(
-    (path) => api<RuntimeStatus>(path, { cache: "no-store" }),
+    (path, signal) => api<RuntimeStatus>(path, { cache: "no-store", signal }),
     setOverviewStatus,
     setStatusRefresh,
   ), []);
@@ -10972,11 +10981,9 @@ export default function App() {
     const timer = window.setInterval(() => { void refreshOperationalData().catch(() => undefined); }, 3000);
     return () => window.clearInterval(timer);
   }, [refreshOperationalData]);
-  useEffect(() => {
-    void refreshOverviewData();
-    const timer = window.setInterval(() => { void refreshOverviewData(); }, 3000);
-    return () => window.clearInterval(timer);
-  }, [refreshOverviewData]);
+  useOverviewPolling(refreshOverviewStatus);
+  useOverviewPolling(refreshChangeRequests);
+  useOverviewPolling(refreshEvents);
   useEffect(() => {
     setSelectedChangeRequests((current) => refreshOverviewSelection(current, changeRequests, (item) => item.snapshot_key));
   }, [changeRequests]);
