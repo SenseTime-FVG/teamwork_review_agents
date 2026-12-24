@@ -10,6 +10,10 @@ test("旧配置呈现独立的事件保留默认值，输入只修改对应的�
     ["event_retention_days", 60],
     ["unmatched_event_retention_days", 30],
     ["event_retention_limit", 10000],
+    ["standalone_ci_retention_days", 60],
+    ["standalone_ci_retention_limit", 5000],
+    ["standalone_agent_retention_days", 60],
+    ["standalone_agent_retention_limit", 5000],
   ]) {
     assert.ok(defaults.includes(`${key}: ${value}`));
     assert.ok(app.includes(`min={1} value={Number(props.document.web.${key})} onChange={(value) => patchSection("web", "${key}", Number(value))}`));

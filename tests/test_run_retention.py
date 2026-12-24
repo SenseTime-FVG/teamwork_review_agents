@@ -1,0 +1,177 @@
+"""运行按最后引用清理，独立任务按结束时间和数量清理。"""
+
+import sqlite3
+
+import pytest
+from pydantic import ValidationError
+
+from teamwork_review_agents.config import WebConfig
+from teamwork_review_agents.events import detect_events
+from teamwork_review_agents.state import StateStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    """不依赖开发机的运行数据。"""
+
+    store = StateStore(tmp_path / "test.db")
+    store.initialize()
+    return store
+
+
+def prune(store, limit=5000):
+    """用固定期限验证边界。"""
+
+    return store.prune_run_history(
+        ci_cutoff=100, agent_cutoff=100, ci_limit=limit, agent_limit=limit, max_attempts=3,
+    )
+
+
+def ci(db, name, *, event=None, end=200, status="success"):
+    """无事件表示独立手动 CI。"""
+
+    db.execute("""INSERT INTO preflight_runs
+        (run_id,idempotency_key,event_id,repository_id,number,head_sha,config_revision,trigger_source,
+         status,output,started_at,finished_at)
+        VALUES (?,?,?,'demo',?,'head','config',?,?,'历史输出',1,?)""",
+        (name, name, event, 1 if event else None, "event" if event else "manual", status, end))
+
+
+def agent(db, name, *, root=None, event=None, end=200, status="completed"):
+    """创建根或子任务，子任务可能没有独立事件。"""
+
+    db.execute("""INSERT INTO agent_runs
+        (run_id,root_run_id,parent_run_id,idempotency_key,event_id,agent_name,resource_key,trigger_source,
+         status,prompt,events,started_at,finished_at)
+        VALUES (?,?,?,?,?,'review','resource',?,?,'','[1]',1,?)""",
+        (name, root or name, root, name, event, "event" if event else "schedule", status, end))
+
+
+def test_run_retention_config():
+    """旧配置获得独立默认值，拒绝把零和布尔值当作可用上限。"""
+
+    for kind in ("ci", "agent"):
+        for metric, default in [("days", 60), ("limit", 5000)]:
+            field = f"standalone_{kind}_retention_{metric}"
+            assert getattr(WebConfig(), field) == default
+            for value in (False, -1, 0, 1.5):
+                with pytest.raises(ValidationError):
+                    WebConfig(**{field: value})
+
+
+def test_last_reference_and_cached_conclusion(store, snapshot_factory):
+    """先删最初来源，其他事件仍能读 CI、诊断、Agent 和完整任务树。"""
+
+    snap = snapshot_factory(number=1, head_sha="head")
+    first = detect_events(None, snap, emit_initial=True)[0]
+    second = first.model_copy(update={"id": "second"})
+    store.save_snapshot_and_events(snap, [first, second])
+    with store.connect() as db:
+        ci(db, "ci", event=first.id, end=10, status="failure")
+        agent(db, "root", event=first.id, end=10)
+        agent(db, "child", root="root", end=10)
+        agent(db, "diag", event=first.id, end=10)
+        db.execute("INSERT INTO event_agent_dispatches VALUES ('second','root','rule','review',1)")
+        db.execute("INSERT INTO event_preflight_links(event_id,run_id,reused,linked_at) VALUES ('second','ci',1,1)")
+        db.execute("""INSERT INTO preflight_diagnoses(preflight_run_id,agent_name,status,agent_run_id,created_at)
+                     VALUES ('ci','diagnoser','completed','diag',1)""")
+        db.execute("""INSERT INTO preflight_step_runs(run_id,step_index,name,command,status)
+                      VALUES ('ci',1,'test','check','failure')""")
+        db.execute("UPDATE event_inbox SET status='completed', updated_at=CASE WHEN event_id='second' THEN 20 ELSE 1 END")
+    store.append_run_log("child", stream="test", event_type="output", payload="消息")
+    store.append_preflight_log("ci", stream="test", event_type="output", payload="日志")
+    assert store.prune_events(older_than=10, unmatched_older_than=10, max_events=1, max_attempts=3) == 1
+    assert prune(store) == (0, 0)
+    assert store.get_preflight_run("ci") and store.get_run("child")
+    assert store.prune_events(older_than=21, unmatched_older_than=21, max_events=1, max_attempts=3) == 1
+    assert prune(store) == (1, 3)
+    assert prune(store) == (0, 0)
+    assert store.get_preflight_run("ci") is None and store.get_run("root") is None
+    assert store.load_event_context(first.id) is None
+    assert store.expired_preflight_checkout("demo", "head", 20)
+    with store.connect() as db:
+        for table in ("agent_runs", "preflight_step_runs", "preflight_logs", "run_logs", "preflight_diagnoses"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    # 清理不放开旧事件的幂等键。后续真实事件复用结论，不恢复正文。
+    assert store.enqueue_events([first]) == 0
+    third = first.model_copy(update={"id": "third"})
+    assert store.restore_preflight_result("ci", third) is None
+    store.enqueue_events([third])
+    assert store.restore_preflight_result("different-key", third) is None
+    cached = store.restore_preflight_result("ci", third)
+    assert cached.status == "failure" and cached.history_expired and not cached.output
+    assert prune(store) == (0, 0)
+
+
+def test_independent_limits_and_expiry(store):
+    """各类独立上限分别计数，优先按期限回收，Agent 按最后结束时间整树删除。"""
+
+    with store.connect() as db:
+        for n in [100, 101, 102, 103]:
+            ci(db, f"ci-{n}", end=n)
+            agent(db, f"a-{n}", end=n)
+        agent(db, "sub", root="a-100", end=104)
+    assert prune(store, 4) == (1, 1)
+    assert store.get_run("a-101") is None and store.get_run("a-100")
+    assert prune(store, 2) == (1, 2)
+    assert prune(store, 1) == (1, 2)
+    assert store.get_run("sub") is None and store.get_preflight_run("ci-103")
+
+
+def test_defer_active_work_and_preserve_tree(store):
+    """运行、重试、投递、工作区及子任务均能阻止整组被清理。"""
+
+    with store.connect() as db:
+        agent(db, "parent", event="gone")
+        agent(db, "child", root="parent", status="running", end=None)
+        agent(db, "failed", event="gone", status="failed")
+        agent(db, "retained", event="gone")
+        db.execute("UPDATE agent_runs SET workspace_status='retained' WHERE run_id='retained'")
+        ci(db, "busy", event="gone", status="running", end=None)
+        ci(db, "upload", event="gone")
+        ci(db, "retry", event="gone", status="error")
+        ci(db, "diagnose", event="gone")
+        db.execute("INSERT INTO preflight_log_deliveries(run_id,ci_attempt) VALUES ('upload',1)")
+        db.execute("""INSERT INTO preflight_diagnoses(preflight_run_id,agent_name,status,created_at)
+                      VALUES ('diagnose','diagnoser','running',1)""")
+    assert prune(store) == (0, 0)
+    with store.connect() as db:
+        db.execute("UPDATE agent_runs SET workspace_status='removed',status='completed',finished_at=200")
+        db.execute("UPDATE preflight_runs SET status='success',finished_at=200")
+        db.execute("UPDATE preflight_log_deliveries SET status='completed'")
+        db.execute("UPDATE preflight_diagnoses SET status='completed'")
+    assert prune(store) == (4, 4)
+
+
+def test_log_expiry_drains_backlog_and_protects_delivery(store):
+    """一次检查能处理超过旧上限的副本，诊断与上传尚需的日志不能提前清理。"""
+
+    with store.connect() as db:
+        for n in range(125):
+            agent(db, f"agent-{n}", end=1)
+            ci(db, f"ci-{n}", end=1)
+        db.execute("INSERT INTO preflight_log_deliveries(run_id,ci_attempt) VALUES ('ci-0',1)")
+        db.executemany("""INSERT INTO preflight_logs(run_id,created_at,stream,event_type,payload)
+                        VALUES (?,1,'stdout','output','日志')""", [("ci-0",), ("ci-1",)] * 2100)
+        agent(db, "running", status="running", end=None)
+    assert store.prune_run_logs(2) == 2100
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM agent_runs WHERE events IS NOT NULL").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM preflight_runs WHERE output!=''").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM preflight_logs WHERE run_id='ci-0'").fetchone()[0] == 2100
+    assert store.prune_run_logs(2) == 0
+
+
+def test_rollback_keeps_run_and_does_not_write_receipt(store):
+    """清理中断不能留下孤立凭据。"""
+
+    with store.connect() as db:
+        ci(db, "ci", event="gone")
+        db.execute("""CREATE TRIGGER stop BEFORE DELETE ON preflight_runs
+                    BEGIN SELECT RAISE(ABORT,'模拟写入异常'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        prune(store)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM preflight_receipts").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM preflight_runs").fetchone()[0] == 1

@@ -38,7 +38,7 @@ async def diagnose_ci_failure(
 
     repository = config.repository_map()[event.repository_id]
     settings = repository.preflight
-    if not settings.failure_diagnosis_enabled:
+    if not settings.failure_diagnosis_enabled or result.history_expired:
         return False
     run = await asyncio.to_thread(store.get_preflight_run, result.run_id)
     if run is None or run["trigger_source"] != "event":

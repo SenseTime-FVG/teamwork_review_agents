@@ -920,7 +920,7 @@ def _load_reusable_preflight(
 ) -> PreflightResult | None:
     """首次命中等效的旧记录时迁移其幂等键，保留运行和事件关联。"""
 
-    cached = store.load_preflight_result(key)
+    cached = store.load_preflight_result(key) or store.restore_preflight_result(key, event)
     if cached is not None:
         return cached
     head = event.current_snapshot.head_sha
@@ -1562,7 +1562,7 @@ class PreflightExecutor:
                         self.store.park_preflight_for_disk, cached.run_id, cached.disk_wait,
                     )
                 return cached.model_copy(update={"reused": True})
-            if cached.status == "superseded":
+            if cached.status == "superseded" or cached.history_expired:
                 return cached.model_copy(update={"reused": True})
             if cached.status_published:
                 await self._sync_failure_comment_safely(

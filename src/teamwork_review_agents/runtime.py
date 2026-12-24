@@ -49,6 +49,8 @@ class BackgroundRuntime:
         self._dispatch_event = asyncio.Event()
         # 长任务跨越多轮扫描时，扫描与调度共用一个清理入口。
         self._event_cleanup_lock = asyncio.Lock()
+        # 日志分块数量远多于运行行数。仅在首次检查、调整期限或距上次满一小时后遍历。
+        self._last_log_cleanup: tuple[int, float] | None = None
         # 不同配置快照共享仓库扫描进度，唤醒时仍只有一个调度循环。
         self._scan_barriers: dict[tuple[str, str], asyncio.Event] = {}
         self._schedule_wake_event = asyncio.Event()
@@ -534,8 +536,6 @@ class BackgroundRuntime:
             finally:
                 self._active_orchestrators.discard(orchestrator)
             # 清理也是本轮调度的一部分，防止自动更新或仓库迁移在清理中途启动。
-            cutoff = time.time() - self.manager.config.web.log_retention_days * 86400
-            await asyncio.to_thread(self.store.prune_run_logs, cutoff)
             await self._prune_events()
             self.last_dispatch_summary = summary.to_dict()
             self.last_dispatch_error = "; ".join(summary.errors) if summary.errors else None
@@ -563,6 +563,22 @@ class BackgroundRuntime:
                 max_events=config.web.event_retention_limit,
                 max_attempts=config.runtime.event_retry_count + 1,
             )
+            # 即使本轮没有过期事件，也要接续处理旧数据、独立任务和已解除保护的记录。
+            ci, agents = await asyncio.to_thread(
+                self.store.prune_run_history,
+                ci_cutoff=now - config.web.standalone_ci_retention_days * 86400,
+                ci_limit=config.web.standalone_ci_retention_limit,
+                agent_cutoff=now - config.web.standalone_agent_retention_days * 86400,
+                agent_limit=config.web.standalone_agent_retention_limit,
+                max_attempts=config.runtime.event_retry_count + 1,
+            )
+            if ci or agents:
+                LOGGER.info("本轮已清理 %d 条 CI 和 %d 条 Agent 运行记录", ci, agents)
+            days = config.web.log_retention_days
+            last = self._last_log_cleanup
+            if last is None or last[0] != days or time.monotonic() - last[1] >= 3600:
+                await asyncio.to_thread(self.store.prune_run_logs, now - days * 86400)
+                self._last_log_cleanup = (days, time.monotonic())
         if removed:
             LOGGER.info("本轮已清理 %d 条到期或超出总数上限的终态事件", removed)
 
