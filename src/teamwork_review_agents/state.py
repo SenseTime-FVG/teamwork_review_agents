@@ -8,10 +8,12 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 from .agent_performance import agent_performance
+from .ci_analysis import analyze_test_timings, config_change_reason
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
 from .models import (
     AgentResult,
@@ -61,6 +63,9 @@ class StateStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        # 详情轮询只缓存汇总和原因，原日志和历史配置不进入缓存。
+        self._test_timings = lru_cache(maxsize=32)(self._read_test_timings)
+        self._config_change = lru_cache(maxsize=64)(self._compare_ci_versions)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -1601,21 +1606,36 @@ class StateStore:
         self,
         max_attempts: int,
         limit: int = 100,
+        *,
+        scanning: Sequence[tuple[str, str]] = (),
     ) -> list[tuple[str, int]]:
         """按最早事件顺序返回存在待处理工作的变更请求。"""
 
+        # 在分页前排除仍在写入的自动批次，避免慢仓的前 100 个 PR 挡住已扫完的仓库。
+        exclusion = ""
+        parameters: list[Any] = [max_attempts]
+        if scanning:
+            pairs = ", ".join("(?, ?)" for _ in scanning)
+            exclusion = f"""
+                AND (json_extract(payload, '$.origin') = 'manual'
+                     OR (repository_id, COALESCE(json_extract(payload, '$.batch_id'), ''))
+                        NOT IN (VALUES {pairs}))
+            """
+            for pair in scanning:
+                parameters.extend(pair)
         with self.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT repository_id, number, MIN(created_at) AS first_created_at
                 FROM event_inbox
-                WHERE status = 'pending'
-                   OR (status = 'failed' AND attempts < ? AND retryable = 1)
+                WHERE (status = 'pending'
+                   OR (status = 'failed' AND attempts < ? AND retryable = 1))
+                {exclusion}
                 GROUP BY repository_id, number
                 ORDER BY first_created_at ASC, repository_id ASC, number ASC
                 LIMIT ?
                 """,
-                (max_attempts, limit),
+                (*parameters, limit),
             ).fetchall()
         return [(str(row["repository_id"]), int(row["number"])) for row in rows]
 
@@ -4577,6 +4597,50 @@ class StateStore:
             ).fetchone()
         return int(row["count"])
 
+    def _read_test_timings(
+        self, run_id: str, finished_at: float, steps: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """结束时间区分复用同一运行 ID 的不同重试，流式读取保留的脱敏输出。"""
+
+        return analyze_test_timings(self.iter_preflight_output(run_id), set(steps))
+
+    def _compare_ci_versions(self, repo: str, previous: str, current: str) -> str:
+        """两版历史均可读取时才细分变更，避免把无关配置保存当成重跑原因。"""
+
+        versions = [self.get_config_version(rev) for rev in (previous, current)]
+        return config_change_reason(repo, [v["content"] for v in versions if v])
+
+    def _preflight_reason(self, connection: sqlite3.Connection, run: sqlite3.Row) -> str:
+        """解释原始执行，与后续事件对本次结果的复用分开显示，不参与幂等判断。"""
+
+        if run["trigger_source"] == "manual":
+            return "manual"
+        if run["attempts"] > 1:
+            return "retry"
+        prior = connection.execute(
+            """
+            SELECT head_sha, source_generation, config_revision, status
+            FROM preflight_runs
+            WHERE repository_id = ? AND number = ? AND trigger_source = 'event'
+              AND started_at < ?
+            ORDER BY (head_sha = ?) DESC, started_at DESC LIMIT 1
+            """,
+            (run["repository_id"], run["number"], run["started_at"], run["head_sha"]),
+        ).fetchone()
+        if prior is None:
+            return "no_history"
+        if prior["head_sha"] != run["head_sha"]:
+            return "source_changed"
+        if prior["source_generation"] != run["source_generation"]:
+            return "source_switched"
+        if prior["config_revision"] != run["config_revision"]:
+            reason = self._config_change(run["repository_id"], prior["config_revision"], run["config_revision"])
+            if reason != "no_match":
+                return reason
+        if prior["status"] in {"cancelled", "superseded", "error"}:
+            return "previous_incomplete"
+        return "no_match"
+
     def get_event_detail(self, event_id: str) -> dict[str, Any] | None:
         """按需返回单个事件、Agent 调度和全部 CI 摘要。"""
 
@@ -4644,6 +4708,7 @@ class StateStore:
                 """
                 SELECT preflight.run_id, preflight.repository_id,
                        preflight.number, preflight.head_sha,
+                       preflight.source_generation, preflight.trigger_source,
                        preflight.config_revision, preflight.status,
                        preflight.attempts, preflight.failed_step,
                        preflight.exit_code,
@@ -4671,7 +4736,10 @@ class StateStore:
                 """,
                 (event_id,),
             ).fetchall()
-        preflights = [dict(row) for row in preflight_rows]
+            preflights = [
+                {**dict(row), "reuse_reason": "reused" if row["reused"] else self._preflight_reason(connection, row)}
+                for row in preflight_rows
+            ]
         return {
             **records[0],
             "change_request_url": (
@@ -4842,6 +4910,9 @@ class StateStore:
                     (run_id, diagnosis["attempt"]),
                 )]
             history = {}
+            analysis: dict[str, Any] = {}
+            if include_history:
+                analysis["reuse_reason"] = self._preflight_reason(connection, row)
             if include_history and step_rows:
                 samples = connection.execute(
                     """
@@ -4870,8 +4941,14 @@ class StateStore:
                 command = []
             step["command"] = command if isinstance(command, list) else []
             steps.append(step)
+        # 实时输出、日志下载与结果回写均不读取历史日志，终态详情才做文件级统计。
+        if include_history and row["finished_at"] is not None and row["status"] != "waiting_for_space":
+            timings = self._test_timings(run_id, row["finished_at"], tuple(step["name"] for step in steps))
+            if timings:
+                analysis["test_timings"] = timings
         return {
             **dict(row),
+            **analysis,
             "performance": json.loads(row["performance"]) if row["performance"] else None,
             "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None,
             "linked_events": [dict(event_row) for event_row in event_rows],

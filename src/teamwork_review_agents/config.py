@@ -106,6 +106,8 @@ class ScannerConfig(BaseModel):
     """轮询扫描配置。"""
 
     interval_seconds: PositiveInt = 300
+    # 只限制同时扫描的仓库数量，CI 命令和 Agent 使用各自的调度额度。
+    max_concurrent_repositories: PositiveInt = 2
     max_items_per_repository: PositiveInt = 100
     api_page_size: int = Field(default=50, ge=1, le=100)
     emit_initial_events: bool = False

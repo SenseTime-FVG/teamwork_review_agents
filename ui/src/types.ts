@@ -805,6 +805,8 @@ export type EventAgentRunSummary = QueueTiming & {
 };
 
 export type EventPreflightSummary = QueueTiming & {
+  // 同一运行在不同事件中可分别表示新执行和复用。
+  reuse_reason?: string;
   // 历史记录可能没有本轮命令的采样峰值。
   peak_rss_bytes?: number | null;
   run_id: string;
@@ -883,6 +885,13 @@ export type PreflightStepRunDetail = {
 };
 
 export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" | "reused_event_count" | "peak_rss_bytes"> & {
+  // 仅终态且日志含测试器计时的详情才有测试分析。
+  reuse_reason?: string;
+  test_timings?: {
+    shards: { index: number; total: number; files: number; seconds: number; step: string }[];
+    slow_files: { kind: "Bun" | "pytest"; path: string; step: string; shard: string; samples: number; seconds: number }[];
+    partial: boolean;
+  };
   // 兼容旧记录及未进入执行阶段的运行。
   performance?: {
     snapshot?: "disabled" | "miss" | "hit" | "fallback" | "save_failed" | "interrupted";

@@ -16,6 +16,7 @@ import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
 import { agentTimingLive, durationLabel, eventTimeline, shouldRefreshEventDetail } from "./agentPerformance";
 import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
+import { ciExecutionSummary, ciReason } from "./ciAnalysis";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { buildRunTimeline } from "./runTimeline";
 import type { MessageFilter } from "./runTimeline";
@@ -332,6 +333,7 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
     database: value.database ?? { path: "../data/teamwork-review-agents.db" },
     scanner: {
       interval_seconds: 300,
+      max_concurrent_repositories: 2,
       max_items_per_repository: maxItems,
       emit_initial_events: false,
       ...scannerInput,
@@ -2652,6 +2654,7 @@ function GlobalEnvironment(props: {
         <div className="section-title-row"><div><h2>后台与扫描设置</h2><p>这些值保存后由常驻进程热加载。</p></div></div>
         <div className="form-grid three">
           <Field label="扫描间隔（分钟）" type="number" value={Number(props.document.scanner.interval_seconds) / 60} onChange={(value) => patchSection("scanner", "interval_seconds", Math.round(Number(value) * 60))} help="默认每 5 分钟扫描一次；服务启动后会先立即扫描" />
+          <Field label="同时扫描的仓库数" type="number" min={1} value={Number(props.document.scanner.max_concurrent_repositories)} onChange={(value) => patchSection("scanner", "max_concurrent_repositories", Number(value))} help="默认 2，设为 1 可逐仓扫描。CI 命令和 Agent 的并发数单独设置。" />
           <Field label="每个仓库每轮最多扫描 MR / PR" type="number" value={Number(props.document.scanner.max_items_per_repository ?? 100)} onChange={(value) => patchSection("scanner", "max_items_per_repository", Number(value))} help="默认 100 条；后台自动分页，并在到达上次成功扫描时间后提前停止" />
           <Field label="配置检测（秒）" type="number" value={Number(props.document.web.config_poll_seconds)} onChange={(value) => patchSection("web", "config_poll_seconds", Number(value))} />
           <Field label="日志保留（天）" type="number" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
@@ -9541,6 +9544,7 @@ function EventDetailDrawer(props: {
                         <button type="button" className="event-record-card event-execution-card" onClick={() => onOpenPreflight(preflight.run_id)}>
                           <span>
                             <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
+                            {ciReason(preflight.reuse_reason) && <small className="ci-reason">{ciReason(preflight.reuse_reason)}</small>}
                             <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
                             {preflight.peak_rss_bytes != null && <small>内存峰值 {gitBytesText(preflight.peak_rss_bytes)}</small>}
                           </span>
@@ -9601,8 +9605,42 @@ function EventDetailDrawer(props: {
   );
 }
 
+// 并行测试按测试器报告的耗时比较，避免使用分片日志打印顺序推算耗时。
+function CITestTimings({ timings }: { timings: NonNullable<PreflightRunDetail["test_timings"]> }) {
+  const { shards, slow_files: files } = timings;
+  const longest = Math.max(0, ...shards.map(shard => shard.seconds));
+  return <>
+    {!!shards.length && <details className="ci-options">
+      <summary>分片耗时 <span>共 {shards.length} 条记录 · 最慢 {durationLabel(longest)}</span></summary>
+      <dl className="ci-script-stages ci-shards">{shards.map((shard, index) =>
+        <div key={index}>
+          <dt>{shard.step && <small>{shard.step}</small>}分片 {shard.index}/{shard.total} · {shard.files} 个文件</dt>
+          <dd>
+            <span className="ci-shard-track" aria-hidden="true"><i style={{ width: (100 * shard.seconds / (longest || 1)) + "%" }} /></span>
+            {durationLabel(shard.seconds)}
+          </dd>
+        </div>
+      )}</dl>
+      <p className="section-note">按 Bun 报告的分片用时比较，最长的分片占满横条。并行分片耗时不能相加。</p>
+    </details>}
+    {!!files.length && <details className="ci-options">
+      <summary>慢测试 <span>按已报告样本累计耗时排序 · {files.length} 个文件</span></summary>
+      <dl className="ci-script-stages">{files.map(file =>
+        <div key={[file.kind, file.step, file.shard, file.path].join(":")}>
+          <dt><small>{file.kind}{file.step && " · " + file.step}{file.shard && " · 分片 " + file.shard} · {file.samples} 条计时</small>{file.path}</dt>
+          <dd>{durationLabel(file.seconds)}</dd>
+        </div>
+      )}</dl>
+      <p className="section-note">仅累计日志中有耗时的测试，最多列出 10 个文件。pytest 只统计慢测试摘要，实际用时可能不同。</p>
+    </details>}
+    {timings.partial && <p className="section-note">记录数量超过分析上限，以上仅展示部分统计。</p>}
+  </>;
+}
+
 // 历史记录不补零，未执行的阶段不占用详情空间。
-function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["performance"]> }) {
+function CIPerformance({ detail }: { detail: PreflightRunDetail }) {
+  const value = detail.performance ?? {};
+  const reason = ciExecutionSummary(detail);
   const labels = {
     disabled: "未开启", hit: "命中", miss: "未命中", fallback: "已回退", interrupted: "已中断", save_failed: "保存失败",
   };
@@ -9617,7 +9655,7 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
     ["运行环境保存", value.runtime_save_seconds], ["清理", value.cleanup_seconds],
   ] as const;
   // 运行刚创建时只有排队初值，等有可展示的指标后再显示面板。
-  if (!value.snapshot && !value.runtime_cache && value.peak_rss_bytes == null && value.command_limit == null
+  if (!reason && !detail.test_timings && !value.snapshot && !value.runtime_cache && value.peak_rss_bytes == null && value.command_limit == null
       && !value.script_stages?.length && phases.every(([, seconds]) => seconds == null)) return null;
   return <section className="event-detail-section">
     <div className="event-detail-section-title">
@@ -9631,6 +9669,7 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
         </span>}
       </div>
     </div>
+    {reason && <p className="section-note">{reason}</p>}
     <dl className="ci-times">
       {/* 峰值按同一时刻的进程树汇总，历史记录没有样本时不补零。 */}
       {value.peak_rss_bytes != null && <div><dt>内存峰值（RSS）</dt><dd>{gitBytesText(value.peak_rss_bytes)}</dd></div>}
@@ -9653,6 +9692,7 @@ function CIPerformance({ value }: { value: NonNullable<PreflightRunDetail["perfo
       )}</dl>
       <p className="section-note">按日志标题之间的时间估算。并行步骤的耗时可能重叠。</p>
     </details>}
+    {detail.test_timings && <CITestTimings timings={detail.test_timings} />}
   </section>;
 }
 
@@ -9837,7 +9877,7 @@ function PreflightRunDetailDrawer(props: {
           {!detail && !error && <div className="empty tall">正在加载本地 CI 详情…</div>}
           {detail && (
             <>
-              {detail.performance && <CIPerformance value={detail.performance} />}
+              <CIPerformance detail={detail} />
               <section className="event-detail-section preflight-live-section">
                 <div className="event-detail-section-title">
                   <div><span className="eyebrow">LIVE</span><h3>实时执行过程</h3></div>
