@@ -798,6 +798,7 @@ async def run_ci_pipeline(
             )
             restored = await asyncio.to_thread(plan.restore, environment, interrupted)
             performance[key] = "hit" if restored else "miss"
+            performance[f"{key}_reason"] = plan.reason
             return plan, restored
         except WorkspaceSnapshotCancelled:
             performance[key] = "interrupted"
@@ -805,6 +806,7 @@ async def run_ci_pipeline(
         except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
             performance[key] = "fallback"
             reason = str(exc) if isinstance(exc, WorkspaceSnapshotError) else "快照不可用"
+            performance[f"{key}_reason"] = redactor.text(reason)[:200]
             await on_output(f"\n[{label}] {redactor.text(reason)}，继续正常执行。\n")
             return plan, False
         finally:
@@ -849,6 +851,9 @@ async def run_ci_pipeline(
             await on_output("\n[运行环境缓存] 已命中，继续执行全部检查。\n")
             runtime_plan = None
     checked = await execute(False)
+    if checked.status == "success":
+        # 只保留脱敏的正式检查名称，不将命令、环境或可跳过的准备步骤提供给审核。
+        performance["checked_steps"] = [redactor.text(step.name)[:100] for step in ci.steps[:16]]
     if runtime_plan and checked.status == "success" and not interrupted():
         await save(runtime_plan, runtime=True)
         if cancel_check and cancel_check():

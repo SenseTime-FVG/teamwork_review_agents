@@ -32,6 +32,9 @@ CANCEL_SOURCE_ADMINISTRATOR = "administrator"
 CANCEL_SOURCE_SERVICE_SHUTDOWN = "service_shutdown"
 # 兼容历史终态记录，仅此等待状态可以在异常保留期前重新尝试清理。
 TERMINAL_WORKSPACE_PENDING = "运行已结束，等待父子任务释放工作区后清理"
+# 目标分支批量更新时让新提交先取得空位，等待满两分钟后不再让行。
+TARGET_PRIORITY_AGE_SECONDS = 120
+SOURCE_REVIEW_EVENTS = frozenset({"change_request.opened", "change_request.reopened", "change_request.commits_changed"})
 LEGACY_CANCELLED_RETRY_ERROR = (
     "幂等任务已经达到重试上限，当前状态：cancelled"
 )
@@ -600,6 +603,11 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_agent_runs_preparing_repository
                 ON agent_runs(repository_id, event_id, resource_key)
                 WHERE status='preparing'
+            """)
+            # 每次准入只比较同一 Agent 仍在排队的根任务。
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_queued_roots ON agent_runs(agent_name, started_at, event_id)
+                WHERE status='queued' AND parent_run_id IS NULL
             """)
             self._ensure_column(connection, "event_inbox", "queue_reason", "TEXT")
             self._ensure_column(connection, "event_inbox", "unmatched_reason", "TEXT")
@@ -1874,6 +1882,7 @@ class StateStore:
         self,
         connection: sqlite3.Connection,
         checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]],
+        *, queued_key: str | None = None,
     ) -> set[tuple[str, str]]:
         """在登记调度的写事务内按规则复查，已登记的运行及其重试不受影响。"""
 
@@ -1881,7 +1890,8 @@ class StateStore:
         for event_id in dict.fromkeys(key[0] for key in checks):
             dispatched = {
                 row["rule_name"] for row in connection.execute(
-                    "SELECT rule_name FROM event_agent_dispatches WHERE event_id = ?", (event_id,),
+                    """SELECT rule_name FROM event_agent_dispatches WHERE event_id = ?
+                       AND idempotency_key IS NOT ?""", (event_id, queued_key),
                 )
             }
             remaining = {
@@ -2597,6 +2607,36 @@ class StateStore:
             """,
             [(event_id, run_id, int(reused), linked_at, event_id, run_id) for event_id in event_ids],
         )
+
+    def review_check_summary(self, event: ChangeEvent, run_id: str) -> dict[str, list[str]]:
+        """只取本事件实际关联的同源通过记录，历史记录缺失时不根据当前配置猜测。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT p.performance FROM preflight_runs p
+                   JOIN event_preflight_links l ON l.run_id = p.run_id
+                   WHERE p.run_id = ? AND l.event_id = ? AND p.repository_id = ?
+                     AND p.number = ? AND p.head_sha = ? AND p.status = 'success'""",
+                (run_id, event.id, event.repository_id, event.number, event.current_snapshot.head_sha),
+            ).fetchone()
+        if not row or not row[0]:
+            return {}
+        try:
+            stats = json.loads(row[0])
+        except ValueError:
+            return {}
+        if not isinstance(stats, dict):
+            return {}
+        summary = {}
+        steps = stats.get("checked_steps")
+        if isinstance(steps, list):
+            summary["checked_steps"] = [name[:100] for name in steps[:16] if isinstance(name, str)]
+        # 脚本标题来自不可信输出，只作范围线索，不作为测试通过或覆盖的证据。
+        stages = stats.get("script_stages")
+        if isinstance(stages, list):
+            summary["stage_hints"] = [stage["name"][:100] for stage in stages[:16]
+                                      if isinstance(stage, dict) and isinstance(stage.get("name"), str)]
+        return {key: names for key, names in summary.items() if names}
 
     def initialize_preflight_steps(
         self,
@@ -3365,6 +3405,8 @@ class StateStore:
                     row["run_id"],
                 ),
             )
+            if deferred:
+                self._queue_marker(connection, row["run_id"], None)
             connection.commit()
             return RunReservation(
                 row["run_id"],
@@ -3418,6 +3460,54 @@ class StateStore:
                 (json.dumps(context, ensure_ascii=False), run_id),
             )
 
+    @staticmethod
+    def _queue_marker(connection: sqlite3.Connection, run_id: str, reason: str | None) -> None:
+        """只在等待原因变化时追加时间点，和准入事务一同提交，不保存锁键或平台正文。"""
+
+        connection.execute(
+            """INSERT INTO run_logs(run_id, created_at, stream, event_type, payload)
+               VALUES (?, ?, 'system', 'run.queue', json_object('reason', ?))""",
+            (run_id, time.time(), reason),
+        )
+
+    @staticmethod
+    def _queue_priority_wait(
+        connection: sqlite3.Connection, run: sqlite3.Row, *, last_slot: bool,
+    ) -> str | None:
+        """同一审核队列里优先处理源提交。锁冲突、交接、手动触发和诊断均不参与竞争。"""
+
+        if not run["event_id"] or run["trigger_context"] or run["attempts"] != 1:
+            return None
+        current = connection.execute(
+            """SELECT event_type FROM event_inbox WHERE event_id = ?
+               AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'""", (run["event_id"],),
+        ).fetchone()
+        if not current:
+            return None
+        target = current[0] == TARGET_COMMITS_CHANGED_EVENT
+        cutoff = time.time() - TARGET_PRIORITY_AGE_SECONDS
+        if (target and run["started_at"] <= cutoff) or (not target and current[0] not in SOURCE_REVIEW_EVENTS):
+            return None
+        # 已被资源锁挡住的任务不能让可运行的另一条任务空等。老目标任务恢复优先权时
+        # 使用同一个时间分界，避免与源提交互相让行。
+        candidates = connection.execute(
+            """SELECT e.event_type, a.started_at FROM agent_runs a
+               JOIN event_inbox e ON e.event_id = a.event_id
+               WHERE a.status='queued' AND a.parent_run_id IS NULL AND a.agent_name = ?
+                 AND a.run_id <> ? AND a.concurrency_acquired = 0 AND a.cancel_requested = 0
+                 AND (? OR a.repository_id = ?)
+                 AND a.attempts = 1 AND a.trigger_context IS NULL
+                 AND COALESCE(a.queue_reason, '') NOT IN ('repository_lock', 'resource_lock', 'backend_update')
+                 AND COALESCE(json_extract(e.payload, '$.origin'), 'scanner') = 'scanner'""",
+            (run["agent_name"], run["run_id"], last_slot, run["repository_id"]),
+        )
+        for kind, started in candidates:
+            if target and kind in SOURCE_REVIEW_EVENTS:
+                return "source_priority"
+            if not target and kind == TARGET_COMMITS_CHANGED_EVENT and started <= cutoff and started < run["started_at"]:
+                return "aged_priority"
+        return None
+
     def try_acquire_agent_run_capacity(
         self,
         run_id: str,
@@ -3427,6 +3517,7 @@ class StateStore:
         agent_limit: int | None,
         acquire_global: bool,
         lock_groups: Sequence[tuple[str, list[str], str, int]] = (),
+        queue_check: Callable[[ChangeEvent], bool] | None = None,
     ) -> tuple[bool, str | None]:
         """同一事务申请额度和全部租约，未获准的任务不会占用其中任何一项。"""
 
@@ -3434,8 +3525,8 @@ class StateStore:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT agent_name, status, cancel_requested,
-                       concurrency_acquired
+                SELECT run_id, agent_name, status, cancel_requested, queue_reason,
+                       concurrency_acquired, started_at, event_id, trigger_context, attempts, repository_id
                 FROM agent_runs WHERE run_id = ?
                 """,
                 (run_id,),
@@ -3452,6 +3543,7 @@ class StateStore:
                 return True, None
 
             reason: str | None = None
+            last_slot = False
             if acquire_global:
                 global_count = connection.execute(
                     """
@@ -3462,6 +3554,7 @@ class StateStore:
                     """
                 ).fetchone()
                 active_roots = int(global_count["count"])
+                last_slot = active_roots + 1 >= min(global_limit, runtime_limit)
                 if active_roots >= global_limit:
                     reason = "global_concurrency"
                 elif active_roots >= runtime_limit:
@@ -3478,7 +3571,10 @@ class StateStore:
                 ).fetchone()
                 if int(agent_count["count"]) >= agent_limit:
                     reason = "agent_concurrency"
+                last_slot = last_slot or int(agent_count["count"]) + 1 >= agent_limit
 
+            if reason is None and acquire_global:
+                reason = self._queue_priority_wait(connection, row, last_slot=last_slot)
             if reason is None and lock_groups:
                 connection.execute("SAVEPOINT admission")
                 for blocked, keys, owner, ttl in lock_groups:
@@ -3488,6 +3584,13 @@ class StateStore:
                         break
                 connection.execute("RELEASE admission")
             if reason is not None:
+                # 队列满时也能交还过时任务，让同一 PR 后续事件及时进入 CI。
+                if queue_check and self._supersede_queued_agent(connection, run_id, queue_check):
+                    return False, "cross_scan_deduplicated"
+                if reason == row["queue_reason"]:
+                    connection.rollback()
+                    return False, reason
+                self._queue_marker(connection, run_id, reason)
                 connection.execute(
                     """
                     UPDATE agent_runs SET queue_reason = ?
@@ -3498,6 +3601,8 @@ class StateStore:
                 connection.commit()
                 return False, reason
 
+            if row["queue_reason"]:
+                self._queue_marker(connection, run_id, None)
             cursor = connection.execute(
                 """
                 UPDATE agent_runs
@@ -3522,6 +3627,8 @@ class StateStore:
                    WHERE run_id = ? AND parent_run_id IS NULL AND status = 'queued'
                      AND cancel_requested = 0""", (run_id,),
             )
+            if cursor.rowcount:
+                self._queue_marker(connection, run_id, "backend_update")
             return cursor.rowcount == 1
 
     def deferred_schedules(self) -> list[dict[str, str]]:
@@ -3571,10 +3678,53 @@ class StateStore:
             ).fetchone()
         return None if row is None else str(row["status"])
 
-    def _start_agent_phase(self, run_id: str, phase: str) -> bool:
+    def _supersede_queued_agent(
+        self, connection: sqlite3.Connection, run_id: str, check: Callable[[ChangeEvent], bool],
+    ) -> bool:
+        """只允许尚未准备的首轮扫描任务让位，保留排队审计和所属事件的 CI。"""
+
+        run = connection.execute(
+            """SELECT a.event_id, a.rule_name, a.idempotency_key FROM agent_runs a
+               JOIN event_inbox e ON e.event_id = a.event_id
+               JOIN event_agent_dispatches d ON d.event_id = e.event_id AND d.idempotency_key = a.idempotency_key
+               WHERE a.run_id = ? AND a.status = 'queued' AND a.cancel_requested = 0
+                 AND a.parent_run_id IS NULL AND a.attempts = 1 AND a.trigger_context IS NULL
+                 AND a.workspace_path IS NULL AND e.attempts = 1 AND e.status = 'triggered'
+                 AND COALESCE(json_extract(e.payload, '$.origin'), 'scanner') = 'scanner'""", (run_id,),
+        ).fetchone()
+        if not run:
+            return False
+        # 只忽略本条未启动的登记，若同一规则还登记了其他 Agent，保持整组原有语义。
+        if not self._recheck_after_ci(
+            connection, {(run["event_id"], run["rule_name"]): check}, queued_key=run["idempotency_key"],
+        ):
+            return False
+        now = time.time()
+        connection.execute(
+            """UPDATE agent_runs SET status='cancelled', error_code='cross_scan_deduplicated',
+                      error='排队期间已有更新事件，跨轮去重，未启动 Agent', retryable=0,
+                      concurrency_acquired=0, queue_reason=NULL, finished_at=?,
+                      queue_only_seconds=MAX(0, ? - started_at), queue_started_at=NULL,
+                      workspace_status='not-created' WHERE run_id=?""", (now, now, run_id),
+        )
+        # 事件只统计真正启动的调用。原排队记录仍通过 agent_runs.event_id 关联及回收。
+        connection.execute(
+            "DELETE FROM event_agent_dispatches WHERE event_id=? AND idempotency_key=?",
+            (run["event_id"], run["idempotency_key"]),
+        )
+        return True
+
+    def _start_agent_phase(
+        self, run_id: str, phase: str, *, queue_check: Callable[[ChangeEvent], bool] | None = None,
+    ) -> bool | None:
         """首次进入准备或直接运行时结清等待，后续阶段转换保留原值。"""
 
         with self.connect() as connection:
+            if queue_check:
+                # 复查与 queued → preparing 在同一写事务中完成，排除新事件恰好插入的竞态。
+                connection.execute("BEGIN IMMEDIATE")
+                if self._supersede_queued_agent(connection, run_id, queue_check):
+                    return None
             cursor = connection.execute(
                 """
                 UPDATE agent_runs
@@ -3592,12 +3742,14 @@ class StateStore:
     def mark_agent_run_running(self, run_id: str) -> bool:
         """模型即将启动时将 Agent 切换为执行中。"""
 
-        return self._start_agent_phase(run_id, "running")
+        return bool(self._start_agent_phase(run_id, "running"))
 
-    def mark_agent_run_preparing(self, run_id: str) -> bool:
-        """取得并发名额和资源锁后开始准备运行环境。"""
+    def mark_agent_run_preparing(
+        self, run_id: str, *, queue_check: Callable[[ChangeEvent], bool] | None = None,
+    ) -> bool | None:
+        """取得名额和资源锁后准备环境。False 表示已取消，None 表示被更新扫描替代。"""
 
-        return self._start_agent_phase(run_id, "preparing")
+        return self._start_agent_phase(run_id, "preparing", queue_check=queue_check)
 
     def agent_run_cancel_requested(self, run_id: str) -> bool:
         """返回某次运行是否已收到持久化取消请求。"""

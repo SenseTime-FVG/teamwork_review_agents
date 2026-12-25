@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration } from "../src/agentPerformance.ts";
+import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration, queueReasonLabel } from "../src/agentPerformance.ts";
 import type { AgentPerformance, EventDetailRecord, EventPreflightSummary } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -14,6 +14,13 @@ test("耗时按运行顺序展示并跳过缺失阶段", () => {
   const phases = agentPhases(report);
   assert.deepEqual(phases.map(item => item.key), ["startup", "inference", "tools"]);
   assert.equal(phases[0].duration, "< 0.01 秒");
+});
+
+test("队列让行说明与历史等待明细共用文案，不重复累计启动时间", () => {
+  // 排队原因属于初始化内部的耗时。
+  assert.match(queueReasonLabel("source_priority")!, /新提交/);
+  assert.match(queueReasonLabel("aged_priority")!, /等待较久/);
+  assert.deepEqual(agentPhases({ ...report, queue_breakdown: { global_concurrency: 0.002 } }), agentPhases(report));
 });
 
 // 使用同一批运行明细，检查横条宽度不受文字占比四舍五入影响。

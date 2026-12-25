@@ -648,6 +648,8 @@ class Orchestrator:
             inherit_workspace=invocation.rule.inherit_workspace,
             idempotency_key=invocation.idempotency_key,
             local_preflight=local_preflight,
+            # 只有规则授予跨轮去重权限时才会得到复查函数，手动重放不参与。
+            queue_check=_post_ci_check(invocation.rule, event),
         )
 
     async def _diagnose_preflight(self, event: ChangeEvent, result: Any, summary: CycleSummary) -> None:

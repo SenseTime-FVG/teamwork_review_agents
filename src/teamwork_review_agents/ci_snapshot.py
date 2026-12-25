@@ -13,7 +13,7 @@ from .models import stable_hash
 from .preflight_cache import repository_cache_root
 from .workspace_python import relocate_python_script_paths
 from .workspace_snapshot import (
-    WorkspaceSnapshotCancelled, WorkspaceSnapshotError, _dependency_descriptors, _hash_file,
+    WorkspaceSnapshotCancelled, WorkspaceSnapshotError, _dependency_descriptors, _hash_file, _read_metadata,
     create_workspace_snapshot, invalidate_workspace_snapshot, restore_workspace_snapshot,
     workspace_preparation_signature,
 )
@@ -38,6 +38,8 @@ class CISnapshot:
     signature: str
     keys: tuple[str, ...]
     paths: tuple[str, ...]
+    kind: str
+    reason: str = ""
 
     @classmethod
     def plan(
@@ -95,7 +97,32 @@ class CISnapshot:
         root = repository_cache_root(config, repository) / "ci-snapshots"
         if root.is_symlink():
             raise WorkspaceSnapshotError("CI 快照根目录不能是符号链接")
-        return cls(config, source, root, signature, keys, tuple(paths))
+        return cls(config, source, root, signature, keys, tuple(paths), "runtime" if runtime else "snapshot")
+
+    def _miss_reason(self) -> str:
+        """只检查本地元数据，解释现存归档差异。诊断不参与选键，不读取其他请求的产物。"""
+
+        matching_kind = False
+        matching_signature = False
+        try:
+            for path in self.root.iterdir():
+                if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+                    continue
+                meta = _read_metadata(path)
+                if not meta or meta.get("ci_kind") != self.kind:
+                    continue
+                matching_kind = True
+                if meta.get("ci_common_key") == self.keys[0]:
+                    return "相同输入仅有其他请求的隔离缓存"
+                if meta.get("preparation_signature") == self.signature:
+                    matching_signature = True
+        except OSError:
+            return "没有可用缓存"
+        if matching_signature:
+            return "现有缓存的依赖清单或脚本输入不同"
+        if matching_kind:
+            return "现有缓存的命令、环境或目录配置不同"
+        return "没有可比对的同类缓存"
 
     def restore(self, environment: dict[str, str], cancelled: Callable[[], bool]) -> bool:
         """先在同盘空目录校验并解包，再整体移入；失败时撤回已移动的目录。"""
@@ -111,6 +138,7 @@ class CISnapshot:
                 try:
                     metadata = restore_workspace_snapshot(
                         self.config, staged, key, snapshot_root=self.root,
+                        ci_kind=self.kind, ci_common_key=self.keys[0],
                         environment=environment, cancel_check=cancelled,
                     )
                     if not metadata:
@@ -136,7 +164,9 @@ class CISnapshot:
                     for name in reversed(moved):
                         (workspace / name).rename(staging / name)
                     raise
+                self.reason = "命中默认分支预热" if key == self.keys[0] else "命中本请求缓存"
                 return True
+        self.reason = self._miss_reason()
         return False
 
     def save(self, environment: dict[str, str], cancelled: Callable[[], bool]) -> None:
@@ -167,5 +197,6 @@ class CISnapshot:
             raise WorkspaceSnapshotError("CI 快照目录不能是符号链接")
         create_workspace_snapshot(
             self.config, self.repository, self.keys[-1], self.signature,
+            ci_kind=self.kind, ci_common_key=self.keys[0],
             environment=environment, cancel_check=cancelled, snapshot_root=self.root, artifact_paths=paths,
         )

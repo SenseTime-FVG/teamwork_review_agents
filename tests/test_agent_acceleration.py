@@ -193,7 +193,8 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
     target = git(root, "rev-parse", "main")
     calls = []
     detail = {
-        "head": {"sha": heads[0]}, "base": {"ref": "main", "sha": target}, "title": "功能",
+        "head": {"sha": heads[0], "ref": "topic", "repo": {"full_name": "fork/demo"}},
+        "base": {"ref": "main", "sha": "b" * 40}, "title": "功能",
         "state": "open", "comments": ["禁止带入"], "body": "说明 secret-test\n" + "长" * 2500,
     }
 
@@ -203,6 +204,8 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
         calls.append(path)
         if path.endswith("/pulls/7"):
             return detail
+        if path.endswith("/git/ref/heads/main"):
+            return {"object": {"sha": target}}
         if path.endswith("/check-runs"):
             return {"check_runs": []}
         assert path.endswith("/status")
@@ -227,14 +230,16 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
     assert data["platform"]["ci"]["status"] == "pending"
     assert data["git"]["merge_base"] == target
     assert "feature" in data["git"]["numstat"] and heads[0] in data["git"]["commits"]
-    assert len(calls) == 3
+    assert len(calls) == 4
+    assert data["platform"]["target_sha"] == target
+    assert data["platform"]["source_branch"] == "topic" and data["platform"]["source_project"] == "fork/demo"
     detail["head"] = {"sha": heads[1]}
     changed = json.loads((await brief(snapshot)).splitlines()[-1])
     assert changed["platform"]["baseline_changed"] and "git" not in changed
     detail["state"] = "closed"
     skipped = json.loads((await brief(snapshot)).splitlines()[-1])
     assert skipped["platform"]["skip"] and "git" not in skipped
-    assert len(calls) == 5
+    assert len(calls) == 6
 
 
 def test_repository_reads_use_fixed_commit_and_literal_paths(snapshot_factory, remote):
@@ -275,3 +280,111 @@ def test_cache_refuses_mutation_and_new_base(tmp_path, monkeypatch):
     next(tmp_path.glob(".git-base-*/*.pack")).write_bytes(b"changed")
     assert not cache.restore("old", dest)
     assert not list((dest / "pack").iterdir())
+
+
+async def test_batched_repository_reads_share_slots(configured_app_factory, snapshot_factory, remote, monkeypatch):
+    """真实 Git 同批混合读取，多批同时请求仍最多四项，参数越界时一项都不启动。"""
+
+    import os
+    from teamwork_review_agents.model_tools import ModelToolExecutor
+
+    config = configured_app_factory()
+    repo = config.repositories[0]
+    repo.workspace, heads = remote
+    event = detect_events(None, snapshot_factory(head_sha=heads[0]), emit_initial=True)[0]
+    context = InvocationContext(config_path="demo", current_agent="code-reviewer", run_id="r", root_run_id="r",
+                                review_target_sha=git(repo.workspace, "rev-parse", "main"), event=event)
+    executor = ModelToolExecutor(
+        config=config, agent=config.agents["code-reviewer"], repository=repo, context=context,
+        environment={"PATH": os.environ["PATH"]}, managed_sandbox=False,
+        cancel_check=None, progress_callback=lambda: None, invoke_agent_callback=None,
+    )
+    active = peak = started = 0
+    barrier = asyncio.Event()
+    run = executor._run_process
+
+    async def tracked(*args, **kwargs):
+        """在进程调用处固定栅栏，避免依赖调度或机器速度。"""
+
+        nonlocal active, peak, started
+        started += 1
+        active += 1
+        peak = max(active, peak)
+        if active == 4:
+            barrier.set()
+        try:
+            await asyncio.wait_for(barrier.wait(), 3)
+            return await run(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(executor, "_run_process", tracked)
+    items = [{"action": "file", "path": "feature"}, {"action": "search", "query": "feature"},
+             {"action": "diff", "limit": 1}, {"action": "file", "path": "missing"}]
+
+    async def batch(requests):
+        """通过公开的模型工具入口调用。"""
+
+        return await executor.execute("read_repository", {"action": "batch", "requests": requests})
+
+    for bad in [[], items * 2, items[:1] + [{"action": "file", "path": "../escape"}],
+                [{"action": "batch", "requests": items}]]:
+        with pytest.raises(ValueError):
+            await batch(bad)
+    assert not started
+    first, second = await asyncio.gather(batch(items), batch(items))
+    assert first == second and started == 8 and peak == 4 and active == 0
+    file, search, diff, missing = first["results"]
+    assert file["lines"] == ["feature 7"] and "feature 7" in search["lines"][0]
+    assert diff["next_offset"] == 1 and missing["error"]
+
+
+async def test_gitlab_live_target_and_ci(configured_app_factory, snapshot_factory, monkeypatch):
+    """GitLab 目标分支实时查询失败时保留已验证字段，再查时不能复用旧值。"""
+
+    from teamwork_review_agents.review_materials import platform_facts
+
+    config = configured_app_factory()
+    repo = config.repositories[0]
+    config.providers[repo.provider] = ProviderConfig(
+        kind="gitlab", base_url="https://example.test", token_env="LAB_TOKEN",
+    )
+    snapshot = snapshot_factory(provider=repo.provider, head_sha="c" * 40)
+    event = detect_events(None, snapshot, emit_initial=True)[0]
+    target = None
+
+    async def get_json(self, path, **kwargs):
+        """只允许读取 MR 和对应的真实目标分支。"""
+
+        if path.endswith("/repository/branches/main"):
+            return {"commit": {"id": target}}
+        assert path.endswith("/merge_requests/7")
+        return {"state": "opened", "title": "本轮", "target_branch": "main", "source_branch": "feature",
+                "source_project_id": 123, "sha": snapshot.head_sha, "blocking_discussions_resolved": False,
+                "head_pipeline": {"sha": snapshot.head_sha, "status": "success"}, "notes": ["历史内容"]}
+
+    monkeypatch.setattr("teamwork_review_agents.providers.BaseProvider.get_json", get_json)
+    for target in (None, "a" * 40, "b" * 40):
+        facts = await platform_facts(config, repo, event, {"LAB_TOKEN": "fake-token"})
+        assert facts["target_sha"] == target and facts["ci"]["status"] == "success"
+        assert facts["discussions_resolved"] is False and "历史内容" not in str(facts)
+
+
+def test_review_checks_bound_to_verified_run(configured_app_factory, snapshot_factory):
+    """只读已关联的通过记录，不读取命令、输出或其他版本的检查名称。"""
+
+    from teamwork_review_agents.models import PreflightResult
+
+    store = StateStore(configured_app_factory().database.path)
+    store.initialize()
+    event = detect_events(None, snapshot_factory(head_sha="a" * 40), emit_initial=True)[0]
+    store.enqueue_events([event])
+    fields = dict(repository_id=event.repository_id, number=event.number, head_sha=event.current_snapshot.head_sha)
+    store.begin_preflight_run(proposed_run_id="ci", idempotency_key="ci", event_id=event.id,
+                              config_revision="rev", max_attempts=1, **fields)
+    assert not store.review_check_summary(event, "ci")
+    store.finish_preflight_run(PreflightResult(run_id="ci", status="success", output="私有日志", **fields),
+                               performance={"checked_steps": ["unit"], "script_stages": [{"name": "pytest"}]})
+    assert store.review_check_summary(event, "ci") == {"checked_steps": ["unit"], "stage_hints": ["pytest"]}
+    assert not store.review_check_summary(event.model_copy(update={"number": 12}), "ci")
+    assert not store.review_check_summary(event.model_copy(update={"id": "other"}), "ci")

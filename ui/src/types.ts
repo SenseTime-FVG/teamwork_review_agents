@@ -699,6 +699,8 @@ export type AgentModelSnapshot = {
 
 // 耗时按单次尝试互斥统计，旧记录没有逐轮 Token 时不推算历史百分比。
 export type AgentPerformance = {
+  // 等待是排队与初始化的子项，旧记录没有原因时间点。
+  queue_breakdown?: Record<string, number>;
   seconds: Partial<Record<"startup" | "workspace" | "dependencies" | "provider_queue" | "inference" | "compaction" | "tools" | "other", number>>;
   snapshot_status?: string | null;
   requests: { inference: number; compaction: number };
@@ -900,6 +902,8 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
   performance?: {
     snapshot?: "disabled" | "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
     runtime_cache?: "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
+    snapshot_reason?: string;
+    runtime_cache_reason?: string;
     runtime_restore_seconds?: number;
     runtime_save_seconds?: number;
     command_limit?: number;
