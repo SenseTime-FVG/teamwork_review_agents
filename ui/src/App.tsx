@@ -14,7 +14,7 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
-import { agentTimingLive, durationLabel, eventTimeline, shouldRefreshEventDetail } from "./agentPerformance";
+import { agentTimingLive, durationLabel, eventTimeline, queueReasonLabel, shouldRefreshEventDetail } from "./agentPerformance";
 import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
 import { ciExecutionSummary, ciReason } from "./ciAnalysis";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
@@ -8787,22 +8787,6 @@ function StatusPill({ value }: { value: string }) {
   return <span className={`status-pill status-${value}`}>{statusLabel(value)}</span>;
 }
 
-function queueReasonLabel(reason?: string | null): string | null {
-  if (!reason) return null;
-  const labels: Record<string, string> = {
-    backend_update: "等待后端更新完成",
-    global_concurrency: "等待全局并发槽",
-    runtime_concurrency: "等待运行时 Agent 并发槽",
-    agent_concurrency: "等待此 Agent 并发槽",
-    change_request_order: "等待同一 PR / MR 前序批次",
-    event_retry_backoff: "等待前序事件重试",
-    disk_space: "等待磁盘空间恢复",
-    resource_lock: "等待变更请求或分支资源锁",
-    repository_lock: "等待基础仓库管理锁",
-  };
-  return labels[reason] ?? reason;
-}
-
 function EventStatusPill({
   event,
   onClick,
@@ -9076,7 +9060,9 @@ function eventStatusExplanation(event: EventDetailRecord): string {
   }
   if (event.status === "cancelled") return "事件关联的运行已被取消。";
   if (event.trigger_count > 0) return "事件已完成规则匹配，关联的 Agent 调度已经结束。";
-  if (event.post_ci_skipped_rules?.length) return "本地 CI 已通过。审核已跨轮去重，检查结果保留在本事件中。";
+  if (event.post_ci_skipped_rules?.length) return event.preflight_status === "success"
+    ? "本地 CI 已通过。审核已跨轮去重，检查结果保留在本事件中。"
+    : "排队期间已有更新事件，本轮任务已跨轮去重。";
   return "事件处理流程已结束，本次没有产生 Agent 调度或本地 CI 记录。";
 }
 
@@ -9614,7 +9600,7 @@ function EventDetailDrawer(props: {
                 {/* 跳过的规则没有实际运行，单独说明，不计入 Agent 数量。 */}
                 {!!detail.post_ci_skipped_rules?.length && (
                   <p className="event-detail-explanation">
-                    已有更新事件，跳过本轮审核。涉及规则 {detail.post_ci_skipped_rules.join("、")}
+                    已有更新事件，跳过本轮任务。涉及规则 {detail.post_ci_skipped_rules.join("、")}
                   </p>
                 )}
                 {agentRows.length === 0 && !detail.post_ci_skipped_rules?.length && (
@@ -9710,11 +9696,14 @@ function CIPerformance({ detail }: { detail: PreflightRunDetail }) {
           依赖快照 · {labels[value.snapshot]}
         </span>}
         {value.runtime_cache && <span className={value.runtime_cache === "hit" ? "status-pill status-completed" : "event-detail-count"}>
-          运行环境 · {value.runtime_cache === "miss" && value.runtime_save_seconds != null ? "首次保存" : labels[value.runtime_cache]}
+          运行环境 · {value.runtime_cache === "miss" && value.runtime_save_seconds != null ? "已新建" : labels[value.runtime_cache]}
         </span>}
       </div>
     </div>
     {reason && <p className="section-note">{reason}</p>}
+    {/* 命中范围与未命中依据均来自本次实际恢复时的本机元数据。 */}
+    {value.snapshot_reason && <p className="section-note">依赖快照 · {value.snapshot_reason}</p>}
+    {value.runtime_cache_reason && <p className="section-note">运行环境 · {value.runtime_cache_reason}</p>}
     <dl className="ci-times">
       {/* 峰值按同一时刻的进程树汇总，历史记录没有样本时不补零。 */}
       {value.peak_rss_bytes != null && <div><dt>内存峰值（RSS）</dt><dd>{gitBytesText(value.peak_rss_bytes)}</dd></div>}

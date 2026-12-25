@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent_reads import read_command
+from .agent_reads import READ_LIMIT, read_command
 from .config import AgentConfig, AppConfig, RepositoryConfig
 from .managed_comments import ManagedCommentService
 from .managed_sandbox import wrap_managed_sandbox_command
@@ -192,6 +192,8 @@ class ModelToolExecutor:
         self.progress_callback = progress_callback
         self.invoke_agent_callback = invoke_agent_callback
         self.codex_runtime_directory = codex_runtime_directory
+        # 单次批读和同一轮其他结构化工具共享名额，防止四次批读膨胀成十六个进程。
+        self._read_slots = asyncio.Semaphore(READ_LIMIT)
 
     def can_read_platform(self) -> bool:
         """查询固定事件的状态也必须满足原有网络与令牌暴露边界。"""
@@ -220,27 +222,39 @@ class ModelToolExecutor:
                 self.codex_runtime_directory,
             )
         if name == "read_repository" and self.context:
-            command, offset, limit = read_command(self.context, arguments)
-            # 复用当前沙盒、取消和资源保护；不把模型输入拼接到 Shell。
-            result = await self._run_process(
-                self._wrap(command, environment={**self.environment, "GIT_NO_LAZY_FETCH": "1"}),
-                cwd=self.repository.workspace, timeout_seconds=min(60, self.config.runtime.mcp_tool_timeout_seconds),
-            )
-            if result["timed_out"] or result["exit_code"] != 0:
-                if arguments.get("action") == "search" and result["exit_code"] == 1 and not result["timed_out"]:
-                    return {"lines": [], "next_offset": None}
-                raise ValueError(result["stderr"] or "读取固定提交失败")
-            if "\0" in result["stdout"]:
-                raise ValueError("不读取二进制文件")
-            lines = result["stdout"].splitlines()
-            return {"lines": lines[offset:offset + limit], "first_line": offset + 1,
-                    "next_offset": offset + limit if offset + limit < len(lines) else None}
+            if arguments.get("action") != "batch":
+                return await self._read_repository(arguments, read_command(self.context, arguments))
+            items = arguments.get("requests")
+            if (set(arguments) != {"action", "requests"} or not isinstance(items, list)
+                    or not 1 <= len(items) <= READ_LIMIT
+                    or any(not isinstance(item, dict) or set(item) - {"action", "path", "query", "offset", "limit"}
+                           for item in items)):
+                raise ValueError("批量读取需要一至四个独立的 file、search 或 diff 请求")
+            # 先校验全部参数再启动进程。普通缺失文件单独报错，沙盒、输出保护或取消则收回整批。
+            plans = [read_command(self.context, item) for item in items]
+
+            async def read_one(item, plan):
+                """每个结果的位置与输入一致，局部错误不要求重读其他文件。"""
+
+                try:
+                    return await self._read_repository(item, plan)
+                except ValueError as exc:
+                    return {"error": str(exc)}
+
+            tasks = [asyncio.create_task(read_one(item, plan)) for item, plan in zip(items, plans, strict=True)]
+            try:
+                return {"results": await asyncio.gather(*tasks)}
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         if name == "read_review_status" and self.context and self.context.event:
             from .review_materials import platform_facts
 
             if arguments or not self.can_read_platform():
                 raise PermissionError("本轮不允许读取平台状态或指定其他目标")
-            return await platform_facts(self.config, self.repository, self.context.event, self.environment)
+            async with self._read_slots:
+                return await platform_facts(self.config, self.repository, self.context.event, self.environment)
         if name == "execute_command":
             return await self._execute_command(arguments)
         if name == "apply_patch":
@@ -255,6 +269,28 @@ class ModelToolExecutor:
         if name == "wait_for_ci":
             return await self._wait_for_ci(arguments)
         raise ValueError(f"未知 Teamwork 工具：{name}")
+
+    async def _read_repository(
+        self, arguments: dict[str, Any], plan: tuple[list[str], int, int],
+    ) -> dict[str, Any]:
+        """读取一段固定提交，单项和批量使用完全相同的隔离与分页规则。"""
+
+        command, offset, limit = plan
+        async with self._read_slots:
+            # 复用当前沙盒、取消和资源保护；不把模型输入拼接到 Shell。
+            result = await self._run_process(
+                self._wrap(command, environment={**self.environment, "GIT_NO_LAZY_FETCH": "1"}),
+                cwd=self.repository.workspace, timeout_seconds=min(60, self.config.runtime.mcp_tool_timeout_seconds),
+            )
+            if result["timed_out"] or result["exit_code"] != 0:
+                if arguments.get("action") == "search" and result["exit_code"] == 1 and not result["timed_out"]:
+                    return {"lines": [], "next_offset": None}
+                raise ValueError(result["stderr"] or "读取固定提交失败")
+            if "\0" in result["stdout"]:
+                raise ValueError("不读取二进制文件")
+            lines = result["stdout"].splitlines()
+            return {"lines": lines[offset:offset + limit], "first_line": offset + 1,
+                    "next_offset": offset + limit if offset + limit < len(lines) else None}
 
     async def _wait_for_ci(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """CI 使用自己的固定期限，超时后不能让模型继续清理或重放。"""

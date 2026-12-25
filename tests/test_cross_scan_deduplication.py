@@ -262,3 +262,156 @@ async def test_ci_recheck_per_rule_and_failure(configured_app_factory, snapshot_
     if status != "success":
         diagnosis.assert_awaited_once()
         assert diagnosis.await_args.args[1].status == status
+
+
+def queued_review(store, item, *, name="code-reviewer", run_id=None):
+    """复现编排器已登记、执行器尚未创建工作区的状态。"""
+
+    key = run_id or item.id
+    store.enqueue_events([item])
+    assert store.claim_event(item.id, 2)
+    store.record_event_dispatches([item.id], [(item.id, key, "review", name)])
+    assert store.begin_agent_run(
+        proposed_run_id=key, root_run_id=None, parent_run_id=None, idempotency_key=key,
+        event_id=item.id, rule_name="review", agent_name=name, resource_key=item.resource_key,
+        repository_id=item.repository_id, prompt="", max_attempts=2,
+    )
+
+
+def test_queue_prioritizes_source_and_records_transitions(configured_app_factory, snapshot_factory, monkeypatch):
+    """只记录原因切换，同一原因连续等待不增加日志，准备后不再累计排队。"""
+
+    store = Orchestrator(configured_app_factory(), recover_interrupted=False).store
+    now = 100
+    monkeypatch.setattr("teamwork_review_agents.state.time.time", lambda: now)
+    target = event(snapshot_factory, 1, action="target_commits_changed")
+    source = event(snapshot_factory, 2, number=8)
+    queued_review(store, target)
+    queued_review(store, source)
+    limits = dict(global_limit=1, runtime_limit=2, agent_limit=None, acquire_global=True)
+    for _ in range(3):
+        assert store.try_acquire_agent_run_capacity(target.id, **limits) == (False, "source_priority")
+    assert store.try_acquire_agent_run_capacity(source.id, **limits) == (True, None)
+    now = 102
+    assert store.try_acquire_agent_run_capacity(target.id, **limits) == (False, "global_concurrency")
+    now = 110
+    assert store.get_run(target.id)["performance"]["queue_breakdown"] == {
+        "source_priority": 2, "global_concurrency": 8,
+    }
+    store.finish_agent_run(AgentResult(run_id=source.id, root_run_id=source.id, agent_name="code-reviewer", status="completed"))
+    assert store.try_acquire_agent_run_capacity(target.id, **limits) == (True, None)
+    assert store.mark_agent_run_preparing(target.id)
+    now = 118
+    detail = store.get_run(target.id)
+    assert detail["performance"]["queue_breakdown"] == {"source_priority": 2, "global_concurrency": 8}
+    assert detail["queue_only_seconds"] == 10
+    assert len(store.list_run_logs(target.id)) == 3
+
+
+def test_queue_aging_does_not_block_available_work(configured_app_factory, snapshot_factory, monkeypatch):
+    """等待已久的目标更新优先获得机会；若它被资源锁挡住，同仓库源更新仍可执行。"""
+
+    store = Orchestrator(configured_app_factory(), recover_interrupted=False).store
+    now = 100
+    monkeypatch.setattr("teamwork_review_agents.state.time.time", lambda: now)
+    target = event(snapshot_factory, 1, action="target_commits_changed")
+    source = event(snapshot_factory, 2, number=8)
+    queued_review(store, target)
+    now = 225
+    queued_review(store, source)
+    limits = dict(global_limit=1, runtime_limit=2, agent_limit=None, acquire_global=True)
+    assert store.try_acquire_agent_run_capacity(source.id, **limits) == (False, "aged_priority")
+    assert store.acquire_locks(["blocked"], "held", 60)
+    locks = [("resource_lock", ["blocked"], target.id, 60)]
+    assert store.try_acquire_agent_run_capacity(target.id, **limits, lock_groups=locks) == (False, "resource_lock")
+    assert store.try_acquire_agent_run_capacity(source.id, **limits) == (True, None)
+
+
+@pytest.mark.parametrize("case", ["manual", "different-rule", "different-repo", "cancelled", "preparing"])
+def test_queue_priority_boundaries(configured_app_factory, snapshot_factory, case):
+    """人工重放、非竞争仓库和其他审核队列不会导致无关等待。"""
+
+    store = Orchestrator(configured_app_factory(), recover_interrupted=False).store
+    target = event(snapshot_factory, 1, action="target_commits_changed")
+    source = event(snapshot_factory, 2, number=8, repository_id="other" if case == "different-repo" else "demo")
+    if case == "manual":
+        source = create_manual_replay_event(source, batch_id="manual:replay")
+    queued_review(store, target)
+    queued_review(store, source, name="security-reviewer" if case == "different-rule" else "code-reviewer")
+    if case == "cancelled":
+        store.request_cancel_run(source.id)
+    if case == "preparing":
+        store.mark_agent_run_preparing(source.id)
+    assert store.try_acquire_agent_run_capacity(
+        target.id, global_limit=4, runtime_limit=4, agent_limit=None, acquire_global=True,
+    ) == (True, None)
+
+
+@pytest.mark.parametrize("case", ["newer", "same-batch", "manual", "other-pr", "already-started", "cancelled", "group"])
+def test_recheck_at_workspace_admission(configured_app_factory, snapshot_factory, case):
+    """排队后按原规则再核对，管理员取消、其他同规则调用和已经启动的运行优先。"""
+
+    store = Orchestrator(configured_app_factory(), recover_interrupted=False).store
+    current = event(snapshot_factory, 1)
+    queued_review(store, current)
+    check = _post_ci_check(review(deduplicate_per_scan="across_scans"), current)
+    if case == "group":
+        store.record_event_dispatches([current.id], [(current.id, "other", "review", "security-reviewer")])
+    if case == "already-started":
+        assert store.mark_agent_run_preparing(current.id, queue_check=check)
+    if case == "cancelled":
+        store.request_cancel_run(current.id)
+    newer = event(snapshot_factory, 2, number=8 if case == "other-pr" else 7,
+                  batch=current.batch_id if case == "same-batch" else None)
+    if case == "manual":
+        newer = create_manual_replay_event(newer, batch_id="manual:second")
+    store.enqueue_events([newer])
+    result = store.mark_agent_run_preparing(current.id, queue_check=check)
+    row = store.get_event_detail(current.id)
+    if case == "newer":
+        assert result is None and row["post_ci_skipped_rules"] == ["review"]
+        assert row["trigger_count"] == 0 and store.get_run(current.id)["error_code"] == "cross_scan_deduplicated"
+    else:
+        assert result is (case not in {"cancelled", "already-started"})
+        assert row["post_ci_skipped_rules"] == []
+    assert store.get_event_detail(newer.id)["status"] == "pending"
+
+
+async def test_busy_queue_supersedes_without_waiting_for_slot(configured_app_factory, snapshot_factory, monkeypatch):
+    """全局满载期间，新事件可替代同 PR 未启动任务，旧事件不能被当成审核失败重试。"""
+
+    config = configured_app_factory()
+    config.runtime.max_concurrent_agents = 1
+    # 仅通过执行器的配置检查，不真正启动 CLI。
+    config.runtime.codex.execution_mode = "cli"
+    config.rules = [review(deduplicate_per_scan="across_scans")]
+    runner = Orchestrator(config, recover_interrupted=False)
+    store = runner.store
+    other = event(snapshot_factory, 0, number=8)
+    queued_review(store, other)
+    assert store.try_acquire_agent_run_capacity(
+        other.id, global_limit=1, runtime_limit=2, agent_limit=None, acquire_global=True,
+    )[0]
+    current = event(snapshot_factory, 1)
+    newer = event(snapshot_factory, 2)
+    store.enqueue_events([current])
+    started = asyncio.Event()
+    original = runner.executor._wait_for_run_capacity
+
+    async def wait(*args, **kwargs):
+        """模拟刚登记排队就收到另一轮扫描。"""
+
+        store.enqueue_events([newer])
+        started.set()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(runner.executor, "_wait_for_run_capacity", wait)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-only")
+    invocation = plan_rule_invocations(config.rules, [current])[0]
+    assert store.claim_event(current.id, 2)
+    store.record_event_dispatches([current.id], [(current.id, invocation.idempotency_key, "review", "code-reviewer")])
+    async with asyncio.timeout(3):
+        assert await runner._run_agent(invocation) is None
+    assert started.is_set()
+    assert not store.get_event_detail(current.id)["dispatches"]
+    assert store.get_run(other.id)["concurrency_acquired"] == 1

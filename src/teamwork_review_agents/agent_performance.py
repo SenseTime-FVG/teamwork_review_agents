@@ -19,19 +19,23 @@ def agent_performance(connection: sqlite3.Connection, run: sqlite3.Row) -> dict[
     rows = connection.execute(
         """
         SELECT created_at, event_type,
-               CASE WHEN event_type IN ('model.request_stage', 'model.request_completed', 'workspace.prepared')
+               CASE WHEN event_type IN ('model.request_stage', 'model.request_completed', 'workspace.prepared', 'run.queue')
                     THEN payload END
         FROM run_logs WHERE run_id = ? AND created_at BETWEEN ? AND ?
             AND event_type IN (
                 'run.runtime_ready', 'workspace.git.started', 'workspace.snapshot.lookup',
                 'workspace.prepare.started', 'workspace.python.check_started', 'workspace.prepared',
-                'run.started', 'model.request_stage', 'model.request_completed',
+                'run.started', 'run.queue', 'model.request_stage', 'model.request_completed',
                 'model.request_timed_out', 'model.attempt_failed', 'item.started', 'item.completed'
             )
         ORDER BY id
         """, (run["run_id"], start, end),
     )
     seconds: dict[str, float] = defaultdict(float)
+    # 等待原因是启动阶段的明细，不额外累加进总用时。
+    waits: dict[str, float] = defaultdict(float)
+    waiting = None
+    queued_at = start
     current = "startup"
     since = start
     snapshot = None
@@ -57,7 +61,12 @@ def agent_performance(connection: sqlite3.Connection, run: sqlite3.Row) -> dict[
             data = {}
         if not isinstance(data, dict):
             data = {}
-        if kind in {"run.runtime_ready", "workspace.git.started"}:
+        if kind == "run.queue":
+            if waiting:
+                waits[waiting] += max(0, at - queued_at)
+            waiting = data.get("reason") if isinstance(data.get("reason"), str) else None
+            queued_at = at
+        elif kind in {"run.runtime_ready", "workspace.git.started"}:
             switch("workspace", at)
         elif kind in {"workspace.snapshot.lookup", "workspace.prepare.started", "workspace.python.check_started"}:
             switch("dependencies", at)
@@ -91,12 +100,15 @@ def agent_performance(connection: sqlite3.Connection, run: sqlite3.Row) -> dict[
             active_tools -= 1
             if not active_tools:
                 switch("other", at)
-    if not seconds:
+    if waiting:
+        waits[waiting] += max(0, end - queued_at)
+    if not seconds and not waits:
         # 日志过期时不把整段耗时误报为排队。
         return None
     switch("other", end)
     return {
         "seconds": {key: round(value, 3) for key, value in seconds.items()},
+        "queue_breakdown": {key: round(value, 3) for key, value in waits.items() if value > 0},
         "snapshot_status": snapshot, "requests": requests, "tool_calls": tool_calls,
         "latest_context": latest, "peak_utilization": peak,
     }

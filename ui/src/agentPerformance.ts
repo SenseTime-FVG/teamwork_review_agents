@@ -139,3 +139,22 @@ export function contextUsage(report: AgentPerformance) {
     peak: `${(100 * report.peak_utilization).toFixed(1)}%`,
   };
 }
+
+// 列表中的当前原因和详情中的历史排队明细共用文案。
+export function queueReasonLabel(reason?: string | null): string | null {
+  if (!reason) return null;
+  const labels: Record<string, string> = {
+    backend_update: "等待后端更新完成",
+    source_priority: "新提交或新开启的请求优先",
+    aged_priority: "等待较久的目标分支任务优先",
+    global_concurrency: "等待全局并发槽",
+    runtime_concurrency: "等待运行时 Agent 并发槽",
+    agent_concurrency: "等待此 Agent 并发槽",
+    change_request_order: "等待同一 PR / MR 前序批次",
+    event_retry_backoff: "等待前序事件重试",
+    disk_space: "等待磁盘空间恢复",
+    resource_lock: "等待变更请求或分支资源锁",
+    repository_lock: "等待基础仓库管理锁",
+  };
+  return labels[reason] ?? reason;
+}

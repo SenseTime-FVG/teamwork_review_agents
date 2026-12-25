@@ -32,6 +32,8 @@ from .workspace_python import relocate_python_script_paths
 
 SNAPSHOT_FORMAT_VERSION = 1
 MAX_SNAPSHOTS_PER_REPOSITORY = 3
+# CI 工具通常比完整工作区小，允许更多隔离版本，仍共用原有的总字节上限。
+MAX_CI_SNAPSHOTS_PER_REPOSITORY = 12
 MAX_SNAPSHOT_BYTES_PER_REPOSITORY = 5 * 1024 * 1024 * 1024
 SNAPSHOT_DIRECTORY_NAME = "workspace-snapshots"
 METADATA_FILE_NAME = "metadata.json"
@@ -596,6 +598,8 @@ def restore_workspace_snapshot(
     fingerprint: str,
     *,
     snapshot_root: Path | None = None,
+    ci_kind: str | None = None,
+    ci_common_key: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     environment: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
@@ -653,6 +657,9 @@ def restore_workspace_snapshot(
         except (OSError, tarfile.TarError) as exc:
             raise WorkspaceSnapshotError(f"依赖快照损坏：{exc}") from exc
         metadata["last_used_at"] = time.time()
+        # 命中旧版归档后再按实际查找键补齐标记，不能从提交号猜测公共范围。
+        if ci_kind:
+            metadata.update(ci_kind=ci_kind, ci_common_key=ci_common_key)
         temporary = directory / f".{METADATA_FILE_NAME}.{uuid.uuid4().hex}.tmp"
         temporary.write_text(
             json.dumps(metadata, ensure_ascii=False, indent=2),
@@ -675,7 +682,7 @@ def invalidate_workspace_snapshot(
         remove_tree(_snapshot_directory(root, fingerprint))
 
 
-def _cleanup_snapshots(root: Path, protected: Path) -> None:
+def _cleanup_snapshots(root: Path, protected: Path, *, ci: bool = False) -> None:
     """按数量和总空间限制清理最近最少使用快照。"""
 
     items: list[tuple[Path, dict[str, Any]]] = []
@@ -694,11 +701,20 @@ def _cleanup_snapshots(root: Path, protected: Path) -> None:
         ),
         reverse=True,
     )
+    limit = MAX_SNAPSHOTS_PER_REPOSITORY
+    if ci:
+        limit = MAX_CI_SNAPSHOTS_PER_REPOSITORY
+        # 只优待各类最近创建的一份默认分支预热。旧预热和请求专属缓存一起按使用时间淘汰。
+        warm: dict[str, Path] = {}
+        for path, meta in sorted(items, key=lambda item: float(item[1].get("created_at") or 0)):
+            if meta.get("ci_common_key") == path.name and meta.get("ci_kind") in ("snapshot", "runtime"):
+                warm[meta["ci_kind"]] = path
+        items.sort(key=lambda item: item[0] in warm.values(), reverse=True)
     total = sum(int(metadata.get("size_bytes") or 0) for _, metadata in items)
     remaining = len(items)
     # 容量不足时从最久未使用的快照开始淘汰，优先保留最近预热的依赖。
     for directory, metadata in reversed(items):
-        if remaining <= MAX_SNAPSHOTS_PER_REPOSITORY and total <= MAX_SNAPSHOT_BYTES_PER_REPOSITORY:
+        if remaining <= limit and total <= MAX_SNAPSHOT_BYTES_PER_REPOSITORY:
             break
         if directory != protected:
             total -= int(metadata.get("size_bytes") or 0)
@@ -713,6 +729,8 @@ def create_workspace_snapshot(
     preparation_signature: str,
     *,
     snapshot_root: Path | None = None,
+    ci_kind: str | None = None,
+    ci_common_key: str | None = None,
     artifact_paths: list[Path] | None = None,
     source_head: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
@@ -777,6 +795,8 @@ def create_workspace_snapshot(
             }
             if snapshot_root:
                 metadata["sha256"] = _hash_file(archive, cancel_check)
+            if ci_kind:
+                metadata.update(ci_kind=ci_kind, ci_common_key=ci_common_key)
             (temporary / METADATA_FILE_NAME).write_text(
                 json.dumps(metadata, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -784,7 +804,7 @@ def create_workspace_snapshot(
             if target.exists():
                 remove_tree(target)
             temporary.replace(target)
-            _cleanup_snapshots(root, target)
+            _cleanup_snapshots(root, target, ci=bool(ci_kind))
             return metadata
         except Exception:
             remove_tree(temporary)

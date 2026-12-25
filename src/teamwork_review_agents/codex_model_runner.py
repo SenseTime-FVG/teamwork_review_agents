@@ -925,7 +925,7 @@ class CodexModelRunner:
             if tool_executor.can_read_platform():
                 tools.append({
                     "type": "function", "name": "read_review_status",
-                    "description": "只读本轮 PR/MR 的最新状态、描述和源提交 CI 概况，不能代替最终门禁校验。",
+                    "description": "实时查询本轮 PR/MR 的源提交、目标分支真实 ref、合并状态、描述和 CI。缺失字段和其余门禁须补查。",
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
                 })
         tool_results = ToolResultStore(

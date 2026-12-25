@@ -93,13 +93,55 @@ async def test_ci_snapshot_scope_fallback_and_secret(tmp_path, monkeypatch):
     await run(5, (3, "fork"), expected="hit")
     await run(6, None, lock="2")
     await run(7, None, lock="2", script="v2")
-    assert len(list(root.iterdir())) == 3
+    # 新容量能让多份隔离结果与预热版本共存。
+    assert len(list(root.iterdir())) == 5
     for archive in root.glob("*/artifacts.tar"):
         archive.write_bytes(b"broken")
     await run(8, None, lock="2", script="v2", expected="fallback")
     await run(9, None, lock="2", script="v2", expected="hit")
     monkeypatch.setenv("HOST_TEST_KEY", "other-secret")
     await run(10, None, lock="2", script="v2")
+
+
+@pytest.mark.parametrize("by_bytes", [True, False])
+async def test_ci_cache_retains_warm_version_under_pressure(tmp_path, monkeypatch, by_bytes):
+    """用小归档模拟条数及空间压力，默认分支预热优先，私有缓存只能在本请求恢复。"""
+
+    from teamwork_review_agents import workspace_snapshot
+
+    config = configuration(tmp_path, runtime_cache_paths=["tool"], steps=[{
+        "name": "检查", "command": [sys.executable, "-c", "import os; os.makedirs('tool', exist_ok=True)"],
+    }])
+    repo = config.repositories[0]
+    root = repository_cache_root(config, repo) / "ci-snapshots"
+
+    async def run(name, lock, number):
+        """模拟一次独立 CI 检出。"""
+
+        cwd = tmp_path / name
+        cwd.mkdir()
+        (cwd / "requirements.txt").write_text(lock)
+        stats = {}
+        result = await run_ci_pipeline(
+            config, repo, cwd=cwd, environment=build_preflight_environment(), on_step_update=AsyncMock(),
+            on_output=AsyncMock(), performance=stats, secrets=(), scope=(number, "fork") if number else None,
+        )
+        assert result.status == "success"
+        return stats["runtime_cache_reason"]
+
+    assert "没有" in await run("main", "stable", None)
+    if by_bytes:
+        size = next(root.glob("*/artifacts.tar")).stat().st_size
+        monkeypatch.setattr(workspace_snapshot, "MAX_SNAPSHOT_BYTES_PER_REPOSITORY", 4 * size)
+    else:
+        monkeypatch.setattr(workspace_snapshot, "MAX_CI_SNAPSHOTS_PER_REPOSITORY", 4)
+    assert "输入不同" in await run("first", "other", 1)
+    for number in range(2, 6):
+        assert "隔离" in await run(f"pr{number}", "other", number)
+    assert len(list(root.iterdir())) == 4
+    assert "默认分支" in await run("from-main", "stable", 7)
+    assert "本请求" in await run("hot", "other", 5)
+    assert "隔离" in await run("evicted", "other", 1)
 
 
 async def test_output_batches_keep_utf8_secrets_and_last_bytes():

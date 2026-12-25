@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { agentPhases, agentTimingLive, contextUsage, eventDuration, eventTimingLive, splitDuration, totalDuration } from "./agentPerformance";
+import { durationLabel, queueReasonLabel, agentPhases, agentTimingLive, contextUsage, eventDuration, eventTimingLive, splitDuration, totalDuration } from "./agentPerformance";
 import type { EventTiming, TotalTiming } from "./agentPerformance";
 import type { RunDetail } from "./types";
 
@@ -71,6 +71,11 @@ export function AgentTiming({ run, active }: TimingProps) {
           <dd>{duration} <span>{share}</span></dd>
         </div>)}
     </dl> : <div className="agent-timing-note">{live ? "等待阶段数据…" : "暂无阶段耗时记录"}</div>}
+    {/* 分原因列出有时间记录的等待，已计入上面的排队与初始化。 */}
+    {!!report?.queue_breakdown && Object.keys(report.queue_breakdown).length > 0 && <div className="agent-timing-note">
+      排队明细 · {Object.entries(report.queue_breakdown).map(([reason, seconds]) =>
+        `${queueReasonLabel(reason)} ${durationLabel(seconds)}`).join(" · ")}
+    </div>}
     {report && <div className="agent-timing-note">
       已完成推理 {report.requests.inference} 次 · 摘要 {report.requests.compaction} 次 · 工具调用 {report.tool_calls} 次
       {live && " · 阶段数据约每 5 秒更新"}

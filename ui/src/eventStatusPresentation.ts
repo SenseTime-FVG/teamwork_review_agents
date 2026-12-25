@@ -74,10 +74,10 @@ export function eventStatusPresentation(event: EventRecord): {
   } else if (event.status === "completed" && event.preflight_status === "superseded") {
     label = "Head 已更新，已跳过";
     visualStatus = "unmatched";
-  } else if (event.status === "completed" && event.preflight_status === "success"
+  } else if (event.status === "completed"
              && !event.trigger_count && event.post_ci_skipped_rules?.length) {
-    // 其他规则仍有实际运行时，保留正常的已处理状态。
-    label = "CI 通过 · 审核已去重";
+    // 直接运行的规则也可能在排队期间被替代，不能由去重反推 CI 通过。
+    label = event.preflight_status === "success" ? "CI 通过 · 审核已去重" : "排队已去重";
   } else if (event.status === "failed" && event.preflight_status === "error") {
     label = "本地 CI 异常";
   }
