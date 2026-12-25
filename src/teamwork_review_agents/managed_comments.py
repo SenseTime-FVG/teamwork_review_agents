@@ -137,7 +137,7 @@ class ManagedCommentService:
         run = await asyncio.to_thread(self.store.get_run, run_id)
         model_snapshot = run.get("model_snapshot") if run else None
         signature = self._format_model_signature(model_snapshot, language=language)
-        # 仅切换服务端签名文案，正文和实际模型标识保持原样。
+        # 签名语言只影响前缀和未知模型提示，正文保持原样。
         prefix = _MODEL_SIGNATURE_PREFIXES[language]
         return f"{body.rstrip()}\n\n---\n_{prefix}`{signature}`_"
 
@@ -150,7 +150,9 @@ class ManagedCommentService:
         """把可信模型快照规范为不会破坏 Markdown 的单行签名。"""
 
         snapshot = model_snapshot if isinstance(model_snapshot, dict) else {}
-        model = ManagedCommentService._signature_part(snapshot.get("model"))
+        # 评论只展示首段模型 ID，供应商和渠道留在原始运行快照中。
+        model_id = ManagedCommentService._signature_part(snapshot.get("model"))
+        model = model_id.partition("/")[0].rstrip()
         reasoning_effort = ManagedCommentService._signature_part(
             snapshot.get("reasoning_effort")
         )
