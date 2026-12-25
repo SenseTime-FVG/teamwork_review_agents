@@ -26,7 +26,9 @@ Agent 的 `managed_comment_model_signature_language` 独立控制签名文案，
 - 有明确模型但没有推理强度：`deepseek-v4-pro`。
 - 无法解析具体模型时按签名语言使用 `Codex 账号默认（未记录具体模型）`、`Codex account default (model not recorded)`，或二者以 ` / ` 连接的双语说明。
 
-模型和推理强度在写入 Markdown 前规范为单行文本并转义反引号，避免配置值破坏评论结构。
+GitHub 和 GitLab 托管评论只展示模型 ID 中第一个 `/` 之前的名称，保留推理强度。例如 `gpt-6.2-sol/vendor-a/channel-1` 对应的签名是 `gpt-6.2-sol (high)`。首段为空时使用上述未知模型提示。模型和推理强度在写入 Markdown 前规范为单行文本并转义反引号，避免配置值破坏评论结构。
+
+此规则仅用于生成签名。配置、模型请求、运行快照和日志保留完整 ID。历史评论仅在下一次实际发布或更新时应用该规则。
 
 ## 评论格式与生命周期
 

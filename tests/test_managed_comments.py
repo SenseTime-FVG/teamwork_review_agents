@@ -298,6 +298,7 @@ async def test_approval_comment_keeps_gitlab_activity_history(
     ] == expected_updates
 
 
+@pytest.mark.parametrize("provider", ["github-main", "gitlab-main"])
 @pytest.mark.parametrize(
     ("language", "prefix", "unknown_model"),
     [
@@ -313,13 +314,16 @@ async def test_agent_comment_model_signature_uses_persisted_run_snapshot(
     snapshot_factory,
     configured_app_factory,
     monkeypatch,
+    provider,
     language,
     prefix,
     unknown_model,
 ) -> None:
-    """三种语言的签名都取实际运行快照，关闭开关时保持原正文。"""
+    """两个平台的签名只展示模型首段和推理强度，运行快照保留完整路由。"""
 
     config = configured_app_factory()
+    config.repositories[0].provider = provider
+    monkeypatch.setenv(config.providers[provider].token_env, "provider-token")
     agent = config.agents["security-reviewer"]
     agent.managed_comment = True
     agent.managed_comment_model_signature = True
@@ -330,8 +334,12 @@ async def test_agent_comment_model_signature_uses_persisted_run_snapshot(
     store.initialize()
     snapshots = {
         "run-codex": {
-            "model": "gpt-5.6-sol",
+            "model": "gpt-6.2-sol/vendor-a/channel-1",
             "reasoning_effort": "high",
+        },
+        "run-fallback": {
+            "model": "gpt-6.1-terra/vendor-b/channel-2",
+            "reasoning_effort": "xhigh",
         },
         "run-deepseek": {
             "model": "deepseek-v4-pro",
@@ -344,15 +352,17 @@ async def test_agent_comment_model_signature_uses_persisted_run_snapshot(
         "get_run",
         lambda run_id: {"model_snapshot": snapshots[run_id]},
     )
-    published_bodies: list[str] = []
-
-    async def fake_publish(**kwargs):
-        published_bodies.append(kwargs["body"])
-        return {"action": "created", "comment_id": "1", "source_generation": 1}
+    # 在平台接口处拦截，检查创建和后续更新实际收到的正文。
+    remote = AsyncMock()
+    remote.__aenter__.return_value = remote
+    remote.create_change_request_comment.return_value = "1"
+    remote.update_change_request_comment.return_value = True
+    monkeypatch.setattr(
+        "teamwork_review_agents.managed_comments.create_provider", lambda *a, **kw: remote,
+    )
 
     service = ManagedCommentService(config, store)
-    monkeypatch.setattr(service, "publish", fake_publish)
-    snapshot = snapshot_factory(provider="github-main", repository_id="demo")
+    snapshot = snapshot_factory(provider=provider, repository_id="demo")
     event = detect_events(None, snapshot, emit_initial=True)[0].model_copy(
         update={"source_generation": 1}
     )
@@ -366,6 +376,10 @@ async def test_agent_comment_model_signature_uses_persisted_run_snapshot(
 
     await service.publish_agent_comment(context, "Codex 审核结果")
     await service.publish_agent_comment(
+        context.model_copy(update={"run_id": "run-fallback"}),
+        "备用模型审核结果",
+    )
+    await service.publish_agent_comment(
         context.model_copy(update={"run_id": "run-deepseek"}),
         "DeepSeek 审核结果",
     )
@@ -376,13 +390,26 @@ async def test_agent_comment_model_signature_uses_persisted_run_snapshot(
     agent.managed_comment_model_signature = False
     await service.publish_agent_comment(context, "不附加签名")
 
-    assert published_bodies == [
-        f"Codex 审核结果\n\n---\n_{prefix}`gpt-5.6-sol (high)`_",
+    remote.create_change_request_comment.assert_awaited_once()
+    assert remote.create_change_request_comment.await_args.args[2] == (
+        f"Codex 审核结果\n\n---\n_{prefix}`gpt-6.2-sol (high)`_"
+    )
+    assert [call.args[2] for call in remote.update_change_request_comment.await_args_list] == [
+        f"备用模型审核结果\n\n---\n_{prefix}`gpt-6.1-terra (xhigh)`_",
         f"DeepSeek 审核结果\n\n---\n_{prefix}`deepseek-v4-pro`_",
         f"默认模型审核结果\n\n---\n_{prefix}`{unknown_model}`_",
         "不附加签名",
     ]
+    assert snapshots["run-codex"]["model"] == "gpt-6.2-sol/vendor-a/channel-1"
     assert agent.managed_comment_model_signature_language == language
+
+
+def test_model_signature_uses_only_first_segment() -> None:
+    """首段缺失时不能将供应商作为模型名，无推理强度时也要隐藏路由。"""
+
+    signature = ManagedCommentService._format_model_signature
+    assert signature({"model": " deepseek-v4-pro /vendor/channel"}) == "deepseek-v4-pro"
+    assert signature({"model": "/vendor/channel", "reasoning_effort": "high"}) == signature(None)
 
 
 @pytest.mark.parametrize("language", ["zh", "en", "bilingual"])

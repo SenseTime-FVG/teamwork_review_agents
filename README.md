@@ -534,7 +534,7 @@ sub-agent 和托管评论都不需要为此获得配置文件或数据库权限�
 
 Agent 详情页可以开启“按源版本托管顶层评论”。开启后必须同时声明 `change_request` 写作用域，并保存一个不会随 Agent 重命名变化的 `managed_comment_slot`。通常，同一 Agent、同一 PR/MR、同一源版本代次维护一条顶层评论：目标分支变化但源分支未变时更新原评论；源分支新增提交或 force-push 时创建下一代评论。GitLab 的审批或撤销审批触发审核时，为该事件追加一条评论；重试或手动重放同一事件只更新它自己的评论。人工删除评论不会被后台立即补回，只有该 Agent 下一次实际调用 `publish_comment` 时才会重新创建。关闭开关也不会删除历史评论。
 
-可同时开启“附加模型签名”。Teamwork 会读取本轮 Agent 启动时固化的模型快照，在 `publish_comment` 正文末尾自动追加如 `gpt-5.6-sol (high)` 或 `deepseek-v4-pro` 的签名；无法解析具体模型时明确显示账号默认且未记录型号。签名不依赖 Prompt，也不会附加到没有模型运行的 Preflight / CI 评论。
+可同时开启“附加模型签名”。Teamwork 会读取本轮 Agent 启动时固化的模型快照，在 `publish_comment` 正文末尾自动追加模型名称和推理强度。GitHub 和 GitLab 评论只展示模型 ID 中第一个 `/` 前的部分，例如 `gpt-6.2-sol/vendor-a/channel-1` 显示为 `gpt-6.2-sol (high)`。配置、请求和运行日志保留完整 ID。无法解析具体模型时，签名会提示使用账号默认模型且未记录型号。签名不依赖 Prompt，也不会附加到没有模型运行的 Preflight / CI 评论。
 
 签名开关旁可选择「中文 / English / 双语」，默认中文，对应 Agent 配置 `managed_comment_model_signature_language: zh / en / bilingual`。前缀分别为 `模型：`、`Model: `、`模型 / Model: `，未知模型提示也按所选语言显示，模型名称和推理强度不翻译、不重复。此配置与 Prompt 语言独立，只影响下一次实际发布或更新的签名，不会自动修改历史评论；关闭签名或托管评论时保留语言选项。
 
