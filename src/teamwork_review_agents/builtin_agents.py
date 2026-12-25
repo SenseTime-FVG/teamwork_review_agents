@@ -29,6 +29,6 @@ def install_builtin_agents(document: dict[str, Any]) -> None:
         "prompt": CI_DIAGNOSIS_PROMPT,
         "sandbox": "read-only",
         "timeout_seconds": 600,
-        "max_tool_rounds": 32,
+        "max_tool_rounds": 64,
     })
     document["builtin_agents_version"] = 1

@@ -2,20 +2,29 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from teamwork_review_agents.orchestrator import CycleSummary
 from teamwork_review_agents.runtime import BackgroundRuntime
 from teamwork_review_agents.state import StateStore
 
 
-async def test_dispatch_prunes_terminal_target_events_with_runtime_retention(
+async def test_dispatch_prunes_events_with_independent_runtime_retention(
     monkeypatch,
     configured_app_factory,
 ) -> None:
-    """每轮调度结束后应按运行时保留期清理已耗尽重试的目标事件。"""
+    """调度结束后分别读取日志、普通事件和未触发事件的保留期与全局上限。"""
 
     config = configured_app_factory()
     config.web.log_retention_days = 7
+    config.web.event_retention_days = 55
+    config.web.unmatched_event_retention_days = 18
+    config.web.event_retention_limit = 4321
+    config.web.standalone_ci_retention_days = 35
+    config.web.standalone_agent_retention_days = 42
+    config.web.standalone_ci_retention_limit = 53
+    config.web.standalone_agent_retention_limit = 62
     config.runtime.event_retry_count = 4
 
     class FakeManager:
@@ -46,27 +55,54 @@ async def test_dispatch_prunes_terminal_target_events_with_runtime_retention(
         lambda older_than: calls.update(log_cutoff=older_than),
     )
 
-    def record_target_prune(older_than: float, *, max_attempts: int) -> None:
-        calls["target_cutoff"] = older_than
-        calls["max_attempts"] = max_attempts
-
-    monkeypatch.setattr(
-        runtime.store,
-        "prune_terminal_target_events",
-        record_target_prune,
-    )
+    monkeypatch.setattr(runtime.store, "prune_events", lambda **kwargs: calls.update(kwargs))
+    history = Mock(return_value=(0, 0))
+    monkeypatch.setattr(runtime.store, "prune_run_history", history)
 
     started_at = time.time()
     await runtime._run_dispatch_cycle()
     finished_at = time.time()
 
-    expected_seconds = config.web.log_retention_days * 86400
-    target_cutoff = float(calls["target_cutoff"])
-    assert started_at - expected_seconds <= target_cutoff <= (
-        finished_at - expected_seconds
-    )
-    assert target_cutoff == calls["log_cutoff"]
+    for key, days in [("log_cutoff", 7), ("older_than", 55), ("unmatched_older_than", 18)]:
+        assert started_at - days * 86400 <= calls[key] <= finished_at - days * 86400
+    assert calls["max_events"] == 4321
     assert calls["max_attempts"] == config.runtime.event_retry_count + 1
+    options = history.call_args.kwargs
+    assert options["ci_limit"] == 53 and options["agent_limit"] == 62
+    for key, days in [("ci_cutoff", 35), ("agent_cutoff", 42)]:
+        assert started_at - days * 86400 <= options[key] <= finished_at - days * 86400
+    # 同一小时不重复扫描全库日志。期限变更后下一轮立即生效。
+    calls.clear()
+    await runtime._run_dispatch_cycle()
+    assert "log_cutoff" not in calls
+    config.web.log_retention_days = 1
+    await runtime._run_dispatch_cycle()
+    assert "log_cutoff" in calls and history.call_count == 3
+
+
+async def test_busy_dispatch_checks_expiry_between_scans(monkeypatch, configured_app_factory, caplog):
+    """持续有任务时也能回收历史，正在清理时不重入，偶发失败后继续扫描。"""
+
+    config = configured_app_factory()
+    store = StateStore(config.database.path)
+    store.initialize()
+    runtime = BackgroundRuntime(SimpleNamespace(config=config, store=store, last_error=None))
+    scan = AsyncMock()
+    monkeypatch.setattr(runtime._orchestrator, "scan", scan)
+    cleanup = Mock(side_effect=[RuntimeError("模拟临时故障"), 1])
+    monkeypatch.setattr(store, "prune_events", cleanup)
+    # 空闲时仅由常规调度收尾清理，调度已在清理时扫描无需排队。
+    await runtime._run_scan_cycle()
+    runtime.dispatching_events = True
+    async with runtime._event_cleanup_lock:
+        await asyncio.wait_for(runtime._run_scan_cycle(), timeout=1)
+    cleanup.assert_not_called()
+    await runtime._run_scan_cycle()
+    assert "模拟临时故障" in caplog.text
+    assert runtime.last_error is None
+    await runtime._run_scan_cycle()
+    assert cleanup.call_count == 2
+    assert scan.await_count == 4
 
 
 async def test_manual_dispatch_runs_while_paused_without_scanning(

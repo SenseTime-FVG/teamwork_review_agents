@@ -415,7 +415,8 @@ async def test_report_and_attachment_updates_preserve_each_other(delivery_case, 
     assert case.url in body
     assert "诊断结论：测试断言错误" in body
     assert "仅有界末尾摘要" in body
-    assert "<summary>CI 失败诊断报告</summary>" in body
+    assert "<summary>✅ CI 失败诊断报告</summary>" in body
+    assert body.count("<summary>📋 复制诊断报告（Markdown）</summary>") == 1
 
 
 def test_legacy_log_fallback_is_explicit_and_attachment_survives_diagnosis(upload_case):
@@ -431,7 +432,7 @@ def test_legacy_log_fallback_is_explicit_and_attachment_survives_diagnosis(uploa
     body = build_failure_comment_body(case.repository, case.result, redactor=SecretRedactor(()),
                                      diagnosis_report="## 原因\n断言错误", log_url=case.url)
     assert f"[查看完整 CI 运行日志]({case.url})" in body
-    assert "<summary>CI 失败诊断报告</summary>" in body
+    assert "<summary>✅ CI 失败诊断报告</summary>" in body
 
 
 @pytest.mark.parametrize("payload,path", [
@@ -472,3 +473,27 @@ async def test_gitlab_rejects_unexpected_attachment_url(upload_case, path):
     async with provider:
         with pytest.raises(ProviderError):
             await provider.upload_ci_log(case.repository, io.BytesIO(b"log"), "ci.log")
+
+
+async def test_gitlab_restart_replaces_interrupted_diagnosis_and_preserves_log(delivery_case):
+    """服务意外中断后，原评论撤下等待提示，保留 GitLab 附件，不再触发模型。"""
+
+    case = delivery_case
+    executor = PreflightExecutor(case.config, case.store)
+    await executor._publish_terminal_result(case.repository, case.result)
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await worker.drain()
+    rid = case.result.run_id
+    case.store.begin_preflight_diagnosis(rid, "diagnoser")
+    case.store.link_preflight_diagnosis_run(rid, "interrupted-agent")
+    await executor._sync_failure_comment(case.repository, case.result, replace_existing=False, update_existing=True)
+    assert "CI 失败诊断中" in case.remote.update_change_request_comment.call_args.args[2]
+    case.store.recover_interrupted_work()
+    assert case.store.get_preflight_log_delivery(rid)["status"] == "queued"
+    await worker.drain()
+    body = case.remote.update_change_request_comment.call_args.args[2]
+    assert "CI 失败诊断中" not in body and "CI 失败诊断异常" in body and "服务异常退出" in body
+    assert case.url in body
+    case.remote.upload_ci_log.assert_awaited_once()
+    case.remote.create_change_request_comment.assert_awaited_once()
+    assert case.store.get_preflight_log_delivery(rid)["status"] == "completed"

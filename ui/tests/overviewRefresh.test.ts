@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createOverviewRefresher } from "../src/overviewRefresh.ts";
+import { api } from "../src/api.ts";
+import { createOverviewRefresher, reconnectState, RESTART_TIMEOUT_MS, visibleRefresh } from "../src/overviewRefresh.ts";
 import type { OverviewRefreshState } from "../src/overviewRefresh.ts";
 import { overviewQuery } from "../src/overviewScope.ts";
 import type { OverviewFilter } from "../src/overviewScope.ts";
@@ -58,6 +59,35 @@ test("重复点击和多次轮询共用请求，不让慢响应饥饿或提前�
   assert.equal(calls, 2);
 });
 
+test("只取消旧范围请求，同条件轮询继续复用，迟到的取消不影响当前结果", async () => {
+  const signals: AbortSignal[] = [];
+  const current = deferred<string>();
+  const results: string[] = [];
+  const states: OverviewRefreshState[] = [];
+  const refresher = createOverviewRefresher((path, signal) => {
+    signals.push(signal);
+    if (path === "/new") return current.promise;
+    // 模拟 fetch 的取消错误，验证它不会显示在新条件的界面上。
+    return new Promise<string>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }, result => results.push(result), state => states.push(state));
+  const old = refresher.refresh("/old");
+  await Promise.resolve();
+  assert.equal(old, refresher.refresh("/old", true));
+  assert.equal(signals[0].aborted, false);
+  const next = refresher.refresh("/new", true);
+  assert.equal(signals[0].aborted, true);
+  await old;
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+  assert.equal(next, refresher.refresh("/new"));
+  current.resolve("新条件");
+  await next;
+  assert.deepEqual(results, ["新条件"]);
+  assert.ok(states.every(state => !state.error && !state.disconnected));
+});
+
 test("两张表和统计独立，局部失败不会回滚已成功列表或一直锁住顶部按钮", async () => {
   const eventRequest = deferred<string[]>();
   const changeRequest = deferred<string[]>();
@@ -106,6 +136,62 @@ test("非 Error 异常显示可重试提示并恢复按钮", async () => {
   const { refresher, states } = fixture(async () => { throw "异常响应"; });
   await refresher.refresh("/events", true);
   assert.deepEqual(states.at(-1), { busy: false, error: "请求失败，请稍后重试" });
+});
+
+test("后台明确重启后才合并断连，重复轮询不重置超时，各区域恢复后退出等待", () => {
+  const down = { busy: false, error: "Failed to fetch", disconnected: true };
+  const ready = { busy: false, error: "" };
+  assert.equal(RESTART_TIMEOUT_MS, 30_000);
+  assert.equal(reconnectState("idle", false, [down]), "idle");
+  assert.equal(visibleRefresh(down, "idle").error, "Failed to fetch");
+  assert.equal(reconnectState("idle", true, [ready]), "waiting");
+  assert.equal(reconnectState("waiting", true, [down]), "waiting");
+  assert.equal(reconnectState("waiting", false, [ready, down, ready]), "waiting");
+  assert.equal(visibleRefresh(down, "waiting").error, "");
+  assert.equal(reconnectState("timeout", true, [down]), "timeout");
+  assert.equal(reconnectState("timeout", false, [down]), "timeout");
+  assert.equal(visibleRefresh(down, "timeout").error, "");
+  assert.equal(reconnectState("timeout", false, [ready, ready, ready]), "idle");
+  assert.equal(reconnectState("waiting", false, [ready, ready, ready]), "idle");
+  assert.equal(down.error, "Failed to fetch");
+});
+
+test("真实请求层区分断连、响应体中断和 HTTP 错误，断连后保留上次列表与手动刷新状态", async (t) => {
+  // 使用模拟存储和请求，不访问本机服务或读取真实凭据。
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage: { getItem: () => null } } });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, "window", storage);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  let load = async () => Response.json(["原事件"]);
+  t.mock.method(globalThis, "fetch", () => load());
+  const { refresher, results, states } = fixture(path => api<string[]>(path));
+  await refresher.refresh("/events");
+  load = async () => { throw new TypeError("连接已断开"); };
+  await refresher.refresh("/events");
+  assert.equal(visibleRefresh(states.at(-1)!, "waiting").error, "");
+  assert.equal(visibleRefresh(states.at(-1)!, "idle").error, "连接已断开");
+  load = async () => new Response(new ReadableStream({
+    start(controller) { controller.error(new TypeError("连接在传输中断开")); },
+  }));
+  const retry = refresher.refresh("/events", true);
+  assert.equal(states.at(-1)?.busy, true);
+  assert.equal(states.at(-1)?.disconnected, true);
+  await retry;
+  assert.equal(states.at(-1)?.busy, false);
+  assert.equal(states.at(-1)?.disconnected, true);
+  for (const status of [401, 500, 503]) {
+    load = async () => Response.json({ detail: "Failed to fetch" }, { status });
+    await refresher.refresh("/events");
+    assert.equal(visibleRefresh(states.at(-1)!, "waiting").error, "Failed to fetch");
+    assert.equal(states.at(-1)?.disconnected, undefined);
+  }
+  assert.deepEqual(results, [["原事件"]]);
+  load = async () => Response.json(["新事件"]);
+  await refresher.refresh("/events");
+  assert.deepEqual(states.at(-1), { busy: false, error: "" });
+  assert.deepEqual(results, [["原事件"], ["新事件"]]);
 });
 
 test("切换仓库或分页后旧响应与旧错误不能覆盖新范围", async () => {
@@ -207,7 +293,13 @@ test("三个刷新入口分工明确，保留轮询且不接入配置加载、�
   assert.doesNotMatch(resources, /setDocument|setSavedDocument|setEditing|setSelected|location/);
   assert.match(app, /onRefreshChangeRequests=\{\(\) => \{ void refreshChangeRequests\(true\); \}\}/);
   assert.match(app, /onRefreshEvents=\{\(\) => \{ void refreshEvents\(true\); \}\}/);
-  assert.match(app, /window.setInterval\(\(\) => \{ void refreshOverviewData\(\); \}, 3000\)/);
+  // 仅对应数据源的回调依赖变化时立即刷新，定时任务保持三秒一次。
+  assert.equal((resources.match(/cache: "no-store", signal/g) ?? []).length, 3);
+  for (const refresh of ["refreshOverviewStatus", "refreshChangeRequests", "refreshEvents"]) {
+    assert.ok(app.includes("useOverviewPolling(" + refresh + ");"));
+  }
+  assert.match(app, /function useOverviewPolling[\s\S]*?void refresh\(\);[\s\S]*?window.setInterval\(\(\) => \{ void refresh\(\); \}, 3000\)/);
+  assert.doesNotMatch(app, /void refreshOverviewData\(\);/);
   // 统计未加载或加载失败时，两张表和各自重试入口仍然展示。
   assert.ok(overview.indexOf("<section className=\"section-card\">", overview.indexOf("!overviewStatus")) > overview.indexOf("\n      )}", overview.indexOf("!overviewStatus")));
   assert.match(overview, /MR \/ PR 刷新失败：[\s\S]*当前保留上次列表/);

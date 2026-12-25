@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import datetime
 from typing import Any, Literal
@@ -19,6 +20,8 @@ from ..models import (
     stable_hash,
 )
 from .base import BaseProvider, ProviderCommentTooLong, ProviderError, parse_datetime
+
+logger = logging.getLogger(__name__)
 
 
 class GitHubProvider(BaseProvider):
@@ -39,6 +42,8 @@ class GitHubProvider(BaseProvider):
     }
     TIMELINE_PAGE_SIZE = 100
     MAX_TIMELINE_PAGES_PER_SCAN = 100
+    # 列表响应体连续断流时降低单次传输量，仅影响当前仓库本轮分页。
+    REDUCED_PULL_PAGE_SIZE = 20
 
     def headers(self) -> dict[str, str]:
         return {
@@ -76,6 +81,55 @@ class GitHubProvider(BaseProvider):
             },
         )
         return CommitStatusTarget(project=repository.project, sha=sha, ref=ref)
+
+    def _ci_artifact_prefix(self, repository: RepositoryConfig, number: int) -> str:
+        """上传和删除使用相同的网页地址规则，不能跨平台、项目或 PR 操作。"""
+
+        api = urlsplit(self.config.base_url)
+        if api.scheme not in {"http", "https"} or not api.hostname or api.username is not None:
+            raise ProviderError("GitHub API 地址不能用于构造报告链接")
+        origin = "https://github.com" if api.netloc == "api.github.com" else f"{api.scheme}://{api.netloc}"
+        return f"{origin}/{quote(repository.project, safe='/')}/pull/{number}/artifacts/"
+
+    async def put_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, name: str, body: str, head_sha: str,
+    ) -> str:
+        """每卷使用固定名称，响应丢失后再次 PUT 仍更新同一份报告。"""
+
+        prefix = self._ci_artifact_prefix(repository, number)
+        path = f"repos/{repository.project}/pulls/{number}/artifacts/{quote(name, safe='')}"
+        try:
+            response = await self.client.put(
+                path, headers={"X-GitHub-Api-Version": "2026-03-10"},
+                json={"type": "embedded_html", "body": body, "commit_oid": head_sha},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            # 响应可能包含整份日志，不向队列或评论透传正文。
+            raise ProviderError(f"GitHub PR Artifact 上传失败，HTTP {exc.response.status_code}") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderError(f"GitHub PR Artifact 上传异常，{type(exc).__name__}") from exc
+
+        # 网页使用 PR 内的正整数编号，不接受来自响应的任意跳转地址。
+        artifact_number = payload.get("number") if isinstance(payload, dict) else None
+        if type(artifact_number) is not int or artifact_number < 1:
+            raise ProviderError("GitHub PR Artifact 未返回有效编号")
+        return f"{prefix}{artifact_number}"
+
+    async def delete_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, url: str,
+    ) -> None:
+        """只接受上传时生成的本 PR 数字编号，已手动删除的卷视为清理成功。"""
+
+        prefix = self._ci_artifact_prefix(repository, number)
+        match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)", url)
+        if not match:
+            raise ProviderError("GitHub CI 报告链接与当前 PR 不匹配，已跳过删除")
+        await self.delete_resource(
+            f"repos/{repository.project}/pulls/{number}/artifacts/{match[1]}",
+            missing_ok=True, headers={"X-GitHub-Api-Version": "2026-03-10"},
+        )
 
     async def create_change_request_comment(
         self,
@@ -208,36 +262,47 @@ class GitHubProvider(BaseProvider):
     ) -> list[ChangeRequestSnapshot]:
         """自动分页读取最近更新的 PR，并在时间水位处提前停止。"""
 
-        pulls: list[dict[str, Any]] = []
-        page = 1
-        reached_watermark = False
-        while len(pulls) < self.scanner.max_items_per_repository:
-            remaining = self.scanner.max_items_per_repository - len(pulls)
-            page_size = min(self.scanner.api_page_size, remaining)
+        pulls: dict[int, dict[str, Any]] = {}
+        limit = self.scanner.max_items_per_repository
+        page_size = min(self.scanner.api_page_size, limit)
+        offset = 0
+        while offset < limit:
+            # GitHub 根据页号和每页数量共同计算起点，末页只截取结果，不再改变每页数量。
+            params = {
+                "state": "all", "sort": "updated", "direction": "desc",
+                "per_page": page_size, "page": offset // page_size + 1,
+            }
+
+            def reduce_page_size() -> None:
+                """从覆盖未读位置的小页继续，不能沿用原页号或向上舍入跳过 PR。"""
+
+                nonlocal page_size
+                if page_size <= self.REDUCED_PULL_PAGE_SIZE:
+                    return
+                logger.warning("仓库 %s 的 PR 列表连续断流，本轮每页从 %d 条降至 %d 条",
+                               repository.id, page_size, self.REDUCED_PULL_PAGE_SIZE)
+                page_size = self.REDUCED_PULL_PAGE_SIZE
+                params.update(per_page=page_size, page=offset // page_size + 1)
+
             payload = await self.get_json(
-                f"repos/{repository.project}/pulls",
-                params={
-                    "state": "all",
-                    "sort": "updated",
-                    "direction": "desc",
-                    "per_page": page_size,
-                    "page": page,
-                },
+                f"repos/{repository.project}/pulls", params=params, on_repeated_disconnect=reduce_page_size,
             )
             if not isinstance(payload, list):
                 raise ProviderError("GitHub Pull Request 列表返回格式异常")
+            reached_watermark = False
             for item in payload:
                 if not isinstance(item, dict):
                     continue
                 if updated_since and parse_datetime(item.get("updated_at")) < updated_since:
                     reached_watermark = True
                     break
-                pulls.append(item)
-                if len(pulls) >= self.scanner.max_items_per_repository:
+                # 例如前 50 条已读，20 条一页的第 3 页会包含已经处理过的第 41～50 条。
+                pulls.setdefault(int(item["number"]), item)
+                if len(pulls) >= limit:
                     break
-            if reached_watermark or len(payload) < page_size:
+            if reached_watermark or len(payload) < page_size or len(pulls) >= limit:
                 break
-            page += 1
+            offset = (offset // page_size + 1) * page_size
 
         semaphore = asyncio.Semaphore(8)
 
@@ -245,7 +310,7 @@ class GitHubProvider(BaseProvider):
             async with semaphore:
                 return await self._build_snapshot(repository, item)
 
-        return await asyncio.gather(*(guarded(item) for item in pulls))
+        return await asyncio.gather(*(guarded(item) for item in pulls.values()))
 
     @staticmethod
     def _timeline_item_id(item: dict[str, Any]) -> str:

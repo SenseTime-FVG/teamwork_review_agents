@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -58,6 +59,8 @@ class CycleSummary:
     preflight_errors: int = 0
     agent_runs: int = 0
     scheduled_occurrences: int = 0
+    # 单仓异常同时保留在命令行的完整错误列表，管理后台按仓库单独提示。
+    repository_failures: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -96,95 +99,105 @@ def _event_batch_key(event: ChangeEvent) -> str:
     return event.batch_id or f"event:{event.id}"
 
 
-def _event_dedup_keys(rule: RuleConfig, event: ChangeEvent) -> tuple[str, ...]:
-    """按规则开关生成事件的去重键，分支键限定在 Provider 与仓库内。"""
+def _event_dedup_keys(
+    rule: RuleConfig, event: ChangeEvent, *, across_only: bool = False,
+) -> list[tuple[str, ...]]:
+    """每个维度独立选择范围。手动重放即使选择跨轮也只合并本次点击。"""
 
-    keys: list[str] = []
-    if rule.deduplicate_per_scan:
-        keys.append(f"change_request:{event.resource_key}")
     snapshot = event.current_snapshot
-    repository_prefix = f"{event.provider}:{event.repository_id}:"
-    if rule.deduplicate_source_branch_per_scan and snapshot.source_branch:
-        keys.append(f"source_branch:{repository_prefix}{snapshot.source_branch}")
-    if rule.deduplicate_target_branch_per_scan and snapshot.target_branch:
-        keys.append(f"target_branch:{repository_prefix}{snapshot.target_branch}")
-    return tuple(keys)
+    keys = []
+    for mode, kind, value in (
+        (rule.deduplicate_per_scan, "change_request", str(event.number)),
+        (rule.deduplicate_source_branch_per_scan, "source_branch", snapshot.source_branch),
+        (rule.deduplicate_target_branch_per_scan, "target_branch", snapshot.target_branch),
+    ):
+        if mode and value:
+            across = mode == "across_scans" and event.origin == "scanner"
+            if across_only and not across:
+                continue
+            scope = "" if across else _event_batch_key(event)
+            keys.append((event.origin, scope, event.provider, event.repository_id, kind, value))
+    return keys
 
 
-def _event_order_key(event: ChangeEvent) -> tuple[datetime, str]:
-    """返回用于选择最新事件的稳定排序键。"""
+def _post_ci_check(rule: RuleConfig, event: ChangeEvent) -> Callable[[ChangeEvent], bool] | None:
+    """只复查自动扫描中开启跨轮的维度，单轮条件和手动批次不能替代旧审核。"""
 
-    return event.deduplication_time, event.id
+    keys = set(_event_dedup_keys(rule, event, across_only=True))
+    if not keys:
+        return None
+
+    def matches(candidate: ChangeEvent) -> bool:
+        """同轮其余平台活动以及未通过本规则条件的事件不构成替代。"""
+
+        return (
+            _event_batch_key(candidate) != _event_batch_key(event)
+            and not keys.isdisjoint(_event_dedup_keys(rule, candidate, across_only=True))
+            and rule_matches(rule, candidate)
+        )
+
+    return matches
 
 
 def _deduplicated_matches(
     rule: RuleConfig,
     events: list[ChangeEvent],
 ) -> list[ChangeEvent]:
-    """先按批次分组，再保留每个连通去重组中时间最新的事件。"""
+    """候选按收件箱顺序传入，保留每个连通组中最新批次的最新事件。"""
 
-    if not (
+    if len(events) < 2 or not (
         rule.deduplicate_per_scan
         or rule.deduplicate_source_branch_per_scan
         or rule.deduplicate_target_branch_per_scan
     ):
         return events
 
-    winners: list[ChangeEvent] = []
-    by_batch: dict[str, list[ChangeEvent]] = {}
-    for event in events:
-        by_batch.setdefault(_event_batch_key(event), []).append(event)
+    parent = list(range(len(events)))
 
-    for batch_events in by_batch.values():
-        parent = list(range(len(batch_events)))
+    def find(index: int) -> int:
+        """查找并压缩并查集根节点。"""
 
-        def find(index: int) -> int:
-            """查找并压缩并查集根节点。"""
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
 
-            while parent[index] != index:
-                parent[index] = parent[parent[index]]
-                index = parent[index]
-            return index
+    owners: dict[tuple[str, ...], int] = {}
+    batches: dict[str, int] = {}
+    for index, event in enumerate(events):
+        batches.setdefault(_event_batch_key(event), index)
+        for key in _event_dedup_keys(rule, event):
+            owner = owners.setdefault(key, index)
+            parent[find(index)] = find(owner)
 
-        def union(left: int, right: int) -> None:
-            """合并两个共享任一去重键的事件组。"""
+    def order(event: ChangeEvent) -> tuple[int, datetime, str]:
+        """强推或补采的提交原始时间可能更早，跨轮须先看扫描先后。"""
 
-            left_root = find(left)
-            right_root = find(right)
-            if left_root != right_root:
-                parent[right_root] = left_root
+        return batches[_event_batch_key(event)], event.deduplication_time, event.id
 
-        owners: dict[str, int] = {}
-        for index, event in enumerate(batch_events):
-            for key in _event_dedup_keys(rule, event):
-                owner = owners.get(key)
-                if owner is None:
-                    owners[key] = index
-                else:
-                    union(index, owner)
-
-        groups: dict[int, list[ChangeEvent]] = {}
-        for index, event in enumerate(batch_events):
-            groups.setdefault(find(index), []).append(event)
-        winners.extend(
-            max(group, key=_event_order_key)
-            for group in groups.values()
-        )
-    # 保留候选首次出现的组顺序，避免改变不同资源的既有调度顺序。
-    positions = {event.id: index for index, event in enumerate(events)}
-    winners.sort(key=lambda event: positions[event.id])
-    return winners
+    winners: dict[int, ChangeEvent] = {}
+    for index, event in enumerate(events):
+        root = find(index)
+        if root not in winners or order(event) > order(winners[root]):
+            winners[root] = event
+    selected = {event.id for event in winners.values()}
+    return [event for event in events if event.id in selected]
 
 
 def plan_rule_invocations(
     rules: list[RuleConfig],
     events: list[ChangeEvent],
+    suppressed: dict[str, set[str]] | None = None,
 ) -> list[RuleInvocation]:
     """按规则配置将匹配事件规划为一次或多次 Agent 调用。"""
 
     invocations: list[RuleInvocation] = []
     for rule in rules:
-        matched = [event for event in events if rule_matches(rule, event)]
+        # 同一事件可能仍需执行其他规则，重试或重新分批后不能复活旧规则。
+        matched = [
+            event for event in events
+            if not (suppressed and rule.name in suppressed.get(event.id, ())) and rule_matches(rule, event)
+        ]
         if not matched:
             continue
         selected = _deduplicated_matches(rule, matched)
@@ -201,6 +214,8 @@ class Orchestrator:
     def __init__(
         self, config: AppConfig, *, recover_interrupted: bool = True,
         update_pending: Callable[[], bool] | None = None,
+        scan_barriers: dict[tuple[str, str], asyncio.Event] | None = None,
+        notify_events: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.store = StateStore(config.database.path)
@@ -210,6 +225,9 @@ class Orchestrator:
         self.executor = AgentExecutor(config, self.store)
         # 旧配置的编排器也必须看到同一服务的更新状态。
         self.update_pending = update_pending or (lambda: False)
+        # 配置热加载后，新扫描与旧调度器仍需识别同一批尚未写完的事件。
+        self._scan_barriers = scan_barriers if scan_barriers is not None else {}
+        self._notify_events = notify_events
         self.executor.update_pending = self.update_pending
         self.preflight = PreflightExecutor(config, self.store)
         self._shutdown_requested = False
@@ -528,44 +546,52 @@ class Orchestrator:
         )
 
     async def scan(self, summary: CycleSummary) -> None:
-        """按 Provider 分组并使用各仓库自己的凭据执行扫描。"""
+        """仓库之间限并发，单仓库内仍按原顺序提交快照、活动游标与扫描水位。"""
 
         scan_batch_id = uuid.uuid4().hex
-        enabled = [
-            repository
-            for repository in self.config.repositories
-            if repository.enabled
-        ]
-        for provider_name, provider_config in self.config.providers.items():
-            repositories = [
-                repository
-                for repository in enabled
-                if repository.provider == provider_name
-            ]
-            for repository in repositories:
-                summary.repositories += 1
+        slots = asyncio.Semaphore(self.config.scanner.max_concurrent_repositories)
+
+        async def scan_one(repository: RepositoryConfig) -> CycleSummary:
+            """每个仓库独立创建客户端和统计，单仓失败不取消其他仓库。"""
+
+            local = CycleSummary(repositories=1)
+            async with slots:
+                key = (repository.id, scan_batch_id)
+                self._scan_barriers[key] = asyncio.Event()
                 try:
-                    token = resolve_provider_token(
-                        self.config,
-                        provider_config,
-                        repository,
-                    )
+                    provider_config = self.config.providers[repository.provider]
+                    token = resolve_provider_token(self.config, provider_config, repository)
                     async with create_provider(
-                        provider_name,
-                        provider_config,
-                        self.config.scanner,
-                        token=token,
+                        repository.provider, provider_config, self.config.scanner, token=token,
                     ) as provider:
-                        await self._scan_repository(
-                            provider,
-                            repository,
-                            scan_batch_id,
-                            summary,
-                        )
+                        await self._scan_repository(provider, repository, scan_batch_id, local)
                 except Exception as exc:
-                    summary.errors.append(
-                        f"扫描仓库 {repository.id} 失败：{exc}"
-                    )
+                    message = f"扫描仓库 {repository.id} 失败：{exc}"
+                    local.errors.append(message)
+                    # 数据库和本机存储故障可能影响其他仓库，不能降为仓库告警。
+                    if not isinstance(exc, (sqlite3.Error, OSError)):
+                        local.repository_failures[repository.id] = message
+                finally:
+                    # 即使后续平台请求失败，已提交的事件也可以交给原有调度循环。
+                    self._scan_barriers.pop(key).set()
+                    if local.new_events and self._notify_events:
+                        self._notify_events()
+            return local
+
+        # 沿用 Provider 分组顺序，汇总顺序不受网络响应先后影响。
+        async with asyncio.TaskGroup() as group:
+            tasks = [
+                group.create_task(scan_one(repo))
+                for provider in self.config.providers
+                for repo in self.config.repositories if repo.enabled and repo.provider == provider
+            ]
+        for task in tasks:
+            local = task.result()
+            summary.repositories += local.repositories
+            summary.snapshots += local.snapshots
+            summary.new_events += local.new_events
+            summary.repository_failures.update(local.repository_failures)
+            summary.errors.extend(local.errors)
 
     async def _run_agent(
         self,
@@ -622,6 +648,8 @@ class Orchestrator:
             inherit_workspace=invocation.rule.inherit_workspace,
             idempotency_key=invocation.idempotency_key,
             local_preflight=local_preflight,
+            # 只有规则授予跨轮去重权限时才会得到复查函数，手动重放不参与。
+            queue_check=_post_ci_check(invocation.rule, event),
         )
 
     async def _diagnose_preflight(self, event: ChangeEvent, result: Any, summary: CycleSummary) -> None:
@@ -770,63 +798,68 @@ class Orchestrator:
     async def _settle_scan_deduplicated_events(
         self,
         summary: CycleSummary,
+        scanning: dict[tuple[str, str], asyncio.Event] | None = None,
     ) -> None:
-        """在启动资源队列前收敛跨 MR / PR 去重所抑制的旧事件。"""
+        """在资源调度前按规则合并等待事件，仍命中其他规则的事件继续排队。"""
 
-        if not any(
-            rule.enabled
-            and (
-                rule.deduplicate_per_scan
-                or rule.deduplicate_source_branch_per_scan
-                or rule.deduplicate_target_branch_per_scan
-            )
-            for rule in self.config.rules
-        ):
-            return
-        max_attempts = self.config.runtime.event_retry_count + 1
-        events = await asyncio.to_thread(
-            self.store.pending_events_for_dedup,
-            max_attempts,
-        )
-        # 手动批次在资源调度时按完整历史规划，不能只按待处理子集预结算。
-        events = [event for event in events if event.origin != "manual"]
+        events, previous = await asyncio.to_thread(self.store.pending_scan_candidates)
+        # 分支去重的多个维度可能形成连通组，半批事件不能提前淘汰其中的连接项。
+        if scanning:
+            events = [event for event in events if (event.repository_id, event.batch_id) not in scanning]
         if not events:
             return
+        winners: set[str] = set()
+        dropped: dict[str, set[str]] = {}
+        across: set[str] = set()
         try:
-            invocations = plan_rule_invocations(self.config.rules, events)
-            matched_ids = {
-                event.id
-                for rule in self.config.rules
-                if rule.enabled and rule.agents
-                for event in events
-                if rule_matches(rule, event)
-            }
+            for rule in self.config.rules:
+                if not rule.enabled or not rule.agents:
+                    continue
+                candidates = [
+                    event for event in events
+                    if rule.name not in previous.get(event.id, ()) and rule_matches(rule, event)
+                ]
+                selected = {event.id for event in _deduplicated_matches(rule, candidates)}
+                winners.update(selected)
+                for event in candidates:
+                    if event.id not in selected:
+                        dropped.setdefault(event.id, set()).add(rule.name)
+                        if "across_scans" in (
+                            rule.deduplicate_per_scan, rule.deduplicate_source_branch_per_scan,
+                            rule.deduplicate_target_branch_per_scan,
+                        ):
+                            across.add(event.id)
         except Exception:
-            # 条件解析异常仍交给既有单资源流程记录，不能阻断整个调度器。
+            # 条件解析失败交给原有单资源流程报告，不提前吞掉任何调用。
             return
-        winner_ids = {
-            event.id
-            for invocation in invocations
-            for event in invocation.events
-        }
-        suppressed_ids = matched_ids - winner_ids
-        settled_ids = await asyncio.to_thread(
-            self.store.settle_events_as_unmatched,
-            suppressed_ids,
-            max_attempts=max_attempts,
-            reason="scan_deduplicated",
-        )
-        for event_id in settled_ids:
+
+        partial = dropped.keys() & winners
+        if partial:
             await asyncio.to_thread(
-                self.store.finalize_terminal_target_event_context,
-                event_id,
+                self.store.suppress_event_rules,
+                [(event_id, name) for event_id in partial for name in dropped[event_id]],
             )
-        summary.processed_events += len(settled_ids)
+        terminal = dropped.keys() - winners
+        for ids, reason in (
+            (terminal - across, "scan_deduplicated"),
+            (terminal & across, "cross_scan_deduplicated"),
+        ):
+            if not ids:
+                continue
+            settled_ids = await asyncio.to_thread(
+                self.store.settle_events_as_unmatched, ids,
+                max_attempts=self.config.runtime.event_retry_count + 1, reason=reason,
+            )
+            for event_id in settled_ids:
+                await asyncio.to_thread(self.store.finalize_terminal_target_event_context, event_id)
+            summary.processed_events += len(settled_ids)
 
     async def _process_resource_events(
         self,
         summary: CycleSummary,
         resource: tuple[str, int],
+        expected_tip: str | None = None,
+        scanning: dict[tuple[str, str], asyncio.Event] | None = None,
     ) -> str | None:
         """按批次顺序处理单个 PR / MR 当前已经入队的事件。"""
 
@@ -859,21 +892,27 @@ class Orchestrator:
             )
 
         for batch_events in ordered_batches:
+            # 其他仓库可能已经唤醒调度。等同仓本轮写完后重新读取并去重，不能抢跑半批事件。
+            first = batch_events[0]
+            key = (first.repository_id, first.batch_id)
+            barrier = (scanning or {}).get(key) or self._scan_barriers.get(key)
+            if first.origin == "scanner" and barrier is not None:
+                await barrier.wait()
+                return None
             # 未领取的批次留在收件箱，已领取的批次继续结算各自的运行。
             if self.update_pending():
                 return None
             deferred_event_ids: set[str] = set()
             service_interrupted = False
             retry_deferred = False
-            claimed_events: list[ChangeEvent] = []
-            for event in batch_events:
-                claimed = await asyncio.to_thread(
-                    self.store.claim_event,
-                    event.id,
-                    max_attempts,
-                )
-                if claimed:
-                    claimed_events.append(event)
+            claimed = await asyncio.to_thread(
+                self.store.claim_event_batch, [event.id for event in batch_events], max_attempts,
+                expected_tip=expected_tip,
+            )
+            if claimed is None:
+                # 前一批 CI / Agent 执行时又有扫描入队，交还调度循环重新规划。
+                return None
+            claimed_events = [event for event in batch_events if event.id in claimed]
             if not claimed_events:
                 continue
 
@@ -921,7 +960,7 @@ class Orchestrator:
                 claimed_ids = {event.id for event in claimed_events}
                 invocations = [
                     invocation
-                    for invocation in plan_rule_invocations(self.config.rules, candidates)
+                    for invocation in plan_rule_invocations(self.config.rules, candidates, suppressed=claimed)
                     if invocation.events[0].id in claimed_ids
                 ]
                 planned_matched_event_ids = {
@@ -1071,11 +1110,20 @@ class Orchestrator:
                     preflight_event_ids = tuple(
                         dict.fromkeys(item[0] for item in preflight_dispatches)
                     )
+                    # 只有实际通过或复用成功门禁后才复查。未配置 CI 的规则仍直接调度。
+                    checks = {}
+                    if preflight_result is not None and preflight_result.status == "success":
+                        for invocation in ready_preflight_invocations:
+                            for event in invocation.events:
+                                check = _post_ci_check(invocation.rule, event)
+                                if check is not None:
+                                    checks[event.id, invocation.rule.name] = check
                     try:
-                        await asyncio.to_thread(
+                        skipped = await asyncio.to_thread(
                             self.store.record_event_dispatches,
                             preflight_event_ids,
                             preflight_dispatches,
+                            post_ci_checks=checks,
                         )
                     except Exception as exc:
                         for invocation in ready_preflight_invocations:
@@ -1084,12 +1132,14 @@ class Orchestrator:
                                 errors_by_event[event.id].append(str(exc))
                                 retryable_by_event[event.id] = True
                     else:
+                        # 跳过的规则已经执行过 CI，仍属于已处理事件，不创建虚假的 Agent 关联。
                         matched_event_ids.update(item[0] for item in preflight_dispatches)
                         task_items.extend(
                             (invocation, asyncio.create_task(self._run_agent(
                                 invocation, preflight_result=preflight_result,
                             )))
                             for invocation in ready_preflight_invocations
+                            if (invocation.events[0].id, invocation.rule.name) not in skipped
                         )
             except Exception as exc:
                 for event in claimed_events:
@@ -1274,7 +1324,15 @@ class Orchestrator:
     async def process_events(self, summary: CycleSummary) -> None:
         """并发处理不同 PR / MR，并在活动期间持续补充新事件。"""
 
-        await self._settle_scan_deduplicated_events(summary)
+        deduplicate = any(
+            rule.enabled and (
+                rule.deduplicate_per_scan or rule.deduplicate_source_branch_per_scan
+                or rule.deduplicate_target_branch_per_scan
+            )
+            for rule in self.config.rules
+        )
+        planned_tip: str | None = None
+        planned_scans: dict[tuple[str, str], asyncio.Event] = {}
         active: dict[tuple[str, int], asyncio.Task[str | None]] = {}
         max_attempts = self.config.runtime.event_retry_count + 1
         stop_scheduling = False
@@ -1287,9 +1345,19 @@ class Orchestrator:
             await self._check_disk_waits()
             resources = []
             if not stop_scheduling:
+                # 仓库完成后即使队尾没变，也要基于完整批次重新规划一次。
+                scanning = self._scan_barriers.copy()
+                if deduplicate:
+                    # 调度循环在耗时任务期间持续运行，新批次入队就合并，空闲轮次仅读队尾。
+                    tip = await asyncio.to_thread(self.store.inbox_tip)
+                    if tip != planned_tip or planned_scans != scanning:
+                        await self._settle_scan_deduplicated_events(summary, scanning)
+                        planned_tip = tip
+                        planned_scans = scanning
                 resources = await asyncio.to_thread(
                     self.store.pending_event_resources,
                     max_attempts,
+                    scanning=tuple(scanning),
                 )
             resource_set = set(resources)
             for resource in tuple(retry_after):
@@ -1337,7 +1405,7 @@ class Orchestrator:
                     continue
                 retry_after.pop(resource, None)
                 active[resource] = asyncio.create_task(
-                    self._process_resource_events(summary, resource),
+                    self._process_resource_events(summary, resource, planned_tip, scanning),
                     name=f"event-dispatch-{resource[0]}-{resource[1]}",
                 )
 

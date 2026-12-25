@@ -7,6 +7,7 @@ import os
 import hashlib
 import re
 from collections.abc import Iterable
+from graphlib import CycleError, TopologicalSorter
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
@@ -105,6 +106,8 @@ class ScannerConfig(BaseModel):
     """轮询扫描配置。"""
 
     interval_seconds: PositiveInt = 300
+    # 只限制同时扫描的仓库数量，CI 命令和 Agent 使用各自的调度额度。
+    max_concurrent_repositories: PositiveInt = 2
     max_items_per_repository: PositiveInt = 100
     api_page_size: int = Field(default=50, ge=1, le=100)
     emit_initial_events: bool = False
@@ -309,6 +312,10 @@ class RuntimeConfig(BaseModel):
 
     max_concurrent_agents: PositiveInt = 5
     agent_concurrency_limit: PositiveInt = 5
+    # 留空沿用既有调度容量，配置后限制所有仓库的本地 CI 命令数。
+    ci_step_concurrency_limit: PositiveInt | None = None
+    # 共享电脑按整机 CPU 和可用内存限制新命令，不覆盖工具内部的工作进程数。
+    ci_shared_host: bool = True
     lock_timeout_seconds: PositiveInt = 300
     lock_ttl_seconds: PositiveInt = 120
     max_sub_agent_depth: int = Field(default=2, ge=0)
@@ -355,6 +362,15 @@ class WebConfig(BaseModel):
     # 仅常驻进程检测已部署的后端源码，单次扫描不启动监听。
     backend_auto_update: bool = True
     log_retention_days: PositiveInt = 30
+    # 事件按终态更新时间和全局条数单独清理，不受日志保留期影响。
+    event_retention_days: int = Field(default=60, gt=0, strict=True)
+    unmatched_event_retention_days: int = Field(default=30, gt=0, strict=True)
+    event_retention_limit: int = Field(default=10_000, gt=0, strict=True)
+    # 无关联事件的手动 CI 和定时 Agent 分别计算期限与全局上限。
+    standalone_ci_retention_days: int = Field(default=60, gt=0, strict=True)
+    standalone_ci_retention_limit: int = Field(default=5_000, gt=0, strict=True)
+    standalone_agent_retention_days: int = Field(default=60, gt=0, strict=True)
+    standalone_agent_retention_limit: int = Field(default=5_000, gt=0, strict=True)
 
     @field_validator("public_url")
     @classmethod
@@ -457,6 +473,12 @@ class PreflightStepConfig(BaseModel):
         return value
 
 
+class PreflightCheckStepConfig(PreflightStepConfig):
+    """正式检查可指定前置步骤。未配置和显式空列表具有不同的含义。"""
+
+    depends_on: list[str] | None = None
+
+
 class PreflightConfig(BaseModel):
     """仓库级 CI 能力与执行步骤配置。"""
 
@@ -470,7 +492,57 @@ class PreflightConfig(BaseModel):
     status_context: str = Field(default="teamwork/local-ci", min_length=1)
     timeout_seconds: PositiveInt = 1800
     max_output_bytes: PositiveInt = 1_000_000
-    steps: list[PreflightStepConfig] = Field(default_factory=list)
+    # 只有显式分离的准备步骤允许命中快照，原有 steps 始终执行。
+    prepare_steps: list[PreflightStepConfig] = Field(default_factory=list)
+    steps: list[PreflightCheckStepConfig] = Field(default_factory=list)
+    parallel_enabled: bool = False
+    max_parallel_steps: PositiveInt = 2
+    fail_fast: bool = True
+    snapshot_enabled: bool = False
+    snapshot_paths: list[str] = Field(default_factory=list)
+    snapshot_inputs: list[str] = Field(default_factory=list)
+    # 仅复用正式检查中生成的可迁移工具目录，留空不收集任何运行产物。
+    runtime_cache_paths: list[str] = Field(default_factory=list)
+    runtime_cache_inputs: list[str] = Field(default_factory=list)
+    # 新源版本默认取消旧版自动 CI，显式关闭时保留原选择。
+    cancel_superseded: bool = True
+    environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
+
+    @field_validator("snapshot_paths", "snapshot_inputs", "runtime_cache_paths", "runtime_cache_inputs")
+    @classmethod
+    def validate_snapshot_paths(cls, values: list[str]) -> list[str]:
+        """只接受独立的仓库内路径，禁止覆盖工作区本身或 Git 元数据。"""
+
+        paths: list[PurePosixPath] = []
+        for value in values:
+            path = PurePosixPath(value.strip().replace("\\", "/"))
+            if (not path.parts or path.is_absolute() or PureWindowsPath(value.strip()).drive
+                    or ".." in path.parts or any(part.lower() == ".git" for part in path.parts)):
+                raise ValueError("CI 快照必须使用仓库内相对路径，禁止 .git 和上级目录")
+            if any(path.is_relative_to(other) or other.is_relative_to(path) for other in paths):
+                raise ValueError("CI 快照路径不能重复或嵌套")
+            paths.append(path)
+        return [path.as_posix() for path in paths]
+
+    def check_dependencies(self) -> dict[str, set[str]]:
+        """只有显式声明的独立步骤才可越过前面的检查。"""
+
+        graph: dict[str, set[str]] = {}
+        for step in self.steps:
+            if not step.name.strip() or step.name in graph:
+                raise ValueError("并行 CI 的正式步骤名称必须非空且唯一")
+            graph[step.name] = set(graph if step.depends_on is None else step.depends_on)
+        for name, required in graph.items():
+            if name in required:
+                raise ValueError(f"CI 步骤 {name} 不能依赖自身")
+            unknown = required - graph.keys()
+            if unknown:
+                raise ValueError(f"CI 步骤 {name} 引用了不存在的前置步骤：{sorted(unknown)}")
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as exc:
+            raise ValueError("CI 步骤存在循环依赖：" + " → ".join(exc.args[1])) from exc
+        return graph
 
     @model_validator(mode="after")
     def validate_enabled_steps(self) -> "PreflightConfig":
@@ -478,6 +550,20 @@ class PreflightConfig(BaseModel):
 
         if self.enabled and not self.steps:
             raise ValueError("启用 Preflight 时必须配置至少一个步骤")
+        if self.parallel_enabled:
+            self.check_dependencies()
+        if self.snapshot_enabled and not (self.cache_enabled and self.prepare_steps and self.snapshot_paths):
+            raise ValueError("CI 依赖快照需要启用仓库缓存并指定准备步骤和产物目录")
+        if self.runtime_cache_paths and self.snapshot_enabled:
+            # 恢复阶段不能相互覆盖，也不能将另一个缓存中的旧文件重新归档。
+            self.validate_snapshot_paths([*self.snapshot_paths, *self.runtime_cache_paths])
+        for name, variable in self.environment.items():
+            variable.expose_to_prompt = False
+            if name.upper() in {
+                "CI", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PYTHONUNBUFFERED",
+                "PYTHONUTF8", "PYTHONIOENCODING", "GITHUB_TOKEN", "GITLAB_TOKEN",
+            } or name.upper().startswith(("GIT_", "TEAMWORK_")):
+                raise ValueError(f"CI 独立变量不能覆盖平台保留变量 {name}")
         return self
 
 
@@ -779,6 +865,10 @@ def explicit_skill_ids(policy: SkillPolicy) -> list[str]:
     return policy if isinstance(policy, list) else []
 
 
+# 布尔值兼容旧配置，跨轮只作用于未领取的扫描事件。
+DeduplicationMode = bool | Literal["across_scans"]
+
+
 class RuleConfig(BaseModel):
     """事件到 Agent 的映射规则。"""
 
@@ -787,9 +877,9 @@ class RuleConfig(BaseModel):
     agents: list[str]
     repositories: list[str] | None = None
     conditions: dict[str, Any] = Field(default_factory=dict)
-    deduplicate_per_scan: bool = False
-    deduplicate_source_branch_per_scan: bool = False
-    deduplicate_target_branch_per_scan: bool = False
+    deduplicate_per_scan: DeduplicationMode = False
+    deduplicate_source_branch_per_scan: DeduplicationMode = False
+    deduplicate_target_branch_per_scan: DeduplicationMode = False
     inherit_workspace: bool = False
     run_preflight: bool = False
     enabled: bool = True
@@ -934,6 +1024,9 @@ class AppConfig(BaseModel):
         environment_maps = [self.environment.global_variables]
         for repository in self.repositories:
             environment_maps.append(repository.environment)
+            environment_maps.append(repository.preflight.environment)
+            if {name.upper() for name in repository.preflight.environment} & {name.upper() for name in provider_token_names}:
+                raise ValueError("CI 独立变量不能覆盖 Provider 凭据")
             environment_maps.extend(repository.agent_environment.values())
         environment_maps.extend(agent.environment for agent in self.agents.values())
         for environment_map in environment_maps:
@@ -1086,7 +1179,7 @@ def _resolve_path(base_dir: Path, value: str | Path) -> Path:
 
 
 def document_environment_maps(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """统一遍历原始配置的四层变量，确保保存与加载时的凭据保护范围一致。"""
+    """统一遍历原始配置各作用域的变量，确保保存与加载时的凭据保护范围一致。"""
 
     maps: list[Any] = []
     environment = data.get("environment", {})
@@ -1098,6 +1191,9 @@ def document_environment_maps(data: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(repository, dict):
                 continue
             maps.append(repository.get("environment", {}))
+            preflight = repository.get("preflight", {})
+            if isinstance(preflight, dict):
+                maps.append(preflight.get("environment", {}))
             overrides = repository.get("agent_environment", {})
             if isinstance(overrides, dict):
                 maps.extend(overrides.values())

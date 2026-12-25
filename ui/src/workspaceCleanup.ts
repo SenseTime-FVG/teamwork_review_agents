@@ -16,6 +16,20 @@ export const DEFAULT_WORKSPACE_CLEANUP: WorkspaceCleanupSchedule = {
 
 export type WorkspaceCleanupStatus = {
   running: boolean;
+  // 存储检查采用独立任务，兼容尚未升级的旧后台。
+  storage?: {
+    action?: "scan" | "cleanup" | "retry";
+    error?: string;
+    usage?: Record<"worktrees" | "preflight" | "repositories" | "dependencies" | "database", number>;
+    last_recovery?: {
+      finished_text: string;
+      removed: number;
+      ci_removed: number;
+      skipped: number;
+      failed: number;
+      details: Array<{ path: string; status: string; reason: string }>;
+    };
+  };
   scheduler_error?: string | null;
   next_run_at?: number | null;
   next_run_text?: string | null;

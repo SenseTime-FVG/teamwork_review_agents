@@ -7,6 +7,7 @@ import math
 import os
 from abc import ABC, abstractmethod
 from asyncio import sleep
+from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import BinaryIO, Literal
@@ -100,13 +101,17 @@ class BaseProvider(ABC):
     async def __aexit__(self, *_: object) -> None:
         await self.close()
 
-    async def _get_with_retry(self, path: str, **kwargs: object) -> httpx.Response:
+    async def _get_with_retry(
+        self, path: str, *, on_repeated_disconnect: Callable[[], None] | None = None, **kwargs: object,
+    ) -> httpx.Response:
         """完整读取响应后返回；短暂断流、超时和服务端繁忙时有限重试。"""
 
+        disconnects = 0
         for attempt in range(1, _GET_MAX_ATTEMPTS + 1):
             response = None
             try:
                 response = await self.client.get(path, **kwargs)
+                disconnects = 0
                 if (
                     response.status_code not in _GET_RETRY_STATUS_CODES
                     or attempt == _GET_MAX_ATTEMPTS
@@ -117,6 +122,10 @@ class BaseProvider(ABC):
                 if attempt == _GET_MAX_ATTEMPTS:
                     raise
                 reason = type(exc).__name__
+                # 只有连续读取断流才调整下一次请求，连接失败、超时、限流都沿用原参数。
+                disconnects = disconnects + 1 if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)) else 0
+                if disconnects == 2 and on_repeated_disconnect is not None:
+                    on_repeated_disconnect()
             delay = _get_retry_delay(attempt, response)
             if response is not None:
                 await response.aclose()
@@ -198,6 +207,20 @@ class BaseProvider(ABC):
 
         raise ProviderError("当前平台不支持上传 CI 日志附件")
 
+    async def put_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, name: str, body: str, head_sha: str,
+    ) -> str:
+        """按调用者和名称写入与本次提交关联的 PR 报告。"""
+
+        raise ProviderError("当前平台不支持 PR Artifacts")
+
+    async def delete_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, url: str,
+    ) -> None:
+        """只删除已记录且与当前 PR 对应的 CI 报告。"""
+
+        raise ProviderError("当前平台不支持清理 PR Artifacts")
+
     async def change_request_comment_url(
         self, repository: RepositoryConfig, number: int, comment_id: str,
     ) -> str | None:
@@ -245,11 +268,13 @@ class BaseProvider(ABC):
         except (httpx.HTTPError, ValueError) as exc:
             raise ProviderError(f"Provider {self.name} 请求失败：{path}：{exc}") from exc
 
-    async def delete_resource(self, path: str, *, missing_ok: bool = False) -> None:
+    async def delete_resource(
+        self, path: str, *, missing_ok: bool = False, headers: dict[str, str] | None = None,
+    ) -> None:
         """执行 DELETE；可选择把远端资源已不存在视为成功。"""
 
         try:
-            response = await self.client.delete(path)
+            response = await self.client.delete(path, headers=headers)
             if missing_ok and response.status_code == 404:
                 return
             response.raise_for_status()

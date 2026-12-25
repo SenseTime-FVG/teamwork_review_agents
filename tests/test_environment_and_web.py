@@ -1132,6 +1132,28 @@ def test_new_provider_token_name_resets_existing_variable_exposure(tmp_path) -> 
     assert variable["expose_to_process"] is True
 
 
+def test_event_detail_retry_pending_respects_attempt_budget(tmp_path, snapshot_factory) -> None:
+    """事件总耗时需跨过退避时间，并在耗尽次数或不允许重试时停止。"""
+
+    app = create_app(write_config(tmp_path), start_scheduler=False)
+    with TestClient(app) as client:
+        store = app.state.config_manager.store
+        max_attempts = app.state.config_manager.config.runtime.event_retry_count + 1
+        assert max_attempts > 1
+        for number, retryable in [(1, True), (2, False)]:
+            snapshot = snapshot_factory(provider="provider-main", repository_id="first", number=number)
+            event = detect_events(None, snapshot, emit_initial=True)[0]
+            store.save_snapshot_and_events(snapshot, [event])
+            url = f"/api/events/{event.id}"
+            created_at = client.get(url).json()["created_at"]
+            for attempt in range(1, (max_attempts if retryable else 1) + 1):
+                assert store.claim_event(event.id, max_attempts)
+                store.finish_event(event.id, error="测试失败", retryable=retryable)
+                detail = client.get(url).json()
+                assert detail["created_at"] == created_at
+                assert detail["retry_pending"] == (retryable and attempt < max_attempts)
+
+
 def test_web_api_config_preview_logs_and_static_ui(tmp_path, snapshot_factory) -> None:
     config_path = write_config(tmp_path)
     app = create_app(config_path, start_scheduler=False)

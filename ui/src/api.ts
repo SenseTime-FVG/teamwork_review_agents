@@ -94,12 +94,23 @@ export async function uploadSkillDirectory(
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { ...init, headers: headers(init?.headers) });
-  const body = await response.json().catch(() => ({}));
+  // 在网络边界识别断连，避免按浏览器本地化的错误文案猜测，也不把 HTTP 错误当作断连。
+  const options = { ...init, headers: headers(init?.headers) };
+  const response = await fetch(path, options).catch(networkFailure);
+  const body = await response.json().catch((reason: unknown) => {
+    // 已收到响应头但连接中断时，保留旧数据，不能把半截列表当作空对象返回。
+    if (response.ok && response.status !== 204) return networkFailure(reason);
+    return {};
+  });
   if (!response.ok) {
     throw new Error(body.detail ?? `请求失败：${response.status}`);
   }
   return body as T;
+}
+
+function networkFailure(reason: unknown): never {
+  if (reason instanceof TypeError) throw new DOMException(reason.message, "NetworkError");
+  throw reason;
 }
 
 export async function createManagedSkill(

@@ -170,6 +170,8 @@ class PreflightResult(BaseModel):
     status_published: bool = False
     remote_status_target: CommitStatusTarget | None = None
     reused: bool = False
+    # 已过期的历史只复用门禁结论，不再发布日志或触发失败诊断。
+    history_expired: bool = False
     disk_wait: dict[str, Any] | None = None
 
 
@@ -220,6 +222,8 @@ class InvocationContext(BaseModel):
     active_workspace: str = ""
     # 本轮服务端按角色模板与实际模式固定工具可见性；旧上下文保持原有能力。
     allow_ci_wait: bool = True
+    # 只读差异工具绑定启动时已解析的目标提交，调用方不能通过工具参数改写。
+    review_target_sha: str | None = None
     # 服务端绑定的 CI 运行，仅允许诊断工具读取该次日志及其提交。
     preflight_run_id: str | None = None
     # 普通审核仅继承后台门禁摘要，不因此获得 CI 诊断权限。

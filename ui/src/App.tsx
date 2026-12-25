@@ -14,14 +14,19 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
+import { agentTimingLive, durationLabel, eventTimeline, queueReasonLabel, shouldRefreshEventDetail } from "./agentPerformance";
+import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
+import { ciExecutionSummary, ciReason } from "./ciAnalysis";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
+import { buildRunTimeline } from "./runTimeline";
+import type { MessageFilter } from "./runTimeline";
 import { CurlRuntimePanel } from "./CurlRuntimePanel";
 import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCatalogRefresh";
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { UpdateGuard, useBrowserUpdates, useUpdateGuard } from "./browserUpdates";
-import { usePageLocation, useRestorePosition } from "./browserNavigation";
+import { followsLogEnd, useDrawerPosition, usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
 import { RepositorySkillEditor, SkillPolicyPicker } from "./SkillPolicyEditor";
 import { Field } from "./Field";
@@ -31,20 +36,24 @@ import { EnvironmentNameInput } from "./EnvironmentNameInput";
 import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnvironmentProps } from "./repositoryEnvironment";
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
-import { preflightDefaults, type RepositoryPreflightProps } from "./repositoryPreflight";
+import { dedupDimensions, dedupLabels, dedupOptions, dedupSelection, dedupSetting } from "./ruleDeduplication";
+import { inspectDependencies, preflightDefaults, renameCheck, stepDependencies, type RepositoryPreflightProps } from "./repositoryPreflight";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
 import { EXTERNAL_REASONING_LEVELS, reasoningEffortOptions, modelSupportsReasoningEffort, reasoningEffortPresentation } from "./reasoningEffort";
-import { EVENT_STATUS_OPTIONS, eventStatusPresentation, unmatchedReasonLabel } from "./eventStatusPresentation";
+import {
+  EVENT_STATUS_FILTER_OPTIONS, eventQueryStatuses, eventStatusPresentation, selectEventStatuses, unmatchedReasonLabel,
+} from "./eventStatusPresentation";
 import { overviewQuery, overviewRepositoryOptions, overviewStatusPath, toggleOverviewSort } from "./overviewScope";
 import type { OverviewFilter, OverviewSortField } from "./overviewScope";
-import { createOverviewRefresher } from "./overviewRefresh";
+import { readOverviewFilter, readOverviewScope, saveOverviewFilter, saveOverviewScope, type OverviewList } from "./overviewPreferences";
+import { createOverviewRefresher, reconnectState, RESTART_TIMEOUT_MS, visibleRefresh } from "./overviewRefresh";
 import { createSingleFlight } from "./singleFlight";
 import { runtimeHealth } from "./runtimeHealth";
-import type { OverviewRefreshState } from "./overviewRefresh";
+import type { OverviewReconnect, OverviewRefreshState } from "./overviewRefresh";
 import { preflightRunIdFromHash, withoutPreflightHash } from "./preflightDeepLink";
-import { copyDiagnosisMarkdown, diagnosisStatusLabel, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
+import { canRetryDiagnosis, copyDiagnosisMarkdown, diagnosisStatusLabel, eventDiagnosisBadge, shouldRefreshPreflight } from "./ciDiagnosisPresentation";
 import { overviewSelectionRange, toggleOverviewRecords, refreshOverviewSelection, overviewSelectionScopeChanged } from "./overviewSelection";
 import type { OverviewSelectionAnchor } from "./overviewSelection";
 import { fitOverlayToViewport } from "./overlayPlacement";
@@ -67,6 +76,7 @@ import type {
   EventAgentRunSummary,
   EventDetailRecord,
   EventDispatchDetail,
+  EventPreflightSummary,
   EventRecord,
   GitCommandDetail,
   ManualEventReplayBatchResponse,
@@ -221,6 +231,28 @@ const CHANGE_REQUEST_STATUS_OPTIONS = [
   { value: "merged", label: "已合并" },
 ];
 
+// 首次查询前恢复菜单原值，在版本更新可能触发整页重载之前保存当前筛选。
+function useOverviewFilter(list: OverviewList) {
+  const [filter, setFilter] = useState(() => {
+    if (list === "change-requests") {
+      return readOverviewFilter(list, DEFAULT_CHANGE_REQUEST_FILTER, CHANGE_REQUEST_STATUS_OPTIONS);
+    }
+    const saved = readOverviewFilter(list, DEFAULT_EVENT_FILTER, EVENT_STATUS_FILTER_OPTIONS);
+    return { ...saved, statuses: selectEventStatuses([], saved.statuses) };
+  });
+  useLayoutEffect(() => saveOverviewFilter(list, filter), [list, filter]);
+  return [filter, setFilter] as const;
+}
+
+// 筛选变化只立即刷新对应的数据源，其余列表和统计按自己的节奏轮询。
+function useOverviewPolling(refresh: () => Promise<void>) {
+  useEffect(() => {
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 3000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
+}
+
 let bodyScrollLockCount = 0;
 let bodyScrollOriginalOverflow: string | null = null;
 
@@ -324,6 +356,7 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
     database: value.database ?? { path: "../data/teamwork-review-agents.db" },
     scanner: {
       interval_seconds: 300,
+      max_concurrent_repositories: 2,
       max_items_per_repository: maxItems,
       emit_initial_events: false,
       ...scannerInput,
@@ -370,6 +403,13 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
       config_poll_seconds: 2,
       backend_auto_update: true,
       log_retention_days: 30,
+      event_retention_days: 60,
+      unmatched_event_retention_days: 30,
+      event_retention_limit: 10000,
+      standalone_ci_retention_days: 60,
+      standalone_ci_retention_limit: 5000,
+      standalone_agent_retention_days: 60,
+      standalone_agent_retention_limit: 5000,
       ...(value.web ?? {}),
     },
     environment: { global: value.environment?.global ?? {} },
@@ -1335,6 +1375,7 @@ function EnvironmentEditor(props: {
   value: EnvironmentMap;
   onChange: (value: EnvironmentMap) => void;
   compact?: boolean;
+  processOnly?: boolean;
   protectedNames?: ReadonlySet<string>;
   prompt?: PromptEnvironment;
   candidates?: string[];
@@ -1377,7 +1418,7 @@ function EnvironmentEditor(props: {
     }
     if (nextName) {
       const becameProviderCredential = !protectedNames.has(name) && protectedNames.has(nextName);
-      next[nextName] = protectProviderVariable(
+      next[nextName] = props.processOnly ? { ...variable, expose_to_prompt: false } : protectProviderVariable(
         nextName,
         becameProviderCredential
           ? { ...variable, expose_to_prompt: false, expose_to_process: true }
@@ -1548,14 +1589,14 @@ function EnvironmentEditor(props: {
                   />
                   Secret
                 </label>
-                <label className="mini-check">
+                {!props.processOnly && <label className="mini-check">
                   <input
                     type="checkbox"
                     checked={variable.expose_to_prompt ?? false}
                     onChange={(event) => changeExposure(name, variable, "prompt", event.target.checked)}
                   />
                   Prompt
-                </label>
+                </label>}
                 <label className="mini-check">
                   <input
                     type="checkbox"
@@ -1584,7 +1625,9 @@ function EnvironmentEditor(props: {
             );
           })}
         </div>
-        <p className="section-note">Secret 默认不会进入 Prompt，日志与配置历史中会显示为 ********。</p>
+        <p className="section-note">{props.processOnly
+          ? "只有勾选「进程」的变量才会传给 CI。仓库脚本能读取这些值，请勿向不可信代码提供密钥。"
+          : "Secret 默认不会进入 Prompt，日志与配置历史中会显示为 ********。"}</p>
         {entries.some(([name]) => protectedNames.has(name)) && (
           <p className="section-note credential-note">{props.prompt
             ? "Provider Token 始终按 Secret 脱敏。自动列出的凭据默认不勾选 Prompt 和进程，已有配置保持不变。"
@@ -1992,8 +2035,13 @@ function AgentActionConfirmationDialog(props: {
   );
 }
 
+// 刚点击时可使用完整列表行预览。版本更新后仅凭标识重新读取详情。
+type ChangeSelection = ChangeRequestRecord | Pick<ChangeRequestRecord, "repository_id" | "number" | "snapshot_key">;
+type EventSelection = EventRecord | Pick<EventRecord, "event_id">;
+
 function Overview(props: {
   status: RuntimeStatus;
+  health: ReturnType<typeof runtimeHealth>;
   overviewStatus: RuntimeStatus | null;
   repositoryId: string;
   repositoryOptions: SelectOption[];
@@ -2034,14 +2082,14 @@ function Overview(props: {
   onChangeRequestPageChange: (page: number) => void;
   onEventPageChange: (page: number) => void;
 }) {
-  const [selectedChangeRequest, setSelectedChangeRequest] = useState<ChangeRequestRecord | null>(null);
-  const [selectedEvent, setSelectedEvent] = useState<EventRecord | null>(null);
-  const [selectedExecution, setSelectedExecution] = useState<{
-    kind: "agent" | "preflight";
-    id: string;
-  } | null>(null);
+  const [selectedChangeRequest, setSelectedChangeRequest] = usePageLocation<ChangeSelection | null>("change", null);
+  const [selectedEvent, setSelectedEvent] = usePageLocation<EventSelection | null>("event", null);
+  const [selectedExecution, setSelectedExecution] = usePageLocation<ExecutionSelection | null>("execution", null);
+  // 重新诊断时同时唤醒已停止轮询的事件抽屉，返回上层即可看到最新状态。
+  const [diagnosisRefresh, setDiagnosisRefresh] = useState(0);
+  const refreshEventDiagnosis = () => setDiagnosisRefresh(value => value + 1);
   const overviewStatus = props.overviewStatus;
-  const health = runtimeHealth(props.status);
+  const health = props.health;
   const stats = overviewStatus?.stats ?? EMPTY_STATUS.stats;
   const runTotal = Object.values(stats.runs).reduce((sum, value) => sum + value, 0);
   const eventTotal = Object.values(stats.events).reduce((sum, value) => sum + value, 0);
@@ -2054,7 +2102,7 @@ function Overview(props: {
   const selectedEventIds = new Set(selectedEventItems.map((event) => event.event_id));
   return (
     <div className="page-stack">
-      <section className={`hero-card${health.hasError ? " unhealthy" : ""}`}>
+      <section className={`hero-card${health.hasError ? " unhealthy" : health.scanWarning ? " scan-warning" : ""}`}>
         <div>
           <span className="eyebrow">后台调度器 · 全局</span>
           <h1>{health.title}</h1>
@@ -2077,6 +2125,11 @@ function Overview(props: {
           {alert.failedAt && <div>异常时间：{timeText(alert.failedAt)}{alert.retryAt ? ` · 计划自动重试：${timeText(alert.retryAt)}` : alert.recovering ? " · 正在尝试恢复，成功后解除告警" : ""}</div>}
         </div>
       ))}
+      {/* 仓库失败单独提示，与真正的后台故障同时出现时仍保留两类信息。 */}
+      {health.scanWarning && <div className="alert scan-warning runtime-health-alert" role="status">
+        <strong>{health.scanWarning.summary}</strong>
+        {health.scanWarning.failures.map(message => <div key={message}>{message}</div>)}
+      </div>}
       {props.statusRefreshError && <div className="alert error" role="alert">概览统计刷新失败：{props.statusRefreshError}</div>}
       {!overviewStatus ? (!props.statusRefreshError && <div className="empty" role="status">正在加载所选范围的统计…</div>) : overviewStatus.stats_available === false ? (
         <div className="alert error" role="alert">概览统计暂不可用：{overviewStatus.status_error}</div>
@@ -2335,7 +2388,7 @@ function Overview(props: {
             <OverviewListControls
               filter={props.eventFilter}
               repositoryOptions={props.repositoryId ? undefined : props.repositoryOptions}
-              statuses={EVENT_STATUS_OPTIONS}
+              statuses={EVENT_STATUS_FILTER_OPTIONS}
               multiStatus
               showNumber
               onChange={props.onEventFilterChange}
@@ -2478,6 +2531,8 @@ function Overview(props: {
       />
       <EventDetailDrawer
         event={selectedEvent}
+        diagnosisRefresh={diagnosisRefresh}
+        onDiagnosisRefresh={refreshEventDiagnosis}
         active={selectedExecution === null}
         depth={selectedChangeRequest ? 1 : 0}
         onOpenAgent={(runId) => setSelectedExecution({ kind: "agent", id: runId })}
@@ -2486,6 +2541,7 @@ function Overview(props: {
       />
       {selectedExecution?.kind === "agent" && (
         <AgentRunDetailDrawer
+          key={selectedExecution.id}
           initialRunId={selectedExecution.id}
           depth={(selectedChangeRequest ? 1 : 0) + (selectedEvent ? 1 : 0)}
           onClose={() => setSelectedExecution(null)}
@@ -2494,7 +2550,9 @@ function Overview(props: {
       )}
       {selectedExecution?.kind === "preflight" && (
         <PreflightRunDetailDrawer
+          key={selectedExecution.id}
           runId={selectedExecution.id}
+          onDiagnosisRefresh={refreshEventDiagnosis}
           depth={(selectedChangeRequest ? 1 : 0) + (selectedEvent ? 1 : 0)}
           onClose={() => setSelectedExecution(null)}
         />
@@ -2632,10 +2690,30 @@ function GlobalEnvironment(props: {
         <div className="section-title-row"><div><h2>后台与扫描设置</h2><p>这些值保存后由常驻进程热加载。</p></div></div>
         <div className="form-grid three">
           <Field label="扫描间隔（分钟）" type="number" value={Number(props.document.scanner.interval_seconds) / 60} onChange={(value) => patchSection("scanner", "interval_seconds", Math.round(Number(value) * 60))} help="默认每 5 分钟扫描一次；服务启动后会先立即扫描" />
+          <Field label="同时扫描的仓库数" type="number" min={1} value={Number(props.document.scanner.max_concurrent_repositories)} onChange={(value) => patchSection("scanner", "max_concurrent_repositories", Number(value))} help="默认 2，设为 1 可逐仓扫描。CI 命令和 Agent 的并发数单独设置。" />
           <Field label="每个仓库每轮最多扫描 MR / PR" type="number" value={Number(props.document.scanner.max_items_per_repository ?? 100)} onChange={(value) => patchSection("scanner", "max_items_per_repository", Number(value))} help="默认 100 条；后台自动分页，并在到达上次成功扫描时间后提前停止" />
           <Field label="配置检测（秒）" type="number" value={Number(props.document.web.config_poll_seconds)} onChange={(value) => patchSection("web", "config_poll_seconds", Number(value))} />
-          <Field label="日志保留（天）" type="number" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
+          <Field label="日志保留（天）" type="number" min={1} help="默认 30 天，适用于实时日志、Agent 消息副本和 CI 输出。运行记录先清理时，日志也会一起删除。" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
           <Field label="全局并发上限" type="number" value={Number(props.document.runtime.max_concurrent_agents ?? 5)} onChange={(value) => patchSection("runtime", "max_concurrent_agents", Number(value))} help="默认 5；与运行时 Agent 并发数取较小值" />
+          {/* 事件保留期独立于日志，所有仓库共用条数上限。 */}
+          <Field label="事件保留（天）" type="number" min={1} value={Number(props.document.web.event_retention_days)} onChange={(value) => patchSection("web", "event_retention_days", Number(value))} help="默认 60 天，从事件最后更新时间起算。到期或超过总条数上限时清理，已清理事件无法从历史列表重放。" />
+          <Field label="未触发事件保留（天）" type="number" min={1} value={Number(props.document.web.unmatched_event_retention_days)} onChange={(value) => patchSection("web", "unmatched_event_retention_days", Number(value))} help="未触发和已去重事件默认保留 30 天，同样计入总条数。" />
+          <Field label="事件保留上限（条）" type="number" min={1} value={Number(props.document.web.event_retention_limit)} onChange={(value) => patchSection("web", "event_retention_limit", Number(value))} help="默认全仓库合计 10,000 条。优先清理最旧的终态记录，活动任务和可重试事件受保护。" />
+          {/* 事件运行随最后一个关联事件清理，独立运行各有全局上限。 */}
+          <Field label="独立 CI 保留（天）" type="number" min={1} value={Number(props.document.web.standalone_ci_retention_days)} onChange={(value) => patchSection("web", "standalone_ci_retention_days", Number(value))} help="手动 CI 等无事件运行按结束时间保留。事件 CI 在最后一个关联事件清理后回收。" />
+          <Field label="独立 CI 上限（条）" type="number" min={1} value={Number(props.document.web.standalone_ci_retention_limit)} onChange={(value) => patchSection("web", "standalone_ci_retention_limit", Number(value))} help="所有仓库共用。到期或超限时，优先清理最早结束的独立 CI。" />
+          <Field label="独立 Agent 保留（天）" type="number" min={1} value={Number(props.document.web.standalone_agent_retention_days)} onChange={(value) => patchSection("web", "standalone_agent_retention_days", Number(value))} help="定时 Agent 等无事件运行按整棵任务树的结束时间保留。事件 Agent 随最后一个关联事件清理。" />
+          <Field label="独立 Agent 上限（条）" type="number" min={1} value={Number(props.document.web.standalone_agent_retention_limit)} onChange={(value) => patchSection("web", "standalone_agent_retention_limit", Number(value))} help="所有仓库共用，子 Agent 计入条数。到期或超限时按整棵任务树清理，不拆分父子任务。" />
+          {/* 主机负载只限制新命令的启动，已有任务继续执行。 */}
+          <div className="field">
+            <Toggle label="CI 共享电脑模式" checked={props.document.runtime.ci_shared_host ?? true}
+              onChange={value => patchSection("runtime", "ci_shared_host", value)} />
+            <small>至少 8 个逻辑核、可用内存至少 3 GiB 且 CPU 使用率低于 75% 时最多并行 2 条命令，否则限 1 条。脚本内部进程数不变。</small>
+          </div>
+          <Field label="全局 CI 命令并发上限" type="number" placeholder="留空沿用调度设置"
+            value={props.document.runtime.ci_step_concurrency_limit ?? ""}
+            onChange={value => patchSection("runtime", "ci_step_concurrency_limit", value ? Number(value) : null)}
+            help="自动 CI 和手动预热共用名额。与共享电脑模式取较小值，设为 1 可让所有 CI 命令串行执行。" />
           <Field label="Agent 运行并发数" type="number" value={Number(props.document.runtime.agent_concurrency_limit ?? 5)} onChange={(value) => patchSection("runtime", "agent_concurrency_limit", Number(value))} help="与全局并发上限取较小值" />
           <Field label="基础仓库初始化无进展超时（秒）" type="number" value={Number(props.document.runtime.repository_initialization_timeout_seconds ?? 1800)} onChange={(value) => patchSection("runtime", "repository_initialization_timeout_seconds", Number(value))} help="仅连续无有效进展才超时；持续下载不受总耗时限制。" />
           <Field label="Git 无进展超时（秒）" type="number" value={Number(props.document.runtime.git_timeout_seconds ?? 600)} onChange={(value) => patchSection("runtime", "git_timeout_seconds", Number(value))} help="用于 fetch、运行 clone 和工作区操作；仓库锁等待另行计时。" />
@@ -2797,6 +2875,7 @@ function ModelProvidersEditor(props: {
   const activeId = editing ? draftId : selectedId ?? "";
   const selected = activeDocument.model_providers[activeId];
   const original = selectedId ? props.document.model_providers[selectedId] : undefined;
+  const drawer = useDrawerPosition(`provider:${selectedId}`, !!snapshot);
   useUpdateGuard(editing || !!keyInput || !!pendingAction, busy || modelDiscoveryBusy);
   useLayoutEffect(() => {
     if (!editing && selectedId && !original) setSelectedId(null);
@@ -3277,6 +3356,7 @@ function ModelProvidersEditor(props: {
             onClick={closeDetail}
           />
           <aside
+            {...drawer.attributes}
             className="run-drawer provider-detail-drawer"
             role="dialog"
             aria-modal="true"
@@ -4307,6 +4387,70 @@ function CodexAccountCard(props: {
   );
 }
 
+// 维护操作只使用已保存的配置，独立于上方配置编辑器和定时计划。
+function WorkspaceStorage(props: {
+  status: WorkspaceCleanupStatus | null;
+  onStarted: (status: WorkspaceCleanupStatus) => void;
+}) {
+  const [starting, setStarting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState("");
+  const storage = props.status?.storage;
+  const last = storage?.last_recovery;
+  const usage = storage?.usage;
+  const busy = starting || !!props.status?.running;
+  if (!storage) return null;
+
+  // 点击后立即进入忙碌状态，任务结束由后台轮询同步，避免重复提交。
+  async function start(action: "scan" | "cleanup") {
+    setStarting(true);
+    setConfirming(false);
+    setError("");
+    try {
+      props.onStarted(await api<WorkspaceCleanupStatus>(`/api/runtime/storage/${action}`, { method: "POST" }));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "存储操作启动失败");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  return <section className="nested-section" aria-label="存储占用">
+    <div className="section-title-row">
+      <div><h2>存储占用</h2><p>按需统计文件大小。每 10 分钟重试已结束任务的工作区清理，定时清理开启时也检查过期 CI 目录。</p></div>
+      <div className="storage-actions">
+        <button type="button" className="button secondary" disabled={busy} onClick={() => void start("scan")}>
+          {storage.action === "scan" ? "统计中…" : "统计占用"}
+        </button>
+        <button type="button" className="button secondary" disabled={busy || confirming} onClick={() => setConfirming(true)}>
+          {storage.action === "cleanup" || storage.action === "retry" ? "清理中…" : "安全清理"}
+        </button>
+      </div>
+    </div>
+    {confirming && <div className="storage-confirm">
+      <p>按已保存的配置清理已结束且等待回收的 Agent 工作区和过期 CI 临时目录。未提交文件和未推送提交也会删除。保留活动任务、基础仓库、依赖缓存和历史记录。</p>
+      <div className="storage-actions">
+        <button type="button" className="button secondary" onClick={() => setConfirming(false)}>取消</button>
+        <button type="button" className="button danger" disabled={busy} onClick={() => void start("cleanup")}>确认清理</button>
+      </div>
+    </div>}
+    <div aria-live="polite">
+      {(error || storage.error) && <div className="alert error">{error || storage.error}</div>}
+      {usage && <dl className="workspace-cleanup-summary">
+        <div><dt>Agent 工作区</dt><dd>{gitBytesText(usage.worktrees)}</dd></div>
+        <div><dt>CI 临时目录</dt><dd>{gitBytesText(usage.preflight)}</dd></div>
+        <div><dt>基础仓库</dt><dd>{gitBytesText(usage.repositories)}</dd></div>
+        <div><dt>依赖缓存</dt><dd>{gitBytesText(usage.dependencies)}</dd></div>
+        <div><dt>数据库</dt><dd>{gitBytesText(usage.database)}</dd></div>
+      </dl>}
+      {last && <p className="section-note">{last.finished_text} · 已清理 {last.removed} 个 Agent 工作区和 {last.ci_removed} 个 CI 临时目录 · 跳过 {last.skipped} 个 · 失败 {last.failed} 个</p>}
+      {last && last.details.length > 0 && <details className="workspace-cleanup-details"><summary>查看跳过及失败原因</summary>
+        {last.details.map((item, index) => <div className="workspace-cleanup-result" key={index}><code>{item.path}</code><span>{item.reason}</span></div>)}
+      </details>}
+    </div>
+  </section>;
+}
+
 function WorkspaceCleanupPanel(props: {
   document: ConfigDocument;
   savedDocument: ConfigDocument | null;
@@ -4335,9 +4479,9 @@ function WorkspaceCleanupPanel(props: {
       }
     };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 10000);
+    const timer = window.setInterval(() => void refresh(), status?.running ? 2000 : 10000);
     return () => { disposed = true; window.clearInterval(timer); };
-  }, [props.revision]);
+  }, [props.revision, status?.running]);
 
   function updateSchedule(change: Partial<WorkspaceCleanupSchedule>) {
     props.onChange({ ...props.document, runtime: { ...props.document.runtime, workspace_cleanup: { ...schedule, ...change } } });
@@ -4396,6 +4540,7 @@ function WorkspaceCleanupPanel(props: {
         {last.dependency_cache.scanned > last.dependency_cache.details.length && <p>仅显示前 {last.dependency_cache.details.length} 条缓存结果。</p>}
         {!last.dependency_cache.details.length && <p>本次没有待检查的依赖缓存。</p>}
       </details>}
+      <WorkspaceStorage status={status} onStarted={setStatus} />
     </section>
   );
 }
@@ -4690,11 +4835,12 @@ function RepositoryGitDetailDrawer(props: {
   onClose: () => void;
   onOpenRun: (runId: string) => void;
 }) {
+  const drawer = useDrawerPosition(`git:${props.repositoryId}`, !!props.detail);
   if (!props.repositoryId) return null;
   return (
     <div className="run-drawer-layer">
       <button className="run-drawer-backdrop" aria-label="关闭 Git 操作详情" onClick={props.onClose} />
-      <aside className="run-drawer git-detail-drawer" role="dialog" aria-modal="true" aria-label="Git 操作详情">
+      <aside {...drawer.attributes} className="run-drawer git-detail-drawer" role="dialog" aria-modal="true" aria-label="Git 操作详情">
         <header className="run-drawer-head">
           <div>
             <span className="eyebrow">REPOSITORY GIT</span>
@@ -4779,7 +4925,7 @@ function RepositoryWorkspaceManager(props: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [workingId, setWorkingId] = useState("");
-  const [detailRepositoryId, setDetailRepositoryId] = useState<string | null>(null);
+  const [detailRepositoryId, setDetailRepositoryId] = usePageLocation<string | null>("repositoryGit", null);
   const [gitDetail, setGitDetail] = useState<RepositoryGitDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
@@ -5106,26 +5252,150 @@ function PreflightArguments(props: { command: string[]; onChange: (command: stri
   );
 }
 
+// 编辑中保留换行和光标，只将有内容的路径写入草稿。
+function SnapshotFiles(props: { label: string; placeholder: string; value: string[]; onChange: (paths: string[]) => void }) {
+  const [draft, setDraft] = useState<string>();
+  return <label className="field">
+    <span>{props.label}</span>
+    <textarea rows={2} className="mono" value={draft ?? props.value.join("\n")} placeholder={props.placeholder}
+      onChange={event => {
+        const text = event.target.value;
+        setDraft(text);
+        props.onChange(text.split("\n").map(path => path.trim()).filter(Boolean));
+      }}
+      onBlur={() => setDraft(undefined)} />
+    <small>每行一个仓库内相对路径</small>
+  </label>;
+}
+
+// 每个检查只需声明它必须等待谁。清空前置条件后仍须等准备阶段完成。
+function CheckDependencies(props: {
+  steps: RepositoryPreflightStep[]; index: number; onChange: (names: string[] | undefined) => void;
+}) {
+  const { steps, index, onChange } = props;
+  const selected = stepDependencies(steps, index);
+  const implicit = steps[index].depends_on == null;
+  const choices = steps.filter((step, i) => i < index || selected.includes(step.name));
+  return <div className="ci-dependencies">
+    <div className="ci-dependency-heading">
+      <strong>前置步骤</strong>
+      <span>{!selected.length ? "准备完成即可运行" : implicit ? "等待前面全部通过" : `等待选中的 ${selected.length} 项通过`}</span>
+      {index > 0 && <div className="button-group">
+        <button type="button" className="link-button" disabled={implicit}
+          onClick={() => onChange(undefined)}>等待前面全部</button>
+        <button type="button" className="link-button" disabled={!selected.length}
+          onClick={() => onChange([])}>准备完成即可运行</button>
+      </div>}
+    </div>
+    {choices.length > 0 && <div className="ci-dependency-choices">
+      {choices.map((step, i) => <label key={i}>
+        <input type="checkbox" checked={selected.includes(step.name)}
+          onChange={event => onChange(event.target.checked
+            ? [...selected, step.name] : selected.filter(name => name !== step.name))} />
+        {step.name}
+      </label>)}
+    </div>}
+  </div>;
+}
+
+// 两类步骤共用参数编辑器，各自排序，避免把检查误移到可跳过的准备阶段。
+function PreflightSteps(props: {
+  preparing?: boolean; parallel?: boolean; limit?: number; steps: RepositoryPreflightStep[]; onChange: (steps: RepositoryPreflightStep[]) => void;
+}) {
+  function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
+    const steps = [...props.steps];
+    steps[index] = { ...steps[index], ...patch };
+    props.onChange(steps);
+  }
+
+  // 可被其他步骤引用的名称不能在删除后悄悄变成无依赖。
+  const referenced = new Set(props.steps.flatMap(step => step.depends_on ?? []));
+  const analysis = props.parallel ? inspectDependencies(props.steps) : undefined;
+
+  function movePreflightStep(index: number, offset: number) {
+    const target = index + offset;
+    if (target < 0 || target >= props.steps.length) return;
+    const steps = [...props.steps];
+    [steps[index], steps[target]] = [steps[target], steps[index]];
+    props.onChange(steps);
+  }
+
+  return <>
+    <div className="repository-preflight-steps-head">
+      <div>
+        <strong>{props.preparing ? "依赖准备步骤" : "CI 命令步骤"}</strong>
+        <p>{props.preparing ? "只放可重复的依赖安装命令。快照命中时跳过本组步骤。" : props.parallel ? "勾选必须先通过的检查。没有前置依赖的步骤会在有空闲名额时同时启动。" : "按顺序执行全部检查。复杂流程可调用仓库内脚本。"}</p>
+      </div>
+      <button
+        type="button"
+        className="button secondary compact"
+        onClick={() => {
+          const prefix = props.preparing ? "prepare" : "step";
+          let id = props.steps.length + 1;
+          while (props.steps.some(step => step.name === `${prefix}-${id}`)) id++;
+          props.onChange([...props.steps, { name: `${prefix}-${id}`, command: props.preparing ? [""] : ["bash", "ci/preflight.sh"] }]);
+        }}
+      >{props.preparing ? "+ 添加准备步骤" : "+ 添加步骤"}</button>
+    </div>
+    {analysis && (analysis.error ? <p role="alert" className="error-text">{analysis.error}</p> :
+      <p className="ci-preview" role="status">
+        {props.steps.length < 2 ? "配置至少两项独立检查后才能并行。"
+          : props.limit === 1 ? "当前并发上限为 1，每次只会执行一个检查。"
+          : analysis.parallel ? <>最早可并行的检查有 <strong>{analysis.parallel.join("、")}</strong>。实际启动数量受空闲名额限制。</>
+          : "按当前依赖关系，检查仍会逐项执行。可为独立检查取消不需要的前置步骤。"}
+      </p>)}
+    <div className="repository-preflight-steps">
+      {props.steps.map((step, index) => (
+        <article className="repository-preflight-step" key={index}>
+          <div className="repository-preflight-step-title">
+            <strong>步骤 {index + 1}</strong>
+            <div className="button-group">
+              <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
+              <button type="button" className="icon-button" disabled={index === props.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
+              <button type="button" className="icon-button danger" disabled={referenced.has(step.name)}
+                title={referenced.has(step.name) ? "请先在并行设置中取消其他步骤对它的依赖" : "删除步骤"}
+                onClick={() => props.onChange(props.steps.filter((_, itemIndex) => itemIndex !== index))}>×</button>
+            </div>
+          </div>
+          <div className="form-grid three">
+            {props.parallel || referenced.has(step.name) ?
+              <CommitField label="步骤名称" value={step.name} onCommit={name => {
+                if (!name || props.steps.some((other, i) => i !== index && other.name === name)) return false;
+                props.onChange(renameCheck(props.steps, index, name));
+                return true;
+              }} /> :
+              <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />}
+            <Field
+              label="执行程序"
+              value={step.command[0] ?? ""}
+              placeholder="bash"
+              onChange={(program) => updatePreflightStep(index, { command: [program, ...step.command.slice(1)] })}
+              help="例如 bash、python、npm"
+            />
+            <Field
+              label="单步超时（秒，可选）"
+              type="number"
+              value={step.timeout_seconds ?? ""}
+              onChange={(value) => updatePreflightStep(index, { timeout_seconds: value ? Number(value) : undefined })}
+            />
+          </div>
+          <PreflightArguments command={step.command}
+            onChange={command => updatePreflightStep(index, { command })} />
+          {props.parallel && <CheckDependencies steps={props.steps} index={index}
+            onChange={depends_on => updatePreflightStep(index, { depends_on })} />}
+        </article>
+      ))}
+      {!props.preparing && props.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
+    </div>
+  </>;
+}
+
 // 仓库详情与一键配置共用同一套本地 CI 选项、命令编辑与排序逻辑。
 function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
   const preflight = preflightDefaults(props.value);
 
   function updatePreflight(patch: Partial<RepositoryPreflight>) {
     props.onChange({ ...preflight, ...patch });
-  }
-
-  function updatePreflightStep(index: number, patch: Partial<RepositoryPreflightStep>) {
-    const steps = [...preflight.steps];
-    steps[index] = { ...steps[index], ...patch };
-    updatePreflight({ steps });
-  }
-
-  function movePreflightStep(index: number, offset: number) {
-    const target = index + offset;
-    if (target < 0 || target >= preflight.steps.length) return;
-    const steps = [...preflight.steps];
-    [steps[index], steps[target]] = [steps[target], steps[index]];
-    updatePreflight({ steps });
   }
 
   function togglePreflight(enabled: boolean) {
@@ -5169,6 +5439,7 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
                 type="number"
                 value={preflight.timeout_seconds}
                 onChange={(value) => updatePreflight({ timeout_seconds: Number(value) })}
+                help="自动 CI 的准备、缓存和检查共用此时限。仅等待全局命令名额时暂停计时，有并行步骤执行时继续计时。"
               />
               <Field
                 label="最大日志字节数"
@@ -5181,7 +5452,7 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
               <Toggle
                 label={preflight.cache_enabled ? "仓库级依赖缓存已启用" : "仓库级依赖缓存已停用"}
                 checked={preflight.cache_enabled}
-                onChange={(cache_enabled) => updatePreflight({ cache_enabled })}
+                onChange={(cache_enabled) => updatePreflight({ cache_enabled, snapshot_enabled: cache_enabled && preflight.snapshot_enabled })}
               />
               <p>同一仓库的不同分支和 MR / PR 共享下载缓存；每次 CI 的工作区与安装结果仍保持隔离。覆盖 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer 和常见浏览器缓存。</p>
             </div>
@@ -5208,49 +5479,73 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
                 {!props.agents[preflight.failure_diagnosis_agent] && <p className="error-text">指定的 Agent 不存在或已删除，当前仓库将跳过失败诊断。</p>}
               </>}
             </div>
-            <div className="repository-preflight-steps-head">
-              <div><strong>CI 命令步骤</strong><p>按顺序直接执行参数数组，不隐式经过 shell；复杂流程建议调用仓库内脚本。</p></div>
-              <button
-                type="button"
-                className="button secondary compact"
-                onClick={() => updatePreflight({
-                  steps: [...preflight.steps, { name: `step-${preflight.steps.length + 1}`, command: ["bash", "ci/preflight.sh"] }],
-                })}
-              >+ 添加步骤</button>
+            <div className="repository-preflight-cache-option">
+              <Toggle label="新提交自动取消旧 CI" checked={preflight.cancel_superseded}
+                onChange={cancel_superseded => updatePreflight({ cancel_superseded })} />
+              <p>默认开启。只有源分支提交变化才会停止旧版自动 CI。目标分支更新、重复扫描和手动预热不受影响。</p>
             </div>
-            <div className="repository-preflight-steps">
-              {preflight.steps.map((step, index) => (
-                <article className="repository-preflight-step" key={index}>
-                  <div className="repository-preflight-step-title">
-                    <strong>步骤 {index + 1}</strong>
-                    <div className="button-group">
-                      <button type="button" className="icon-button" disabled={index === 0} title="上移" onClick={() => movePreflightStep(index, -1)}>↑</button>
-                      <button type="button" className="icon-button" disabled={index === preflight.steps.length - 1} title="下移" onClick={() => movePreflightStep(index, 1)}>↓</button>
-                      <button type="button" className="icon-button danger" title="删除步骤" onClick={() => updatePreflight({ steps: preflight.steps.filter((_, itemIndex) => itemIndex !== index) })}>×</button>
-                    </div>
-                  </div>
-                  <div className="form-grid three">
-                    <Field label="步骤名称" value={step.name} onChange={(name) => updatePreflightStep(index, { name })} />
-                    <Field
-                      label="执行程序"
-                      value={step.command[0] ?? ""}
-                      placeholder="bash"
-                      onChange={(program) => updatePreflightStep(index, { command: [program, ...step.command.slice(1)] })}
-                      help="例如 bash、python、npm"
-                    />
-                    <Field
-                      label="单步超时（秒，可选）"
-                      type="number"
-                      value={step.timeout_seconds ?? ""}
-                      onChange={(value) => updatePreflightStep(index, { timeout_seconds: value ? Number(value) : undefined })}
-                    />
-                  </div>
-                  <PreflightArguments command={step.command}
-                    onChange={command => updatePreflightStep(index, { command })} />
-                </article>
-              ))}
-              {preflight.steps.length === 0 && <div className="choice-empty">启用本地 CI 时至少需要添加一个命令步骤。</div>}
+            <details className="ci-options">
+              <summary>依赖准备与快照 <span>{preflight.prepare_steps.length} 个准备步骤 · 快照{preflight.snapshot_enabled ? "已启用" : "未启用"}</span></summary>
+              <PreflightSteps preparing steps={preflight.prepare_steps}
+                onChange={prepare_steps => updatePreflight({ prepare_steps })} />
+              <div className="repository-preflight-cache-option">
+                <Toggle label="复用依赖快照" disabled={!preflight.cache_enabled} checked={preflight.snapshot_enabled}
+                  onChange={snapshot_enabled => updatePreflight({ snapshot_enabled })} />
+                <p>{preflight.cache_enabled
+                  ? "配置后可手动执行默认分支 CI 预热。依赖清单或准备命令变化时重新安装。"
+                  : "请先开启仓库级依赖缓存。"}</p>
+              </div>
+              {preflight.snapshot_enabled && <>
+                <div className="form-grid">
+                  <SnapshotFiles label="产物目录（必填）" placeholder="node_modules" value={preflight.snapshot_paths}
+                    onChange={snapshot_paths => updatePreflight({ snapshot_paths })} />
+                  <SnapshotFiles label="额外输入文件（可选）" placeholder="ci/install.sh" value={preflight.snapshot_inputs}
+                    onChange={snapshot_inputs => updatePreflight({ snapshot_inputs })} />
+                </div>
+                <p className="section-note">只保存可迁移的依赖目录，请勿包含凭据。自动识别常用依赖清单和锁文件，其他影响安装的文件请逐行补充。</p>
+                {(!preflight.prepare_steps.length || !preflight.snapshot_paths.length) &&
+                  <p className="error-text">请添加准备步骤并填写产物目录。</p>}
+              </>}
+            </details>
+            {/* 与依赖快照分开，支持只配置一条脚本的仓库。 */}
+            <details className="ci-options">
+              <summary>运行环境缓存 <span>{!preflight.cache_enabled ? "仓库缓存已关闭" :
+                preflight.runtime_cache_paths.length ? `${preflight.runtime_cache_paths.length} 个目录` : "未开启"}</span></summary>
+              <p className="section-note">适合脚本自行安装的工具。检查前恢复，全部通过后首次保存，每次仍执行完整检查。只填写可迁移的工具目录，避免包含源码、凭据或测试结果。</p>
+              <div className="form-grid">
+                <SnapshotFiles label="工具目录（留空关闭）" placeholder=".ci-tools/node" value={preflight.runtime_cache_paths}
+                  onChange={runtime_cache_paths => updatePreflight({ runtime_cache_paths })} />
+                <SnapshotFiles label="影响工具版本的文件" placeholder="ci/runtime-version.txt" value={preflight.runtime_cache_inputs}
+                  onChange={runtime_cache_inputs => updatePreflight({ runtime_cache_inputs })} />
+              </div>
+              <p className="section-note">{preflight.cache_enabled
+                ? "自动识别常用依赖清单与入口脚本。工具目录应与依赖快照目录分开，已存在的目录不会被覆盖。"
+                : "开启仓库级依赖缓存后生效。"}</p>
+            </details>
+            <details className="ci-options repository-environment">
+              <summary>CI 独立环境变量 <span>{Object.keys(preflight.environment).length} 个变量</span></summary>
+              <EnvironmentEditor title="CI 进程变量" compact processOnly value={preflight.environment}
+                description="仅供依赖准备和正式检查使用，不传给 Agent。平台凭据仍在仓库公共环境变量中管理。"
+                onChange={environment => updatePreflight({ environment })} />
+            </details>
+            <div className="repository-preflight-cache-option">
+              <Toggle label="并行执行检查" checked={preflight.parallel_enabled}
+                onChange={parallel_enabled => updatePreflight({ parallel_enabled })} />
+              <p>{preflight.parallel_enabled
+                ? "默认保留原顺序。请在每个步骤下选择前置条件。并行步骤共享工作区，有写入冲突的命令请保持串行。"
+                : "所有正式检查按列表顺序执行，首个失败会停止后续步骤。"}</p>
+              {preflight.parallel_enabled && <>
+                <Field label="单次 CI 并发上限" type="number" value={preflight.max_parallel_steps}
+                  onChange={value => updatePreflight({ max_parallel_steps: Number(value) })} />
+                <div className="ci-fast-fail">
+                  <Toggle label="快速失败" checked={preflight.fail_fast}
+                    onChange={fail_fast => updatePreflight({ fail_fast })} />
+                  <p>{preflight.fail_fast ? "首个失败会停止其他检查。" : "失败后继续独立检查，跳过依赖失败步骤的检查。"}</p>
+                </div>
+              </>}
             </div>
+            <PreflightSteps parallel={preflight.parallel_enabled} limit={preflight.max_parallel_steps} steps={preflight.steps}
+              onChange={steps => updatePreflight({ steps })} />
           </div>
         </fieldset>
       )}
@@ -5576,7 +5871,7 @@ function RepositoriesView(props: {
   const [startingPreflight, setStartingPreflight] = useState(false);
   const [checkingManualPreflight, setCheckingManualPreflight] = useState(false);
   const [activeManualPreflightRunId, setActiveManualPreflightRunId] = useState<string | null>(null);
-  const [selectedPreflightRunId, setSelectedPreflightRunId] = useState<string | null>(null);
+  const [selectedPreflightRunId, setSelectedPreflightRunId] = usePageLocation<string | null>("repositoryCI", null);
   const [togglingRepositoryId, setTogglingRepositoryId] = useState<string | null>(null);
   const [workspaceItems, setWorkspaceItems] = useState<RepositoryWorkspaceStatus[]>([]);
   const [workspaceLoading, setWorkspaceLoading] = useState(true);
@@ -6219,6 +6514,7 @@ function RepositoriesView(props: {
       />
       {selectedPreflightRunId && (
         <PreflightRunDetailDrawer
+          key={selectedPreflightRunId}
           runId={selectedPreflightRunId}
           depth={0}
           onClose={() => {
@@ -7606,30 +7902,6 @@ function RulesEditor(props: {
               </div>
               <div className="rule-option">
                 <Toggle
-                  label="单轮按 MR / PR 去重"
-                  checked={rule.deduplicate_per_scan ?? false}
-                  onChange={(deduplicate_per_scan) => update(index, { deduplicate_per_scan })}
-                />
-                <p>开启后，同一扫描周期或一次批量手动触发中，同一 MR / PR 的匹配事件只保留原始时间最新的事件执行本规则。</p>
-              </div>
-              <div className="rule-option">
-                <Toggle
-                  label="单轮按源分支去重"
-                  checked={rule.deduplicate_source_branch_per_scan ?? false}
-                  onChange={(deduplicate_source_branch_per_scan) => update(index, { deduplicate_source_branch_per_scan })}
-                />
-                <p>开启后，同一扫描周期或一次批量手动触发中，同一仓库源分支的匹配事件只保留原始时间最新的事件执行本规则。</p>
-              </div>
-              <div className="rule-option">
-                <Toggle
-                  label="单轮按目标分支去重"
-                  checked={rule.deduplicate_target_branch_per_scan ?? false}
-                  onChange={(deduplicate_target_branch_per_scan) => update(index, { deduplicate_target_branch_per_scan })}
-                />
-                <p>开启后，同一扫描周期或一次批量手动触发中，同一仓库目标分支的匹配事件只保留原始时间最新的事件执行本规则。</p>
-              </div>
-              <div className="rule-option">
-                <Toggle
                   label="sub-agent 继承当前工作区"
                   checked={rule.inherit_workspace ?? false}
                   onChange={(inherit_workspace) => update(index, { inherit_workspace })}
@@ -7637,6 +7909,19 @@ function RulesEditor(props: {
                 <p>开启后，sub-agent 复用父 Agent 本次运行的临时 clone 或 worktree，共享当前分支、暂存区和未提交文件；只继承工作区，不自动继承 MR 输入或父 Agent 对话。</p>
               </div>
             </div>
+            {/* 三个维度共用下拉控件，手动重放始终按点击批次隔离。 */}
+            <section className="rule-dedup">
+              <div className="form-grid three">
+                {dedupDimensions.map(({ key, name }) => (
+                  <SelectField key={key} label={`按${name}去重`} options={dedupOptions}
+                    value={dedupSelection(rule[key])}
+                    onChange={value => update(index, { [key]: dedupSetting(value) })} />
+                ))}
+              </div>
+              <p>单轮只在同一扫描周期或一次批量手动触发中保留最新匹配事件。跨轮还会合并排队事件，CI 通过后若有更新的匹配事件，会跳过本轮审核。已启动的 Agent 继续运行，手动触发不会跨批次合并。</p>
+              {(rule.deduplicate_source_branch_per_scan || rule.deduplicate_target_branch_per_scan) &&
+                <p>分支去重会合并同仓库不同 MR / PR 的事件。启用多个维度时，任一维度相同即可合并。</p>}
+            </section>
             <JsonEditor value={rule.conditions ?? {}} onChange={(conditions) => update(index, { conditions })} />
           </article>
         ))}
@@ -7914,10 +8199,7 @@ function EventRulesView(props: {
             {visibleRules.map((rule) => {
               const conditionCount = Object.keys(rule.conditions ?? {}).length;
               const optionLabels = [
-                rule.deduplicate_per_scan ? "MR / PR 去重" : "",
-                rule.deduplicate_source_branch_per_scan ? "源分支去重" : "",
-                rule.deduplicate_target_branch_per_scan ? "目标分支去重" : "",
-                !rule.deduplicate_per_scan && !rule.deduplicate_source_branch_per_scan && !rule.deduplicate_target_branch_per_scan ? "逐事件触发" : "",
+                ...dedupLabels(rule),
                 rule.inherit_workspace ? "继承工作区" : "独立工作区",
               ].filter(Boolean);
               const enabled = rule.enabled !== false;
@@ -8505,22 +8787,6 @@ function StatusPill({ value }: { value: string }) {
   return <span className={`status-pill status-${value}`}>{statusLabel(value)}</span>;
 }
 
-function queueReasonLabel(reason?: string | null): string | null {
-  if (!reason) return null;
-  const labels: Record<string, string> = {
-    backend_update: "等待后端更新完成",
-    global_concurrency: "等待全局并发槽",
-    runtime_concurrency: "等待运行时 Agent 并发槽",
-    agent_concurrency: "等待此 Agent 并发槽",
-    change_request_order: "等待同一 PR / MR 前序批次",
-    event_retry_backoff: "等待前序事件重试",
-    disk_space: "等待磁盘空间恢复",
-    resource_lock: "等待变更请求或分支资源锁",
-    repository_lock: "等待基础仓库管理锁",
-  };
-  return labels[reason] ?? reason;
-}
-
 function EventStatusPill({
   event,
   onClick,
@@ -8604,7 +8870,8 @@ function EventAgentProgress({ event }: { event: EventRecord }) {
   );
 }
 
-type EventAgentTreeRow = {
+// 将各层运行自身的时间传给卡片，包括找不到父节点的历史记录。
+type EventAgentTreeRow = Pick<EventDispatchDetail, "started_at" | "finished_at" | "queue_only_seconds" | "queue_started_at"> & {
   key: string;
   agentName: string;
   description: string;
@@ -8637,6 +8904,10 @@ function buildEventAgentTreeRows(
         description: `sub-agent · 由 ${parentAgentName} 触发`,
         runId: child.run_id,
         status: child.run_status,
+        started_at: child.started_at,
+        finished_at: child.finished_at,
+        queue_only_seconds: child.queue_only_seconds,
+        queue_started_at: child.queue_started_at,
         depth: depth + 1,
       });
       appendChildren(child.run_id, child.agent_name, depth + 1);
@@ -8651,6 +8922,10 @@ function buildEventAgentTreeRows(
       description: `根 Agent · 规则 ${dispatch.rule_name}`,
       runId: dispatch.run_id,
       status: dispatch.run_status ?? "queued",
+      started_at: dispatch.started_at,
+      finished_at: dispatch.finished_at,
+      queue_only_seconds: dispatch.queue_only_seconds,
+      queue_started_at: dispatch.queue_started_at,
       depth: 0,
     });
     if (dispatch.run_id) appendChildren(dispatch.run_id, dispatch.agent_name, 0);
@@ -8665,6 +8940,10 @@ function buildEventAgentTreeRows(
       description: run.parent_run_id ? "sub-agent · 父运行未找到" : "根 Agent",
       runId: run.run_id,
       status: run.run_status,
+      started_at: run.started_at,
+      finished_at: run.finished_at,
+      queue_only_seconds: run.queue_only_seconds,
+      queue_started_at: run.queue_started_at,
       depth: run.parent_run_id ? 1 : 0,
     });
   }
@@ -8694,6 +8973,7 @@ function preflightStatusLabel(status?: string | null): string {
     error: "执行异常",
     cancelled: "已取消",
     superseded: "Head 已更新，已跳过",
+    skipped: "已跳过",
     waiting_for_space: "等待磁盘空间恢复",
   };
   return status ? labels[status] ?? status : "未执行";
@@ -8703,7 +8983,7 @@ function preflightStatusClass(status: string): string {
   if (status === "success") return "completed";
   if (status === "running") return "processing";
   if (status === "waiting_for_space") return "queued";
-  if (status === "superseded") return "unmatched";
+  if (status === "superseded" || status === "skipped") return "unmatched";
   if (status === "cancelled") return "cancelled";
   return "failed";
 }
@@ -8746,15 +9026,7 @@ function preflightStepStatusClass(status: string): string {
   return "failed";
 }
 
-function eventDetailNeedsRefresh(detail: EventDetailRecord): boolean {
-  if (["pending", "processing", "waiting_for_space"].includes(detail.status)) return true;
-  if (detail.preflights.some((preflight) => preflight.status === "running")) return true;
-  if (detail.agent_queued_count + detail.agent_preparing_count + detail.agent_running_count > 0) return true;
-  if (detail.dispatches.some((dispatch) => ["queued", "preparing", "running"].includes(dispatch.run_status ?? ""))) return true;
-  return (detail.agent_runs ?? []).some((run) => ["queued", "preparing", "running"].includes(run.run_status));
-}
-
-function eventStatusExplanation(event: EventRecord): string {
+function eventStatusExplanation(event: EventDetailRecord): string {
   if (event.status === "waiting_for_space") {
     return "本地 CI 因磁盘空间不足暂停，每分钟检查一次，空间恢复后自动重跑。等待不消耗重试次数，也不会启动审核或失败诊断。";
   }
@@ -8762,7 +9034,7 @@ function eventStatusExplanation(event: EventRecord): string {
     return "事件处理已结束，但向平台回写状态时失败。";
   }
   if (event.preflight_status === "running") {
-    return "本地 Preflight / CI 正在执行，受该门禁约束的 Agent 将在检查通过后启动。";
+    return "本地 Preflight / CI 正在执行，检查通过后将按规则决定是否启动 Agent。";
   }
   if (event.preflight_status === "superseded") {
     return "事件记录的 Head 已被后续提交取代且无法再获取，本次检查已跳过；同一 MR / PR 的后续事件会继续处理。";
@@ -8788,6 +9060,9 @@ function eventStatusExplanation(event: EventRecord): string {
   }
   if (event.status === "cancelled") return "事件关联的运行已被取消。";
   if (event.trigger_count > 0) return "事件已完成规则匹配，关联的 Agent 调度已经结束。";
+  if (event.post_ci_skipped_rules?.length) return event.preflight_status === "success"
+    ? "本地 CI 已通过。审核已跨轮去重，检查结果保留在本事件中。"
+    : "排队期间已有更新事件，本轮任务已跨轮去重。";
   return "事件处理流程已结束，本次没有产生 Agent 调度或本地 CI 记录。";
 }
 
@@ -8800,7 +9075,7 @@ function drawerLayerStyle(depth: number): { zIndex: number; "--drawer-width": st
 }
 
 function ChangeRequestDetailDrawer(props: {
-  changeRequest: ChangeRequestRecord | null;
+  changeRequest: ChangeSelection | null;
   active: boolean;
   depth: number;
   refreshToken: number;
@@ -8834,6 +9109,7 @@ function ChangeRequestDetailDrawer(props: {
   const changeRequestKey = changeRequest
     ? `${changeRequest.repository_id}:${changeRequest.number}`
     : "";
+  const drawer = useDrawerPosition(`change:${changeRequestKey}`, !!detail);
 
   useBodyScrollLock(changeRequest !== null);
 
@@ -8936,15 +9212,15 @@ function ChangeRequestDetailDrawer(props: {
   );
 
   if (!changeRequest) return null;
-  const current = detail ?? changeRequest;
-  const latestEventUnavailableReason = platformActivityStatus(current);
-  const manualEvent = manualTriggerEvent(current);
+  const current = detail ?? ("state" in changeRequest ? changeRequest : null);
+  const latestEventUnavailableReason = current && platformActivityStatus(current);
+  const manualEvent = current && manualTriggerEvent(current);
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)} aria-hidden={!active}>
       <button type="button" className="run-drawer-backdrop" aria-label="关闭 MR/PR 详情" disabled={!active} onClick={onClose} />
-      <aside className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="MR/PR 详情">
+      <aside {...drawer.attributes} className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="MR/PR 详情">
         <header className="run-drawer-head">
-          <div>
+          {current ? <div>
             <span className="eyebrow">
               <RepositoryName id={current.repository_id} /> · {current.web_url ? (
                 <a
@@ -8960,9 +9236,9 @@ function ChangeRequestDetailDrawer(props: {
             </span>
             <h2>{current.title}</h2>
             <p>{current.source_branch} → {current.target_branch}</p>
-          </div>
+          </div> : <h2><RepositoryName id={changeRequest.repository_id} /> · #{changeRequest.number}</h2>}
           <div className="run-drawer-actions">
-            <StatusPill value={current.state} />
+            {current && <StatusPill value={current.state} />}
             <button
               type="button"
               className="button secondary compact"
@@ -8970,7 +9246,7 @@ function ChangeRequestDetailDrawer(props: {
               title={manualEvent
                 ? `重放${activitySourceLabel(manualEvent.source)}：${manualEvent.event_type}`
                 : "尚无可重放的事件"}
-              onClick={() => onTriggerLatestEvent(current)}
+              onClick={() => current && onTriggerLatestEvent(current)}
             >
               {triggering ? "触发中…" : "手动触发"}
             </button>
@@ -9109,8 +9385,56 @@ function ChangeRequestDetailDrawer(props: {
   );
 }
 
+// 两个标签共用状态列和整行点击入口，悬停原因仅属于对应的诊断记录。
+function EventCheckStatuses({ check }: { check: EventPreflightSummary }) {
+  const diagnosis = eventDiagnosisBadge(check);
+  return <span className="event-check-statuses">
+    <span className={`status-pill status-${preflightStatusClass(check.status)}`}>{preflightStatusLabel(check.status)}</span>
+    {diagnosis && <span className={`status-pill status-${diagnosis.visualStatus}`} title={diagnosis.reason}>
+      {diagnosis.label}
+    </span>}
+  </span>;
+}
+
+// 只发送所见诊断序号，固定提交和原始日志由后台根据 CI 记录解析。
+function RetryDiagnosisButton({ runId, attempt, onRefresh }: {
+  runId: string;
+  attempt: number;
+  onRefresh: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useUpdateGuard(false, busy);
+  async function retry() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/preflight-runs/${encodeURIComponent(runId)}/diagnosis/retry`, {
+        method: "POST", body: JSON.stringify({ attempt }),
+      });
+      // 受理后保持禁用，直到新状态或轮次替换旧按钮。
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "重新诊断失败");
+      setBusy(false);
+    } finally {
+      // 其他页面可能已先行发起重试，冲突时也要刷新。
+      onRefresh();
+    }
+  }
+  return <>
+    <button type="button" className="button secondary compact" disabled={busy} onClick={() => void retry()}
+      title="使用本次 CI 的日志和原提交重新诊断，不重跑 CI">
+      {busy ? "提交中…" : "重新诊断"}
+    </button>
+    {error && <span className="diagnosis-retry-error" role="alert">{error}</span>}
+  </>;
+}
+
 function EventDetailDrawer(props: {
-  event: EventRecord | null;
+  event: EventSelection | null;
+  diagnosisRefresh: number;
+  onDiagnosisRefresh: () => void;
   active: boolean;
   depth: number;
   onOpenAgent: (runId: string) => void;
@@ -9119,6 +9443,7 @@ function EventDetailDrawer(props: {
 }) {
   const { event, active, depth, onClose, onOpenAgent, onOpenPreflight } = props;
   const [detail, setDetail] = useState<EventDetailRecord | null>(null);
+  const drawer = useDrawerPosition(`event:${event?.event_id}`, !!detail);
   const [error, setError] = useState("");
 
   useBodyScrollLock(event !== null);
@@ -9139,7 +9464,7 @@ function EventDetailDrawer(props: {
         if (!disposed) {
           setDetail(next);
           setError("");
-          refreshAgain = eventDetailNeedsRefresh(next);
+          refreshAgain = shouldRefreshEventDetail(next);
         }
       } catch (reason) {
         if (!disposed) setError(reason instanceof Error ? reason.message : "事件详情加载失败");
@@ -9148,14 +9473,14 @@ function EventDetailDrawer(props: {
         timer = window.setTimeout(() => { void load(); }, 3000);
       }
     };
-    setDetail(null);
+    setDetail(previous => previous?.event_id === eventId ? previous : null);
     setError("");
     void load();
     return () => {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [event?.event_id]);
+  }, [event?.event_id, props.diagnosisRefresh]);
 
   useEffect(() => {
     if (!event || !active) return undefined;
@@ -9167,7 +9492,8 @@ function EventDetailDrawer(props: {
   }, [active, event, onClose]);
 
   if (!event) return null;
-  const current = detail ?? event;
+  const current = detail ?? ("event_type" in event ? event : null);
+  const timeline = detail && eventTimeline(detail);
   const preflights = detail?.preflights ?? (detail?.preflight ? [detail.preflight] : []);
   const agentRows = detail
     ? buildEventAgentTreeRows(detail.dispatches, detail.agent_runs ?? [])
@@ -9175,9 +9501,9 @@ function EventDetailDrawer(props: {
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)} aria-hidden={!active}>
       <button type="button" className="run-drawer-backdrop" aria-label="关闭事件详情" disabled={!active} onClick={onClose} />
-      <aside className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="事件状态详情">
+      <aside {...drawer.attributes} className="run-drawer event-detail-drawer" role="dialog" aria-modal={active} aria-label="事件状态详情">
         <header className="run-drawer-head">
-          <div>
+          {current ? <div>
             <span className="eyebrow">{current.event_id}</span>
             <h2>{current.event_type}</h2>
             <p>
@@ -9191,11 +9517,11 @@ function EventDetailDrawer(props: {
                 >
                   #{current.number}
                 </a>
-              ) : `#${current.number}`} · {dateTimeText(current.occurred_at)}
+              ) : `#${current.number}`} · 事件发生于 {dateTimeText(current.occurred_at)}
             </p>
-          </div>
+          </div> : <h2>事件状态详情</h2>}
           <div className="run-drawer-actions">
-            <EventStatusPill event={current} />
+            {current && <EventStatusPill event={current} />}
             <button className="run-drawer-close" aria-label="关闭" disabled={!active} onClick={onClose}>×</button>
           </div>
         </header>
@@ -9209,6 +9535,13 @@ function EventDetailDrawer(props: {
                   <div><span className="eyebrow">EVENT</span><h3>处理结论</h3></div>
                   <EventStatusPill event={detail} />
                 </div>
+                {timeline && <div className="event-timeline">
+                  <span className="event-total"><span>事件总耗时</span><TotalElapsed run={timeline} active={active} /></span>
+                  <span title="TRA 首次记录本次事件的时间"><span>发现时间</span><strong>{timeText(timeline.started_at)}</strong></span>
+                  <span><span>结束时间</span><strong>{timeline.status === "running"
+                    ? (detail.retry_pending ? "等待重试" : "进行中")
+                    : timeText(timeline.finished_at)}</strong></span>
+                </div>}
                 <p className="event-detail-explanation">{eventStatusExplanation(detail)}</p>
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
                 <dl className="run-metadata">
@@ -9238,14 +9571,23 @@ function EventDetailDrawer(props: {
                 ) : (
                   <div className="event-dispatch-list">
                     {preflights.map((preflight) => (
-                      <button type="button" className="event-record-card" key={preflight.run_id} onClick={() => onOpenPreflight(preflight.run_id)}>
-                        <span>
-                          <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
-                          <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
-                        </span>
-                        <span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>
-                        <span className="run-row-arrow" aria-hidden="true">›</span>
-                      </button>
+                      <div className="event-ci-row" key={preflight.run_id}>
+                        <button type="button" className="event-record-card event-execution-card" onClick={() => onOpenPreflight(preflight.run_id)}>
+                          <span>
+                            <strong>{preflight.reused ? "复用历史结果" : "本批次新执行"}</strong>
+                            {ciReason(preflight.reuse_reason) && <small className="ci-reason">{ciReason(preflight.reuse_reason)}</small>}
+                            <small>{preflight.failed_step ? `失败步骤：${preflight.failed_step}` : `开始于 ${timeText(preflight.started_at)}`}</small>
+                            {preflight.peak_rss_bytes != null && <small>内存峰值 {gitBytesText(preflight.peak_rss_bytes)}</small>}
+                          </span>
+                          <EventElapsed run={preflight} active={active} reused={!!preflight.reused} />
+                          <EventCheckStatuses check={preflight} />
+                          <span className="run-row-arrow" aria-hidden="true">›</span>
+                        </button>
+                        {/* 后台仍在等待旧任务结束时，旧接口尚未返回序号，暂不显示不可用的入口。 */}
+                        {preflight.diagnosis_attempt != null && canRetryDiagnosis(preflight.status, preflight.diagnosis_status) &&
+                          <RetryDiagnosisButton key={preflight.diagnosis_attempt} runId={preflight.run_id}
+                            attempt={preflight.diagnosis_attempt} onRefresh={props.onDiagnosisRefresh} />}
+                      </div>
                     ))}
                   </div>
                 )}
@@ -9255,22 +9597,29 @@ function EventDetailDrawer(props: {
                   <div><span className="eyebrow">AGENT</span><h3>规则与运行</h3></div>
                   <span className="event-detail-count">{agentRows.length}</span>
                 </div>
-                {agentRows.length === 0 ? (
+                {/* 跳过的规则没有实际运行，单独说明，不计入 Agent 数量。 */}
+                {!!detail.post_ci_skipped_rules?.length && (
+                  <p className="event-detail-explanation">
+                    已有更新事件，跳过本轮任务。涉及规则 {detail.post_ci_skipped_rules.join("、")}
+                  </p>
+                )}
+                {agentRows.length === 0 && !detail.post_ci_skipped_rules?.length && (
                   <div className="event-detail-empty">本事件没有产生 Agent 调度。</div>
-                ) : (
+                )}
+                {agentRows.length > 0 && (
                   <div className="event-dispatch-list">
                     {agentRows.map((run) => {
                       const indent = Math.min(run.depth, 6) * 18;
                       return (
                       <button
                         type="button"
-                        className={`event-record-card${run.depth > 0 ? " event-record-card-sub-agent" : ""}`}
+                        className={`event-record-card event-execution-card${run.depth > 0 ? " event-record-card-sub-agent" : ""}`}
                         key={run.key}
                         disabled={!run.runId}
-                        style={{ marginLeft: indent, width: `calc(100% - ${indent}px)` }}
                         onClick={() => { if (run.runId) onOpenAgent(run.runId); }}
                       >
-                        <span><strong>{run.depth > 0 ? "↳ " : ""}{run.agentName}</strong><small>{run.description}</small></span>
+                        <span style={{ paddingLeft: indent }}><strong>{run.depth > 0 ? "↳ " : ""}{run.agentName}</strong><small>{run.description}</small></span>
+                        <EventElapsed run={run} active={active} />
                         <StatusPill value={run.status} />
                         <span className="run-row-arrow" aria-hidden="true">›</span>
                       </button>
@@ -9287,8 +9636,103 @@ function EventDetailDrawer(props: {
   );
 }
 
+// 并行测试按测试器报告的耗时比较，避免使用分片日志打印顺序推算耗时。
+function CITestTimings({ timings }: { timings: NonNullable<PreflightRunDetail["test_timings"]> }) {
+  const { shards, slow_files: files } = timings;
+  const longest = Math.max(0, ...shards.map(shard => shard.seconds));
+  return <>
+    {!!shards.length && <details className="ci-options">
+      <summary>分片耗时 <span>共 {shards.length} 条记录 · 最慢 {durationLabel(longest)}</span></summary>
+      <dl className="ci-script-stages ci-shards">{shards.map((shard, index) =>
+        <div key={index}>
+          <dt>{shard.step && <small>{shard.step}</small>}分片 {shard.index}/{shard.total} · {shard.files} 个文件</dt>
+          <dd>
+            <span className="ci-shard-track" aria-hidden="true"><i style={{ width: (100 * shard.seconds / (longest || 1)) + "%" }} /></span>
+            {durationLabel(shard.seconds)}
+          </dd>
+        </div>
+      )}</dl>
+      <p className="section-note">按 Bun 报告的分片用时比较，最长的分片占满横条。并行分片耗时不能相加。</p>
+    </details>}
+    {!!files.length && <details className="ci-options">
+      <summary>慢测试 <span>按已报告样本累计耗时排序 · {files.length} 个文件</span></summary>
+      <dl className="ci-script-stages">{files.map(file =>
+        <div key={[file.kind, file.step, file.shard, file.path].join(":")}>
+          <dt><small>{file.kind}{file.step && " · " + file.step}{file.shard && " · 分片 " + file.shard} · {file.samples} 条计时</small>{file.path}</dt>
+          <dd>{durationLabel(file.seconds)}</dd>
+        </div>
+      )}</dl>
+      <p className="section-note">仅累计日志中有耗时的测试，最多列出 10 个文件。pytest 只统计慢测试摘要，实际用时可能不同。</p>
+    </details>}
+    {timings.partial && <p className="section-note">记录数量超过分析上限，以上仅展示部分统计。</p>}
+  </>;
+}
+
+// 历史记录不补零，未执行的阶段不占用详情空间。
+function CIPerformance({ detail }: { detail: PreflightRunDetail }) {
+  const value = detail.performance ?? {};
+  const reason = ciExecutionSummary(detail);
+  const labels = {
+    disabled: "未开启", hit: "命中", miss: "未命中", fallback: "已回退", interrupted: "已中断", save_failed: "保存失败",
+  };
+  // 单条命令的等待通常就是纯排队，只有重叠等待或旧记录才需要另列累计值。
+  const { queue_only_seconds: idle, queue_seconds: cumulative } = value;
+  const showCumulative = cumulative != null && (idle == null || cumulative > idle + 0.01);
+  const phases = [
+    ["工作区与状态准备", value.setup_seconds], ["查找与恢复", value.restore_seconds],
+    ["纯排队（不计超时）", idle || undefined],
+    ["依赖安装", value.prepare_seconds], ["快照保存", value.save_seconds],
+    ["运行环境恢复", value.runtime_restore_seconds], ["正式检查", value.check_seconds],
+    ["运行环境保存", value.runtime_save_seconds], ["清理", value.cleanup_seconds],
+  ] as const;
+  // 运行刚创建时只有排队初值，等有可展示的指标后再显示面板。
+  if (!reason && !detail.test_timings && !value.snapshot && !value.runtime_cache && value.peak_rss_bytes == null && value.command_limit == null
+      && !value.script_stages?.length && phases.every(([, seconds]) => seconds == null)) return null;
+  return <section className="event-detail-section">
+    <div className="event-detail-section-title">
+      <h3>CI 耗时与资源</h3>
+      <div className="ci-cache-summary">
+        {value.snapshot && <span className={value.snapshot === "hit" ? "status-pill status-completed" : "event-detail-count"}>
+          依赖快照 · {labels[value.snapshot]}
+        </span>}
+        {value.runtime_cache && <span className={value.runtime_cache === "hit" ? "status-pill status-completed" : "event-detail-count"}>
+          运行环境 · {value.runtime_cache === "miss" && value.runtime_save_seconds != null ? "已新建" : labels[value.runtime_cache]}
+        </span>}
+      </div>
+    </div>
+    {reason && <p className="section-note">{reason}</p>}
+    {/* 命中范围与未命中依据均来自本次实际恢复时的本机元数据。 */}
+    {value.snapshot_reason && <p className="section-note">依赖快照 · {value.snapshot_reason}</p>}
+    {value.runtime_cache_reason && <p className="section-note">运行环境 · {value.runtime_cache_reason}</p>}
+    <dl className="ci-times">
+      {/* 峰值按同一时刻的进程树汇总，历史记录没有样本时不补零。 */}
+      {value.peak_rss_bytes != null && <div><dt>内存峰值（RSS）</dt><dd>{gitBytesText(value.peak_rss_bytes)}</dd></div>}
+      {phases.map(([name, seconds]) => seconds != null &&
+        <div key={name}><dt>{name}</dt><dd>{durationLabel(seconds)}</dd></div>)}
+    </dl>
+    {value.peak_rss_bytes != null && <p className="section-note">
+      约每 0.5 秒合计本次 CI 命令及其子进程的驻留内存，取最高值。共享内存可能重复计入，短时峰值可能漏采。
+    </p>}
+    {value.command_limit != null && <p className="section-note">
+      最近一次调度上限 {value.command_limit} 条命令 · {value.limit_reason}
+      {showCumulative && <> · 各命令累计排队 {durationLabel(cumulative)}{idle == null
+        ? "（已计入阶段耗时）" : "（含并行重叠时间）"}</>}
+    </p>}
+    {/* 按脚本输出顺序显示，每个并行分支单独计时。 */}
+    {!!value.script_stages?.length && <details className="ci-options" open>
+      <summary>脚本内部耗时 <span>{value.script_stages.length} 个阶段</span></summary>
+      <dl className="ci-script-stages">{value.script_stages.map((stage, index) =>
+        <div key={index}><dt><small>{stage.step}</small>{stage.name}</dt><dd>{durationLabel(stage.seconds)}</dd></div>
+      )}</dl>
+      <p className="section-note">按日志标题之间的时间估算。并行步骤的耗时可能重叠。</p>
+    </details>}
+    {detail.test_timings && <CITestTimings timings={detail.test_timings} />}
+  </section>;
+}
+
 function PreflightRunDetailDrawer(props: {
   runId: string;
+  onDiagnosisRefresh?: () => void;
   depth: number;
   onClose: () => void;
 }) {
@@ -9298,11 +9742,16 @@ function PreflightRunDetailDrawer(props: {
   const [logs, setLogs] = useState<RunLog[]>([]);
   const [streamError, setStreamError] = useState("");
   const [cancelling, setCancelling] = useState(false);
-  const [diagnosisRunId, setDiagnosisRunId] = useState<string | null>(null);
+  const [diagnosisRunId, setDiagnosisRunId] = usePageLocation<string | null>(`diagnosis:${runId}`, null);
+  const [diagnosisRefresh, setDiagnosisRefresh] = useState(0);
   const [copyNotice, setCopyNotice] = useState("");
   const liveOutputRef = useRef<HTMLPreElement | null>(null);
+  const drawer = useDrawerPosition(`ci:${runId}`, !!detail);
+  const savedLogTop = useRef(drawer.logTop);
+  const followOutput = useRef(drawer.logTop == null);
 
   useBodyScrollLock(Boolean(runId));
+  useUpdateGuard(false, cancelling);
 
   useEffect(() => {
     let disposed = false;
@@ -9323,16 +9772,16 @@ function PreflightRunDetailDrawer(props: {
         timer = window.setTimeout(() => { void load(); }, 1000);
       }
     };
-    setDetail(null);
+    // 重试只刷新诊断，不重新打开日志流或重置滚动位置。
+    setDetail(previous => previous?.run_id === runId ? previous : null);
     setError("");
-    setDiagnosisRunId(null);
     setCopyNotice("");
     void load();
     return () => {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [runId]);
+  }, [runId, diagnosisRefresh]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -9357,10 +9806,18 @@ function PreflightRunDetailDrawer(props: {
     return () => controller.abort();
   }, [runId]);
 
-  useEffect(() => {
+  // 日志流可能分批抵达，等内容足够长再结束恢复；向上阅读时不抢回滚动位置。
+  const hasDetail = !!detail;
+  useLayoutEffect(() => {
     const output = liveOutputRef.current;
-    if (output) output.scrollTop = output.scrollHeight;
-  }, [logs]);
+    if (!output) return;
+    if (savedLogTop.current != null) {
+      output.scrollTop = savedLogTop.current;
+      if (output.scrollTop >= savedLogTop.current - 1) savedLogTop.current = undefined;
+    } else if (followOutput.current) {
+      output.scrollTop = output.scrollHeight;
+    }
+  }, [logs, hasDetail]);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -9408,15 +9865,18 @@ function PreflightRunDetailDrawer(props: {
     }
     return log.payload;
   }).join("");
-  const activeStep = detail?.steps.find((step) => step.status === "running");
-  const progressLabel = activeStep
-    ? `步骤 ${activeStep.step_index + 1}：${activeStep.name}`
+  // 总耗时包含排队，单步统计只比较同仓库、同名且命令相同的成功样本。
+  const activeSteps = detail?.steps.filter(step => step.status === "running") ?? [];
+  const progressLabel = activeSteps.length > 1 ? `${activeSteps.length} 个步骤并行中`
+    : activeSteps.length ? `步骤 ${activeSteps[0].step_index + 1}：${activeSteps[0].name}`
     : preflightPhaseLabel(detail?.phase);
+  const slowest = detail?.steps.filter(step => step.started_at && step.finished_at)
+    .sort((a, b) => (b.finished_at! - b.started_at!) - (a.finished_at! - a.started_at!))[0];
 
   return (
     <div className="run-drawer-layer" style={drawerLayerStyle(depth)}>
       <button type="button" className="run-drawer-backdrop" aria-label="关闭本地 CI 详情" onClick={onClose} />
-      <aside className="run-drawer event-detail-drawer" role="dialog" aria-modal="true" aria-label="本地 CI 运行详情">
+      <aside {...drawer.attributes} className="run-drawer event-detail-drawer" role="dialog" aria-modal="true" aria-label="本地 CI 运行详情">
         <header className="run-drawer-head">
           <div>
             <span className="eyebrow">{runId}</span>
@@ -9451,18 +9911,28 @@ function PreflightRunDetailDrawer(props: {
           {!detail && !error && <div className="empty tall">正在加载本地 CI 详情…</div>}
           {detail && (
             <>
+              <CIPerformance detail={detail} />
               <section className="event-detail-section preflight-live-section">
                 <div className="event-detail-section-title">
                   <div><span className="eyebrow">LIVE</span><h3>实时执行过程</h3></div>
                   <span className="event-detail-count">{detail.status === "running" ? progressLabel : preflightStatusLabel(detail.status)}</span>
                 </div>
+                {activeSteps.length > 1 && <p className="muted">{activeSteps.map(step => step.name).join(" · ")}</p>}
                 {streamError && <div className="alert error">{streamError}；步骤状态仍会继续刷新。</div>}
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
-                <pre ref={liveOutputRef} className="detail-pre preflight-live-output">{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
-                {["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">CI 状态已回写，正在后台发布完整日志并补充平台链接…</p>}
+                <pre ref={liveOutputRef} className="detail-pre preflight-live-output" onScroll={({ currentTarget }) => {
+                  followOutput.current = followsLogEnd(currentTarget);
+                  if (!followOutput.current) savedLogTop.current = undefined;
+                }}>{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
+                {/* 通过后只清理历史报告，避免让用户误以为还在发布成功日志。 */}
+                {["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">
+                  {detail.log_delivery?.cleanup_only ? "正在清理此 PR 的历史 CI 报告…" : "CI 状态已回写，正在后台发布完整日志并补充平台链接…"}
+                </p>}
                 {detail.log_upload?.status === "completed" && detail.log_upload.url && <p><a href={detail.log_upload.url} target="_blank" rel="noreferrer">查看平台上的完整 CI 日志</a></p>}
                 {detail.log_upload?.status === "failed" && <div className="alert error">完整日志发布失败，不影响 CI 结果：{detail.log_upload.error}</div>}
-                {detail.log_delivery?.status === "failed" && detail.log_upload?.status !== "failed" && <div className="alert error">完整日志链接发布失败，不影响 CI 结果：{detail.log_delivery.error}</div>}
+                {detail.log_delivery?.status === "failed" && detail.log_upload?.status !== "failed" && <div className="alert error">
+                  {detail.log_delivery.cleanup_only ? "历史 CI 报告清理失败" : "完整日志链接发布失败"}，不影响 CI 结果。{detail.log_delivery.error}
+                </div>}
               </section>
               {detail.diagnosis && <section className="event-detail-section">
                 <div className="event-detail-section-title">
@@ -9476,11 +9946,30 @@ function PreflightRunDetailDrawer(props: {
                       .catch(reason => setCopyNotice(reason instanceof Error ? reason.message : "复制失败"));
                   }}>复制 Markdown</button>}
                   {detail.diagnosis.agent_run_id && <button type="button" className="button secondary compact" onClick={() => setDiagnosisRunId(detail.diagnosis!.agent_run_id!)}>查看诊断运行</button>}
+                  {detail.trigger_source !== "manual" && detail.diagnosis.attempt != null && canRetryDiagnosis(detail.status, detail.diagnosis.status) &&
+                    <RetryDiagnosisButton key={detail.diagnosis.attempt} runId={runId} attempt={detail.diagnosis.attempt}
+                      onRefresh={() => {
+                        setDiagnosisRefresh(value => value + 1);
+                        props.onDiagnosisRefresh?.();
+                      }} />}
                 </div>
                 {copyNotice && <p role="status">{copyNotice}</p>}
                 {detail.diagnosis.error && <pre className="detail-pre detail-error">{detail.diagnosis.error}</pre>}
                 {detail.diagnosis.comment_error && <div className="alert error">报告已保存在本地，评论同步失败：{detail.diagnosis.comment_error}</div>}
                 {detail.diagnosis.report && <div className="run-result-message"><MarkdownMessage>{detail.diagnosis.report}</MarkdownMessage></div>}
+                {!!detail.diagnosis_history?.length && <details className="diagnosis-history">
+                  <summary>历史诊断（{detail.diagnosis_history.length}）</summary>
+                  {detail.diagnosis_history.map(item => <div key={item.attempt} className="event-dispatch-card">
+                    <div className="button-group">
+                      <strong>第 {item.attempt} 次 · {diagnosisStatusLabel(item.status)}</strong>
+                      <span>{item.agent_name} · {timeText(item.created_at)}</span>
+                      {item.agent_run_id && <button type="button" className="button secondary compact"
+                        onClick={() => setDiagnosisRunId(item.agent_run_id!)}>查看诊断运行</button>}
+                    </div>
+                    {item.error && <pre className="detail-pre detail-error">{item.error}</pre>}
+                    {item.comment_error && <p>评论同步失败：{item.comment_error}</p>}
+                  </div>)}
+                </details>}
               </section>}
               <section className="event-detail-section">
                 <div className="event-detail-section-title"><div><span className="eyebrow">RESULT</span><h3>执行结论</h3></div></div>
@@ -9496,11 +9985,12 @@ function PreflightRunDetailDrawer(props: {
                   <div><dt>执行次数</dt><dd>{detail.attempts}</dd></div>
                   <div><dt>开始时间</dt><dd>{timeText(detail.started_at)}</dd></div>
                   <div><dt>结束时间</dt><dd>{timeText(detail.finished_at)}</dd></div>
-                  <div><dt>耗时</dt><dd>{durationText(detail.started_at, detail.finished_at)}</dd></div>
+                  <div><dt>总耗时</dt><dd>{durationText(detail.started_at, detail.finished_at)}</dd></div>
                   <div><dt>平台状态回写</dt><dd>{detail.trigger_source === "manual" ? "手动 CI 不回写" : detail.status === "superseded" ? "Head 已更新，无需回写" : detail.status_published ? "成功" : "未完成"}</dd></div>
                 </dl>
                 {detail.error && <><h4>错误信息</h4><pre className="detail-pre detail-error">{detail.error}</pre></>}
                 <h4>命令步骤</h4>
+                {slowest && detail.steps.length > 1 && <p className="muted">已结束步骤中用时最长的是 <strong>{slowest.name}</strong>，用时 {(slowest.finished_at! - slowest.started_at!).toFixed(2)} 秒。</p>}
                 {(detail.steps ?? []).length === 0 ? (
                   <div className="event-detail-empty">该记录没有步骤级快照，可能由旧版本服务创建。</div>
                 ) : (
@@ -9514,10 +10004,13 @@ function PreflightRunDetailDrawer(props: {
                         <pre className="preflight-step-command">{JSON.stringify(step.command, null, 2)}</pre>
                         <dl>
                           <div><dt>超时</dt><dd>{step.timeout_seconds === null || step.timeout_seconds === undefined ? "—" : `${step.timeout_seconds} 秒`}</dd></div>
-                          <div><dt>耗时</dt><dd>{step.started_at ? durationText(step.started_at, step.finished_at) : "—"}</dd></div>
+                          <div><dt>耗时</dt><dd>{step.started_at && step.finished_at ? `${(step.finished_at - step.started_at).toFixed(2)} 秒` : step.started_at ? durationText(step.started_at) : "—"}</dd></div>
                           <div><dt>退出码</dt><dd>{step.exit_code ?? "—"}</dd></div>
                           <div><dt>开始时间</dt><dd>{timeText(step.started_at)}</dd></div>
                         </dl>
+                        {step.history_average_seconds != null && <small className="ci-history">
+                          近期成功均值 {step.history_average_seconds.toFixed(2)} 秒 · 最近 10 次 CI 中有 {step.history_count} 个同命令样本
+                        </small>}
                         {step.error && <pre className="preflight-step-error">{step.error}</pre>}
                       </article>
                     ))}
@@ -9548,7 +10041,7 @@ function PreflightRunDetailDrawer(props: {
           )}
         </div>
       </aside>
-      {diagnosisRunId && <AgentRunDetailDrawer initialRunId={diagnosisRunId} depth={depth + 1}
+      {diagnosisRunId && <AgentRunDetailDrawer key={diagnosisRunId} initialRunId={diagnosisRunId} depth={depth + 1}
         onClose={() => setDiagnosisRunId(null)} onRefresh={() => {}} />}
     </div>
   );
@@ -9667,17 +10160,26 @@ function AgentRunDetailDrawer(props: {
   onClose: () => void;
   onRefresh: () => void;
 }) {
-  const [selectedId, setSelectedId] = useState(props.initialRunId);
+  // 父层用运行 ID 作为组件键，切换记录时重建，版本恢复时保留各层自己的页签。
+  const selectedId = props.initialRunId;
+  const drawerKey = `${props.depth ?? 0}:${selectedId}`;
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [logs, setLogs] = useState<RunLog[]>([]);
   const [error, setError] = useState("");
   const [cancelling, setCancelling] = useState(false);
   const [cancelConfirmationOpen, setCancelConfirmationOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<RunDrawerTab>("messages");
-  const [childRunId, setChildRunId] = useState<string | null>(null);
-  const visibleMessageCount = useMemo(() => presentRunLogs(logs).length, [logs]);
+  // 新打开的运行先展示详情，自动更新时优先恢复用户正在阅读的页签。
+  const [drawerTab, setDrawerTab] = usePageLocation<RunDrawerTab>(`agentTab:${drawerKey}`, "context");
+  const [childRunId, setChildRunId] = usePageLocation<string | null>(`child:${drawerKey}`, null);
+  const drawer = useDrawerPosition(`agent:${drawerKey}`, !!detail);
+  // 页签与消息视图共用一份归一化结果，详情轮询不重复解析大段工具输出。
+  const [messageFilter, setMessageFilter] = usePageLocation<MessageFilter>(`messageFilter:${drawerKey}`, "all");
+  const messages = useMemo(() => presentRunLogs(logs), [logs]);
+  const timeline = useMemo(() => buildRunTimeline(messages, detail?.final_message), [messages, detail?.final_message]);
+  const visibleMessageCount = timeline.counts.rounds ? `${timeline.counts.rounds} 轮` : `${messages.length} 条`;
 
   useBodyScrollLock(true);
+  useUpdateGuard(false, cancelling);
 
   function openRun(runId: string) {
     setCancelConfirmationOpen(false);
@@ -9693,11 +10195,26 @@ function AgentRunDetailDrawer(props: {
     props.onClose();
   }
 
+  // 仅在查看进行中的运行详情时刷新计时，切换运行或关闭面板后取消在途请求。
+  const watchTiming = drawerTab === "context" && !childRunId && detail?.run_id === selectedId
+    && agentTimingLive(detail);
   useEffect(() => {
-    setSelectedId(props.initialRunId);
-    setDrawerTab("messages");
-    setChildRunId(null);
-  }, [props.initialRunId]);
+    if (!watchTiming) return;
+    const controller = new AbortController();
+    let timer: number;
+    async function refreshTiming() {
+      try {
+        const next = await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`, { signal: controller.signal });
+        if (!controller.signal.aborted) setDetail(next);
+      } catch {
+        // 暂时断线时保留上一次数据，下次刷新继续尝试。
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(refreshTiming, 5000);
+    }
+    // 默认页签打开时已经拿到首份详情，等下个采样周期再请求。
+    timer = window.setTimeout(refreshTiming, 5000);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [selectedId, watchTiming]);
 
   async function cancelSelectedRun() {
     if (!detail) return;
@@ -9746,8 +10263,8 @@ function AgentRunDetailDrawer(props: {
     void (async () => {
       try {
         const [run, initialLogs] = await Promise.all([
-          api<RunDetail>(`/api/runs/${selectedId}`),
-          api<RunLog[]>(`/api/runs/${selectedId}/logs?limit=2000`),
+          api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`),
+          api<RunLog[]>(`/api/runs/${encodeURIComponent(selectedId)}/logs?limit=2000`),
         ]);
         if (controller.signal.aborted) return;
         setDetail(run);
@@ -9757,7 +10274,7 @@ function AgentRunDetailDrawer(props: {
           setLogs((current) => current.some((item) => item.id === log.id) ? current : [...current, log]);
         });
         if (!controller.signal.aborted) {
-          setDetail(await api<RunDetail>(`/api/runs/${selectedId}`));
+          setDetail(await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`));
           props.onRefresh();
         }
       } catch (reason) {
@@ -9792,7 +10309,7 @@ function AgentRunDetailDrawer(props: {
         aria-hidden={childRunId !== null}
       >
           <button className="run-drawer-backdrop" aria-label="关闭运行详情" disabled={childRunId !== null} onClick={closeDrawer} />
-          <aside className="run-drawer layered-detail-drawer" role="dialog" aria-modal="true" aria-label="Agent 运行详情">
+          <aside {...drawer.attributes} className="run-drawer layered-detail-drawer" role="dialog" aria-modal="true" aria-label="Agent 运行详情">
             <header className="run-drawer-head">
               <div>
                 <span className="eyebrow">{detail?.run_id ?? selectedId}</span>
@@ -9810,9 +10327,9 @@ function AgentRunDetailDrawer(props: {
               </div>
             </header>
             <nav className="run-drawer-tabs" aria-label="运行详情分类">
-              <button className={drawerTab === "messages" ? "active" : ""} onClick={() => setDrawerTab("messages")}>消息 <span>{visibleMessageCount}</span></button>
-              <button className={drawerTab === "result" ? "active" : ""} onClick={() => setDrawerTab("result")}>最终结果</button>
               <button className={drawerTab === "context" ? "active" : ""} onClick={() => setDrawerTab("context")}>运行详情</button>
+              <button className={drawerTab === "result" ? "active" : ""} onClick={() => setDrawerTab("result")}>最终结果</button>
+              <button className={drawerTab === "messages" ? "active" : ""} onClick={() => setDrawerTab("messages")}>消息 <span>{visibleMessageCount}</span></button>
             </nav>
             <div className="run-drawer-body">
               {error && <div className="alert error">{error}</div>}
@@ -9827,6 +10344,11 @@ function AgentRunDetailDrawer(props: {
               {detail && drawerTab === "messages" && (
                 <RunMessageFeed
                   logs={logs}
+                  timeline={timeline}
+                  filter={messageFilter}
+                  onFilter={setMessageFilter}
+                  live={agentTimingLive(detail)}
+                  initialScrollTop={drawer.logTop}
                   active={childRunId === null}
                   running={detail.status === "running"}
                   onOpenRun={openRun}
@@ -9836,7 +10358,7 @@ function AgentRunDetailDrawer(props: {
                 <div className="run-result-panel">
                   <div className="run-result-summary">
                     <div><span>状态</span><StatusPill value={detail.status} /></div>
-                    <div><span>耗时</span><strong>{durationText(detail.started_at, detail.finished_at)}</strong></div>
+                    <div><span>本次尝试总耗时</span><TotalElapsed run={detail} active={!childRunId} /></div>
                     <div><span>配置版本</span><strong>{shortRevision(detail.config_revision)}</strong></div>
                   </div>
                   <h3>Agent 最终消息</h3>
@@ -9853,6 +10375,7 @@ function AgentRunDetailDrawer(props: {
               )}
               {detail && drawerTab === "context" && (
                 <div className="detail-tabs run-context-panel">
+                  <AgentTiming run={detail} active={!childRunId} />
                   <details open>
                     <summary>运行信息</summary>
                     <dl className="run-metadata">
@@ -9984,7 +10507,7 @@ function RunsView(props: {
   onFilterChange: (filter: ExecutionFilter) => void;
   onRefresh: () => void;
 }) {
-  const [selected, setSelected] = useState<ExecutionSelection | null>(null);
+  const [selected, setSelected] = usePageLocation<ExecutionSelection | null>("execution", null);
   const predefinedLimits = [10, 20, 50];
   const limitMode = props.filter.limit === null
     ? "all"
@@ -10191,7 +10714,7 @@ function RunsView(props: {
                     <span className="run-source-cell"><strong>{run.rule_name ?? "Sub-agent 调用"}</strong><small>{run.trigger_source === "schedule" ? `${run.parent_run_id ? "定时触发 · Sub-agent" : "定时触发 · 根 Agent"} · ${dateTimeText(run.trigger_context?.scheduled_at)}` : run.parent_run_id ? "Sub-agent" : "根 Agent"}</small></span>
                     <span className="run-status-cell"><StatusPill value={run.status} />{run.status === "queued" && queueReasonLabel(run.queue_reason) && <small>{queueReasonLabel(run.queue_reason)}</small>}{run.workspace_status === "retained" && <em className="workspace-retained">工作区待清理</em>}</span>
                     <span className="run-time-cell"><strong>{timeText(run.started_at)}</strong></span>
-                    <span className="run-duration-cell"><strong>{durationText(run.started_at, run.finished_at)}</strong></span>
+                    <span className="run-duration-cell"><EventElapsed run={run} active={!selected} /></span>
                     <span className="run-row-arrow" aria-hidden="true">›</span>
                   </button>
                 );
@@ -10204,7 +10727,10 @@ function RunsView(props: {
                   <span className="run-source-cell"><strong>{preflight.trigger_source === "manual" ? "仓库手动执行" : preflight.event_type ?? "事件检查"}</strong><small>{preflight.trigger_source === "manual" ? "不触发 Agent、不回写 PR 状态" : preflight.reused_event_count > 0 ? `被 ${preflight.reused_event_count} 个事件复用` : "本批次新执行"}</small></span>
                   <span className="run-status-cell"><span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>{preflight.failed_step && <small>{preflight.failed_step}</small>}</span>
                   <span className="run-time-cell"><strong>{timeText(preflight.started_at)}</strong></span>
-                  <span className="run-duration-cell"><strong>{durationText(preflight.started_at, preflight.finished_at)}</strong></span>
+                  <span className="run-duration-cell">
+                    <EventElapsed run={preflight} active={!selected} />
+                    {preflight.peak_rss_bytes != null && <small>峰值 {gitBytesText(preflight.peak_rss_bytes)}</small>}
+                  </span>
                   <span className="run-row-arrow" aria-hidden="true">›</span>
                 </button>
               );
@@ -10213,8 +10739,8 @@ function RunsView(props: {
           </div>
         </div>
       </section>
-      {selected?.kind === "agent" && <AgentRunDetailDrawer initialRunId={selected.id} onClose={() => setSelected(null)} onRefresh={props.onRefresh} />}
-      {selected?.kind === "preflight" && <PreflightRunDetailDrawer runId={selected.id} depth={0} onClose={() => setSelected(null)} />}
+      {selected?.kind === "agent" && <AgentRunDetailDrawer key={selected.id} initialRunId={selected.id} onClose={() => setSelected(null)} onRefresh={props.onRefresh} />}
+      {selected?.kind === "preflight" && <PreflightRunDetailDrawer key={selected.id} runId={selected.id} depth={0} onClose={() => setSelected(null)} />}
     </>
   );
 }
@@ -10231,7 +10757,10 @@ export default function App() {
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [savedDocument, setSavedDocument] = useState<ConfigDocument | null>(null);
   const [status, setStatus] = useState<RuntimeStatus>(EMPTY_STATUS);
-  const [overviewRepositoryId, setOverviewRepositoryId] = usePageLocation<string>("scope", "");
+  // 自动更新优先用当前标签页的导航位置，普通刷新和重新打开采用浏览器记住的范围。
+  const [savedScope] = useState(readOverviewScope);
+  const [overviewRepositoryId, setOverviewRepositoryId] = usePageLocation<string>("scope", savedScope);
+  useLayoutEffect(() => saveOverviewScope(overviewRepositoryId), [overviewRepositoryId]);
   const [overviewStatus, setOverviewStatus] = useState<RuntimeStatus | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [preflightRuns, setPreflightRuns] = useState<PreflightRunSummary[]>([]);
@@ -10241,18 +10770,27 @@ export default function App() {
     EMPTY_OVERVIEW_PAGE,
   );
   const [eventPage, setEventPage] = useState<OverviewPage>(EMPTY_OVERVIEW_PAGE);
-  const [changeRequestFilter, setChangeRequestFilter] = useState<OverviewFilter>(
-    DEFAULT_CHANGE_REQUEST_FILTER,
-  );
-  const [eventFilter, setEventFilter] = useState<OverviewFilter>(
-    DEFAULT_EVENT_FILTER,
-  );
+  const [changeRequestFilter, setChangeRequestFilter] = useOverviewFilter("change-requests");
+  const [eventFilter, setEventFilter] = useOverviewFilter("events");
   const [changeRequestRefresh, setChangeRequestRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
   const [eventRefresh, setEventRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
   const [statusRefresh, setStatusRefresh] = useState<OverviewRefreshState>({ busy: false, error: "" });
+  // 两个状态接口都携带全局重启信号。任一先收到时，三个概览区域共用同一次等待。
+  const restarting = status.backend_update?.state === "restarting" || overviewStatus?.backend_update?.state === "restarting";
+  const [reconnect, setReconnect] = useState<OverviewReconnect>("idle");
+  const nextReconnect = reconnectState(reconnect, restarting, [statusRefresh, changeRequestRefresh, eventRefresh]);
+  useLayoutEffect(() => {
+    if (nextReconnect !== reconnect) setReconnect(nextReconnect);
+  }, [reconnect, nextReconnect]);
+  useEffect(() => {
+    // 重复收到重启信号不续期，恢复或卸载时取消超时提醒，不增加任何网络请求。
+    if (reconnect !== "waiting") return;
+    const timer = window.setTimeout(() => setReconnect(current => current === "waiting" ? "timeout" : current), RESTART_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [reconnect]);
   // 三个数据源独立接收结果；只更新记录和分页，不重载配置或清空跨页选择。
   const changeRequestRefresher = useMemo(() => createOverviewRefresher(
-    (path) => api<PaginatedOverviewResponse<ChangeRequestRecord>>(path, { cache: "no-store" }),
+    (path, signal) => api<PaginatedOverviewResponse<ChangeRequestRecord>>(path, { cache: "no-store", signal }),
     (result) => {
       setChangeRequests(result.items);
       setChangeRequestPage(result);
@@ -10261,7 +10799,7 @@ export default function App() {
     setChangeRequestRefresh,
   ), []);
   const eventRefresher = useMemo(() => createOverviewRefresher(
-    (path) => api<PaginatedOverviewResponse<EventRecord>>(path, { cache: "no-store" }),
+    (path, signal) => api<PaginatedOverviewResponse<EventRecord>>(path, { cache: "no-store", signal }),
     (result) => {
       setEvents(result.items);
       setEventPage(result);
@@ -10270,7 +10808,7 @@ export default function App() {
     setEventRefresh,
   ), []);
   const statusRefresher = useMemo(() => createOverviewRefresher(
-    (path) => api<RuntimeStatus>(path, { cache: "no-store" }),
+    (path, signal) => api<RuntimeStatus>(path, { cache: "no-store", signal }),
     setOverviewStatus,
     setStatusRefresh,
   ), []);
@@ -10373,9 +10911,11 @@ export default function App() {
   const refreshChangeRequests = useCallback((manual = false) => changeRequestRefresher.refresh(
     `/api/change-requests?${overviewQuery(changeRequestFilter, overviewRepositoryId)}`, manual,
   ), [changeRequestRefresher, changeRequestFilter, overviewRepositoryId]);
-  const refreshEvents = useCallback((manual = false) => eventRefresher.refresh(
-    `/api/events?${overviewQuery(eventFilter, overviewRepositoryId, true)}`, manual,
-  ), [eventRefresher, eventFilter, overviewRepositoryId]);
+  const refreshEvents = useCallback((manual = false) => {
+    // 快捷筛选只用于菜单展示，翻页和自动刷新都使用展开后的状态。
+    const filter = { ...eventFilter, statuses: eventQueryStatuses(eventFilter.statuses) };
+    return eventRefresher.refresh(`/api/events?${overviewQuery(filter, overviewRepositoryId, true)}`, manual);
+  }, [eventRefresher, eventFilter, overviewRepositoryId]);
   const refreshOverviewStatus = useCallback(() => statusRefresher.refresh(
     overviewStatusPath(overviewRepositoryId),
   ), [statusRefresher, overviewRepositoryId]);
@@ -10446,11 +10986,9 @@ export default function App() {
     const timer = window.setInterval(() => { void refreshOperationalData().catch(() => undefined); }, 3000);
     return () => window.clearInterval(timer);
   }, [refreshOperationalData]);
-  useEffect(() => {
-    void refreshOverviewData();
-    const timer = window.setInterval(() => { void refreshOverviewData(); }, 3000);
-    return () => window.clearInterval(timer);
-  }, [refreshOverviewData]);
+  useOverviewPolling(refreshOverviewStatus);
+  useOverviewPolling(refreshChangeRequests);
+  useOverviewPolling(refreshEvents);
   useEffect(() => {
     setSelectedChangeRequests((current) => refreshOverviewSelection(current, changeRequests, (item) => item.snapshot_key));
   }, [changeRequests]);
@@ -10516,6 +11054,7 @@ export default function App() {
 
   const updates = useBrowserUpdates({
     status, revision, loading, tokenEditing,
+    reconnect: tab === "overview" ? reconnect : "idle",
     editing: editing || !!setupDraft || connectionEditing || !!skillIdDraft,
     saving: saving || confirmingOverviewAction,
     refresh: refreshOperationalData,
@@ -10593,9 +11132,11 @@ export default function App() {
     setChangeRequestFilter({ ...filter, page: 1 });
   }
 
-  function changeOverviewEventFilter(filter: OverviewFilter) {
+  function changeOverviewEventFilter(next: OverviewFilter) {
     eventRefresher.invalidate();
     eventSelectionAnchor.current = null;
+    // 先处理快捷项和具体状态的互斥关系，再判断是否需要清空跨页选择。
+    const filter = { ...next, statuses: selectEventStatuses(eventFilter.statuses, next.statuses) };
     if (overviewSelectionScopeChanged(eventFilter, filter)) cancelEventSelection();
     setEventFilter({ ...filter, page: 1 });
   }
@@ -10960,7 +11501,8 @@ export default function App() {
   }, [savedDocument, overviewRepositoryId, overviewRepositories, changeOverviewRepository]);
 
   useEffect(() => {
-    // 配置删除或改名后，局部仓库条件也及时回到全部，避免隐形的失效筛选。
+    // 首次加载前仓库选项暂为空，只有已保存配置能确认某个仓库确实被删除或改名。
+    if (!savedDocument) return;
     const ids = new Set(overviewRepositories.map((item) => item.id));
     if (changeRequestFilter.repositoryId && !ids.has(changeRequestFilter.repositoryId)) {
       changeRequestRefresher.invalidate();
@@ -10972,7 +11514,7 @@ export default function App() {
       cancelEventSelection();
       setEventFilter((current) => ({ ...current, repositoryId: "", page: 1 }));
     }
-  }, [overviewRepositories, changeRequestFilter.repositoryId, eventFilter.repositoryId, changeRequestRefresher, eventRefresher]);
+  }, [savedDocument, overviewRepositories, changeRequestFilter.repositoryId, eventFilter.repositoryId, changeRequestRefresher, eventRefresher]);
 
   useEffect(() => {
     const enabledIds = new Set(enabledRepositories.map((repository) => repository.id));
@@ -10993,7 +11535,7 @@ export default function App() {
     { id: "rules", label: "触发规则", mark: "07" },
     { id: "runs", label: "运行与日志", mark: "08" },
   ], []);
-  const health = runtimeHealth(status);
+  const health = runtimeHealth(status, reconnect);
   const configurableTab = (
     tab === "environment"
     || tab === "skills"
@@ -11088,6 +11630,7 @@ export default function App() {
                 <Overview
                   key={overviewRepositoryId}
                   status={status}
+                  health={health}
                   overviewStatus={overviewStatus}
                   repositoryId={overviewRepositoryId}
                   repositoryOptions={repositoryScopeOptions}
@@ -11097,9 +11640,9 @@ export default function App() {
                   eventFilter={eventFilter}
                   changeRequestPage={changeRequestPage}
                   eventPage={eventPage}
-                  statusRefreshError={statusRefresh.error}
-                  changeRequestRefresh={changeRequestRefresh}
-                  eventRefresh={eventRefresh}
+                  statusRefreshError={visibleRefresh(statusRefresh, reconnect).error}
+                  changeRequestRefresh={visibleRefresh(changeRequestRefresh, reconnect)}
+                  eventRefresh={visibleRefresh(eventRefresh, reconnect)}
                   onRefreshChangeRequests={() => { void refreshChangeRequests(true); }}
                   onRefreshEvents={() => { void refreshEvents(true); }}
                   emittingKey={emittingKey}

@@ -3,10 +3,12 @@
 import asyncio
 import sqlite3
 import time
+from contextlib import nullcontext
 
 import pytest
 from fastapi.testclient import TestClient
 
+from teamwork_review_agents.providers import ProviderError
 from teamwork_review_agents.runtime import BackgroundRuntime
 from teamwork_review_agents.state import StateStore
 from teamwork_review_agents.webapp import create_app
@@ -263,3 +265,37 @@ def test_status_api_returns_health_when_database_is_unavailable(tmp_path, monkey
         assert response.status_code == 200
         assert response.json()["stats_available"] is False
         assert "SQLITE_CANTOPEN" in response.json()["status_error"]
+
+
+async def test_repository_warnings_recover_without_masking_service_errors(runtime, monkeypatch):
+    """单仓断流保留原始摘要，数据库错误仍单独报错，下轮成功清除上轮告警。"""
+
+    runner = runtime._orchestrator
+    runner.config.repositories.append(runner.config.repositories[0].model_copy(update={"id": "second"}))
+    failures = {"demo": ProviderError("响应体中断")}
+
+    async def scan(provider, repo, batch, summary):
+        """两个仓库可同时得到不同结果。"""
+
+        if repo.id in failures:
+            raise failures[repo.id]
+        summary.snapshots = 1
+
+    monkeypatch.setattr("teamwork_review_agents.orchestrator.create_provider", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(runner, "_scan_repository", scan)
+    await runtime._run_scan_cycle()
+    status = await runtime.snapshot()
+    assert status["last_error"] is None
+    assert status["last_summary"]["repository_failures"] == {"demo": "扫描仓库 demo 失败：响应体中断"}
+    assert status["last_summary"]["errors"] == ["扫描仓库 demo 失败：响应体中断"]
+    assert status["last_summary"]["repositories"] == 2 and status["last_summary"]["snapshots"] == 1
+
+    failures["second"] = database_error()
+    await runtime._run_scan_cycle()
+    mixed = await runtime.snapshot()
+    assert "second" in mixed["last_error"] and "demo" not in mixed["last_error"]
+    assert list(mixed["last_summary"]["repository_failures"]) == ["demo"]
+    failures.clear()
+    await runtime._run_scan_cycle()
+    recovered = await runtime.snapshot()
+    assert recovered["last_error"] is None and not recovered["last_summary"]["repository_failures"]

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from .config import AppConfig, RepositoryConfig
 from .config_manager import ConfigManager
@@ -18,7 +20,7 @@ from .models import PreflightResult
 from .preflight import (
     PreflightStepUpdate,
     build_preflight_environment,
-    execute_preflight_steps,
+    run_ci_pipeline,
 )
 from .preflight_cache import (
     build_repository_cache_environment,
@@ -154,6 +156,8 @@ class ManualPreflightManager:
             status="error",
             error="手动 CI 未正常开始",
         )
+        started = time.monotonic()
+        performance: dict[str, Any] = {"queue_only_seconds": 0.0}
         manager = None
         checkout: Path | None = None
         git_credentials = GitCredentialContext(
@@ -184,7 +188,7 @@ class ManualPreflightManager:
                         # 手动预热模式忽略步骤限时，因此详情中显示为不限时。
                         "timeout_seconds": None,
                     }
-                    for step in repository.preflight.steps
+                    for step in [*repository.preflight.prepare_steps, *repository.preflight.steps]
                 ),
             )
             await asyncio.to_thread(store.set_preflight_phase, run_id, "waiting_lock")
@@ -259,16 +263,18 @@ class ManualPreflightManager:
                     cache_path=cache_path,
                 )
 
-                async def record_step(update: PreflightStepUpdate) -> None:
+                async def record_step(update: PreflightStepUpdate) -> bool | None:
                     """持久化每个配置步骤的实时状态。"""
 
-                    await asyncio.to_thread(
+                    return await asyncio.to_thread(
                         store.update_preflight_step,
                         run_id,
                         update.step_index,
                         status=update.status,
                         timeout_seconds=update.timeout_seconds,
                         exit_code=update.exit_code,
+                        concurrency_limit=update.concurrency_limit,
+                        performance=performance.copy() if update.status == "running" else None,
                         error=update.error,
                     )
 
@@ -285,8 +291,14 @@ class ManualPreflightManager:
                 with temporary_directory(
                     prefix="teamwork-manual-preflight-home-"
                 ) as home:
-                    outcome = await execute_preflight_steps(
-                        repository.preflight,
+                    performance["setup_seconds"] = time.monotonic() - started
+                    outcome = await run_ci_pipeline(
+                        config, repository,
+                        performance=performance,
+                        # 手动预热每次创建独立的运行记录，执行次数固定从 1 开始。
+                        publish_queue=lambda seconds, start: store.update_preflight_queue(run_id, 1, seconds, start),
+                        publish_peak=lambda peak: store.update_preflight_peak(run_id, 1, peak),
+                        secrets=(*repository_process_environment.secret_values, git_credentials.token),
                         cwd=checkout,
                         environment=build_preflight_environment(
                             home=home,
@@ -327,11 +339,13 @@ class ManualPreflightManager:
                 event_type="error",
             )
         finally:
+            cleanup = time.monotonic()
             if checkout is not None and manager is not None:
                 with suppress(Exception):
                     await asyncio.to_thread(manager.__exit__, None, None, None)
             git_credentials.close()
-            await asyncio.to_thread(store.finish_preflight_run, result)
+            performance["cleanup_seconds"] = time.monotonic() - cleanup
+            await asyncio.to_thread(store.finish_preflight_run, result, performance=performance)
             await self._append_log(
                 run_id,
                 {

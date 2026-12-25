@@ -42,7 +42,7 @@ class ResourceLease:
         self._heartbeat_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> "ResourceLease":
-        if not self.resource_keys:
+        if not self.resource_keys or self._heartbeat_task is not None:
             return self
         deadline = time.monotonic() + self.timeout_seconds
         while True:
@@ -55,7 +55,7 @@ class ResourceLease:
                 self.ttl_seconds,
             )
             if acquired:
-                self._heartbeat_task = asyncio.create_task(self._heartbeat())
+                self.adopt()
                 return self
             if time.monotonic() >= deadline:
                 raise LockTimeoutError(
@@ -63,22 +63,32 @@ class ResourceLease:
                 )
             await asyncio.sleep(0.5)
 
+    def adopt(self) -> None:
+        """接管已由同一数据库事务取得的租约，不再增加重入计数。"""
+
+        if self.resource_keys and self._heartbeat_task is None:
+            self._heartbeat_task = asyncio.create_task(self._heartbeat())
+
     async def __aexit__(
         self,
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
+        await self.release()
+
+    async def release(self) -> None:
+        """允许独立仓库在检出前提前释放管理锁，外层退出时不会重复减少重入计数。"""
+
+        task, self._heartbeat_task = self._heartbeat_task, None
+        if task is None:
+            return
+        task.cancel()
+        try:
             with suppress(asyncio.CancelledError):
-                await self._heartbeat_task
-        if self.resource_keys:
-            await asyncio.to_thread(
-                self.store.release_locks,
-                self.resource_keys,
-                self.owner,
-            )
+                await task
+        finally:
+            await asyncio.to_thread(self.store.release_locks, self.resource_keys, self.owner)
 
     async def _heartbeat(self) -> None:
         """按租期三分之一的频率续租。"""

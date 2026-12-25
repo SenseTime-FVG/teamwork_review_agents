@@ -1,11 +1,46 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { EVENT_STATUS_OPTIONS, eventStatusPresentation } from "../src/eventStatusPresentation.ts";
+import {
+  EVENT_STATUS_FILTER_OPTIONS, EVENT_STATUS_OPTIONS, eventQueryStatuses, eventStatusPresentation, selectEventStatuses,
+} from "../src/eventStatusPresentation.ts";
+import { overviewQuery } from "../src/overviewScope.ts";
 import type { EventRecord } from "../src/types.ts";
 
 // 只提供本展示函数读取的字段，不构造与状态无关的网络响应数据。
 const record = (values: Partial<EventRecord>): EventRecord => ({ status: "processing", trigger_count: 0, ...values } as EventRecord);
+
+test("排除未触发与普通多选互斥，可以清空，其他筛选变化时保留快捷项", () => {
+  // 全部状态由多选控件自动插在第一位，快捷项紧跟其后。
+  const shortcut = EVENT_STATUS_FILTER_OPTIONS[0];
+  assert.equal(shortcut.label, "排除未触发");
+  assert.deepEqual(EVENT_STATUS_FILTER_OPTIONS.slice(1), EVENT_STATUS_OPTIONS);
+  const prior = ["unmatched", "failed"];
+  const selected = selectEventStatuses(prior, [...prior, shortcut.value]);
+  assert.deepEqual(selected, [shortcut.value]);
+  assert.deepEqual(selectEventStatuses(selected, selected), selected);
+  assert.deepEqual(selectEventStatuses(selected, []), []);
+  assert.deepEqual(selectEventStatuses(selected, [...selected, "unmatched"]), ["unmatched"]);
+  assert.deepEqual(selectEventStatuses(["unmatched"], prior), prior);
+  assert.deepEqual(eventQueryStatuses(prior), prior);
+  assert.deepEqual(eventQueryStatuses([]), []);
+});
+
+test("排除未触发按真实状态请求整页，排队去重隐藏，CI 通过后去重保留", () => {
+  // 同一批查询条件须同时用于列表和总数，不能在取回一页后再隐藏记录。
+  const statuses = eventQueryStatuses([EVENT_STATUS_FILTER_OPTIONS[0].value]);
+  const query = new URLSearchParams(overviewQuery({
+    repositoryId: "demo", number: "547", status: "", statuses, limit: 10, page: 2,
+    sortBy: "occurred_at", sortDirection: "desc",
+  }, "", true));
+  assert.deepEqual(query.getAll("status"), [
+    "pending", "waiting_for_space", "processing", "triggered", "completed", "failed", "cancelled",
+  ]);
+  assert.equal(query.get("repository_id"), "demo");
+  assert.equal(query.get("number"), "547");
+  assert.equal(query.get("page"), "2");
+  assert.equal(query.get("limit"), "10");
+});
 
 test("磁盘不足显示等待而不是失败，并可单独筛选", () => {
   const result = eventStatusPresentation(record({ status: "waiting_for_space", preflight_status: "waiting_for_space", error: "磁盘空间不足" }));
@@ -23,7 +58,7 @@ test("处理中与是否开始本地 CI 无关，筛选保持同名", () => {
   }
   assert.equal(EVENT_STATUS_OPTIONS.find(item => item.value === "processing")?.label, "处理中");
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /import \{ EVENT_STATUS_OPTIONS, eventStatusPresentation, unmatchedReasonLabel \} from "\.\/eventStatusPresentation"/);
+  assert.match(app, /statuses=\{EVENT_STATUS_FILTER_OPTIONS\}/);
   assert.doesNotMatch(app, /规则匹配中|本地 CI 中/);
 });
 
@@ -36,6 +71,16 @@ test("CI 未通过等终态仍展示真实门禁结论", () => {
   assert.equal(eventStatusPresentation(record({ status: "failed", preflight_status: "error" })).label, "本地 CI 异常");
   assert.equal(eventStatusPresentation(record({ status: "completed", preflight_status: "success", trigger_count: 1 })).label, "已处理");
   assert.equal(eventStatusPresentation(record({ status: "unmatched" })).label, "未触发");
+});
+
+test("CI 通过后全部跳过时标注去重，部分规则已执行时保留已处理", () => {
+  const event = record({ status: "completed", preflight_status: "success", trigger_count: 0,
+    post_ci_skipped_rules: ["review"] });
+  assert.equal(eventStatusPresentation(event).label, "CI 通过 · 审核已去重");
+  // 直接调度的规则也可能在取得并发额度前被下一轮扫描替代。
+  assert.equal(eventStatusPresentation({ ...event, preflight_status: null }).label, "排队已去重");
+  assert.equal(eventStatusPresentation({ ...event, trigger_count: 1 }).label, "已处理");
+  assert.equal(eventStatusPresentation({ ...event, post_ci_skipped_rules: [] }).label, "已结束");
 });
 
 test("状态回写失败和旧记录原因保持可见", () => {

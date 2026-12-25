@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+from .agent_performance import agent_performance
+from .ci_analysis import analyze_test_timings, config_change_reason
+from .event_retention import latest_detected_row, prune_event_history
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
 from .models import (
     AgentResult,
@@ -20,10 +25,16 @@ from .models import (
     PreflightResult,
 )
 from .sqlite_diagnostics import log_sqlite_failure
+from . import run_retention
 
 
 CANCEL_SOURCE_ADMINISTRATOR = "administrator"
 CANCEL_SOURCE_SERVICE_SHUTDOWN = "service_shutdown"
+# 兼容历史终态记录，仅此等待状态可以在异常保留期前重新尝试清理。
+TERMINAL_WORKSPACE_PENDING = "运行已结束，等待父子任务释放工作区后清理"
+# 目标分支批量更新时让新提交先取得空位，等待满两分钟后不再让行。
+TARGET_PRIORITY_AGE_SECONDS = 120
+SOURCE_REVIEW_EVENTS = frozenset({"change_request.opened", "change_request.reopened", "change_request.commits_changed"})
 LEGACY_CANCELLED_RETRY_ERROR = (
     "幂等任务已经达到重试上限，当前状态：cancelled"
 )
@@ -57,6 +68,9 @@ class StateStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        # 详情轮询只缓存汇总和原因，原日志和历史配置不进入缓存。
+        self._test_timings = lru_cache(maxsize=32)(self._read_test_timings)
+        self._config_change = lru_cache(maxsize=64)(self._compare_ci_versions)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -67,9 +81,14 @@ class StateStore:
         operation_error: BaseException | None = None
         phase = "open"
         try:
+            new_database = not self.path.exists() or self.path.stat().st_size == 0
             connection = sqlite3.connect(self.path, timeout=30)
             phase = "row_factory"
             connection.row_factory = sqlite3.Row
+            # 新库须在开启 WAL 之前设置增量回收，旧库复用空页，避免在线重写整个库。
+            if new_database:
+                phase = "enable_incremental_vacuum"
+                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             phase = "enable_wal"
             connection.execute("PRAGMA journal_mode=WAL")
             phase = "enable_foreign_keys"
@@ -136,9 +155,45 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_event_inbox_change_request
                 ON event_inbox(repository_id, number, created_at DESC);
 
+                -- 将原始时间排序表达式和分页需要的字段放在同一索引，避免逐行读取大段事件正文。
+                CREATE INDEX IF NOT EXISTS idx_event_inbox_timeline
+                ON event_inbox(
+                    julianday(json_extract(payload, '$.occurred_at')) DESC,
+                    repository_id ASC, number DESC, created_at DESC, event_id DESC, status
+                );
+
+                -- 状态放在首列，选定仓库或跨仓库按编号筛选时都能在索引内计数。
+                CREATE INDEX IF NOT EXISTS idx_event_inbox_status_repository
+                ON event_inbox(status, repository_id, number);
+
+                -- 已过期的历史正文不再对外可见，仅保存幂等凭据和必要的精简上下文。
+                CREATE TABLE IF NOT EXISTS event_receipts (
+                    event_id TEXT PRIMARY KEY,
+                    repository_id TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    position INTEGER NOT NULL,
+                    replay INTEGER NOT NULL DEFAULT 0,
+                    keep_context INTEGER NOT NULL DEFAULT 0,
+                    payload TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_event_receipts_type
+                ON event_receipts(repository_id, number, event_type);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_event_receipts_replay
+                ON event_receipts(repository_id, number) WHERE replay=1;
+
                 CREATE INDEX IF NOT EXISTS idx_event_inbox_manual_batch
                 ON event_inbox(json_extract(payload, '$.batch_id'))
                 WHERE json_extract(payload, '$.origin') = 'manual';
+
+                -- 按规则记录去重，保留其他规则的独立执行和重试机会。
+                CREATE TABLE IF NOT EXISTS event_rule_suppressions (
+                    event_id TEXT NOT NULL REFERENCES event_inbox(event_id) ON DELETE CASCADE,
+                    rule_name TEXT NOT NULL,
+                    post_ci_replacement TEXT,
+                    PRIMARY KEY(event_id, rule_name)
+                );
 
                 CREATE TABLE IF NOT EXISTS event_agent_dispatches (
                     event_id TEXT NOT NULL,
@@ -191,10 +246,13 @@ class StateStore:
                     workspace_path TEXT,
                     workspace_status TEXT,
                     workspace_reason TEXT,
+                    workspace_started_at REAL,
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     cancel_source TEXT,
                     concurrency_acquired INTEGER NOT NULL DEFAULT 0,
                     queue_reason TEXT,
+                    queue_only_seconds REAL,
+                    queue_started_at REAL,
                     started_at REAL NOT NULL,
                     finished_at REAL
                 );
@@ -270,6 +328,9 @@ class StateStore:
                     PRIMARY KEY(run_id, step_index),
                     FOREIGN KEY(run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_preflight_steps_running
+                ON preflight_step_runs(status) WHERE status = 'running';
 
                 CREATE INDEX IF NOT EXISTS idx_preflight_step_runs_status
                 ON preflight_step_runs(run_id, status, step_index);
@@ -389,6 +450,10 @@ class StateStore:
                 """
             )
             self._migrate_preflight_runs_for_manual(connection)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preflight_repo_started "
+                "ON preflight_runs(repository_id, started_at DESC)"
+            )
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_log_deliveries (
                     run_id TEXT NOT NULL,
@@ -402,7 +467,10 @@ class StateStore:
                     FOREIGN KEY(run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
                 )
             """)
+            # 旧记录的替代事件为空，沿用入队去重的展示方式。
+            self._ensure_column(connection, "event_rule_suppressions", "post_ci_replacement", "TEXT")
             self._ensure_column(connection, "preflight_log_deliveries", "revision", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(connection, "preflight_log_deliveries", "cleanup_only", "INTEGER NOT NULL DEFAULT 0")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_log_uploads (
                     run_id TEXT NOT NULL,
@@ -422,6 +490,19 @@ class StateStore:
             self._ensure_column(connection, "preflight_log_uploads", "inline_body", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(connection, "preflight_log_uploads", "layout_key", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(connection, "preflight_log_uploads", "comment_body_bytes", "INTEGER NOT NULL DEFAULT 0")
+            # 只保存各卷摘要和入口，日志正文沿用原始记录，清理运行时级联删除。
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS preflight_log_artifacts (
+                    run_id TEXT NOT NULL,
+                    ci_attempt INTEGER NOT NULL,
+                    part INTEGER NOT NULL,
+                    digest TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    PRIMARY KEY(run_id, ci_attempt, part),
+                    FOREIGN KEY(run_id, ci_attempt) REFERENCES preflight_log_uploads(run_id, ci_attempt)
+                        ON DELETE CASCADE
+                )
+            """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_diagnoses (
                     preflight_run_id TEXT PRIMARY KEY,
@@ -434,6 +515,22 @@ class StateStore:
                     created_at REAL NOT NULL,
                     finished_at REAL,
                     FOREIGN KEY(preflight_run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
+                )
+            """)
+            # 旧记录视为首轮。仅在手动重试时归档上一轮，自动去重仍使用原主键。
+            self._ensure_column(connection, "preflight_diagnoses", "attempt", "INTEGER NOT NULL DEFAULT 1")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS preflight_diagnosis_history (
+                    preflight_run_id TEXT NOT NULL REFERENCES preflight_runs(run_id) ON DELETE CASCADE,
+                    attempt INTEGER NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    agent_run_id TEXT,
+                    error TEXT,
+                    comment_error TEXT,
+                    created_at REAL NOT NULL,
+                    finished_at REAL,
+                    PRIMARY KEY(preflight_run_id, attempt)
                 )
             """)
             self._ensure_column(
@@ -451,6 +548,8 @@ class StateStore:
             self._ensure_column(connection, "agent_runs", "workspace_path", "TEXT")
             self._ensure_column(connection, "agent_runs", "workspace_status", "TEXT")
             self._ensure_column(connection, "agent_runs", "workspace_reason", "TEXT")
+            self._ensure_column(connection, "agent_runs", "workspace_started_at", "REAL")
+            self._ensure_workspace_indexes(connection)
             self._ensure_column(connection, "agent_runs", "repository_id", "TEXT")
             self._ensure_column(
                 connection,
@@ -483,6 +582,9 @@ class StateStore:
                 "INTEGER NOT NULL DEFAULT 0",
             )
             self._ensure_column(connection, "agent_runs", "queue_reason", "TEXT")
+            # 历史运行没有可靠的准入时间，保留空值与新运行的零等待区分。
+            self._ensure_column(connection, "agent_runs", "queue_only_seconds", "REAL")
+            self._ensure_column(connection, "agent_runs", "queue_started_at", "REAL")
             self._ensure_column(connection, "agent_runs", "model_snapshot", "TEXT")
             self._ensure_column(
                 connection,
@@ -502,12 +604,28 @@ class StateStore:
                 ON agent_runs(repository_id, event_id, resource_key)
                 WHERE status='preparing'
             """)
+            # 每次准入只比较同一 Agent 仍在排队的根任务。
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_queued_roots ON agent_runs(agent_name, started_at, event_id)
+                WHERE status='queued' AND parent_run_id IS NULL
+            """)
             self._ensure_column(connection, "event_inbox", "queue_reason", "TEXT")
             self._ensure_column(connection, "event_inbox", "unmatched_reason", "TEXT")
             for table in ("agent_runs", "event_inbox"):
                 # 历史记录默认仍可重试；迁移不改变旧任务的调度语义。
                 self._ensure_column(connection, table, "retryable", "INTEGER NOT NULL DEFAULT 1")
                 self._ensure_column(connection, table, "error_code", "TEXT")
+            # 旧库补齐 retryable 列后再建立索引，日常清理无需扫描事件和运行正文。
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_event_retention
+                ON event_inbox(updated_at, created_at, event_id, status, attempts, retryable, repository_id, number)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_runs_event_status ON agent_runs(event_id, status, root_run_id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_preflight_status_event ON preflight_runs(status, event_id, run_id)
+            """)
             cancel_source_added = self._ensure_column(
                 connection,
                 "agent_runs",
@@ -534,6 +652,7 @@ class StateStore:
                 "TEXT NOT NULL DEFAULT 'queued'",
             )
             self._ensure_column(connection, "preflight_runs", "cache_path", "TEXT")
+            self._ensure_column(connection, "preflight_runs", "performance", "TEXT")
             self._ensure_column(connection, "preflight_runs", "remote_status_target", "TEXT")
             self._ensure_column(
                 connection,
@@ -561,6 +680,7 @@ class StateStore:
             )
             if cancel_source_added:
                 self._recover_legacy_shutdown_cancellations(connection)
+            run_retention.initialize_run_retention(connection)
             self._migrate_managed_comment_state(connection)
 
     @staticmethod
@@ -821,6 +941,20 @@ class StateStore:
                 (now,),
             )
             connection.execute("DELETE FROM resource_locks")
+            # 异常退出可能在远端留下“诊断中”。仅刷新已有失败评论对应的发布任务，
+            # 由工作器在重新核对最新 CI 后写入中断原因，不重复运行诊断。
+            connection.execute(
+                """UPDATE preflight_log_deliveries SET status='queued', attempts=0, next_attempt_at=0,
+                       revision=revision+1, cleanup_only=0, error=NULL
+                   WHERE (run_id, ci_attempt) IN (
+                       SELECT r.run_id, r.attempts FROM preflight_diagnoses d
+                       JOIN preflight_runs r ON r.run_id=d.preflight_run_id
+                       JOIN managed_comments c ON c.repository_id=r.repository_id AND c.number=r.number
+                           AND c.namespace='preflight' AND c.source_head_sha=r.head_sha
+                       WHERE d.status='running' AND r.status_published=1
+                           AND r.status IN ('failure','timed_out','error')
+                   )"""
+            )
             connection.execute(
                 """UPDATE preflight_diagnoses SET status = 'failed',
                        error = '服务异常退出，CI 诊断未完成', finished_at = ?
@@ -1000,7 +1134,8 @@ class StateStore:
                 INSERT OR IGNORE INTO event_inbox (
                     event_id, event_type, repository_id, number, payload,
                     status, attempts, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                ) SELECT ?, ?, ?, ?, ?, 'pending', 0, ?, ?
+                  WHERE NOT EXISTS (SELECT 1 FROM event_receipts WHERE event_id = ?)
                 """,
                 (
                     event.id,
@@ -1010,6 +1145,7 @@ class StateStore:
                     payload,
                     now,
                     now,
+                    event.id,
                 ),
             )
             inserted += cursor.rowcount
@@ -1119,6 +1255,19 @@ class StateStore:
             return None
         return ChangeEvent.model_validate_json(row["payload"])
 
+    def load_event_context(self, event_id: str) -> ChangeEvent | None:
+        """仅供 CI 诊断和审批链读取过期上下文，历史重放接口仍只读活动表。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT payload FROM event_inbox WHERE event_id = :id
+                   UNION ALL
+                   SELECT payload FROM event_receipts WHERE event_id = :id AND payload IS NOT NULL
+                   LIMIT 1""",
+                {"id": event_id},
+            ).fetchone()
+        return ChangeEvent.model_validate_json(row["payload"]) if row else None
+
     def has_event_type(
         self,
         repository_id: str,
@@ -1131,7 +1280,9 @@ class StateStore:
             row = connection.execute(
                 """
                 SELECT 1 FROM event_inbox
-                WHERE repository_id = ? AND number = ? AND event_type = ?
+                WHERE repository_id = ?1 AND number = ?2 AND event_type = ?3
+                UNION ALL SELECT 1 FROM event_receipts
+                WHERE repository_id = ?1 AND number = ?2 AND event_type = ?3
                 LIMIT 1
                 """,
                 (repository_id, number, event_type),
@@ -1141,28 +1292,9 @@ class StateStore:
     def load_latest_detected_event(self, snapshot: ChangeRequestSnapshot) -> ChangeEvent | None:
         """只选当前源版本的真实扫描事件，不把手动重放再次当成检测结果。"""
 
-        generation = self.source_generation(snapshot.repository_id, snapshot.number)
         with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT payload FROM event_inbox
-                WHERE repository_id = ? AND number = ?
-                  AND json_extract(payload, '$.provider') = ?
-                  AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
-                  AND COALESCE(json_extract(payload, '$.source_generation'), 1) = ?
-                  AND COALESCE(json_extract(payload, '$.current.head_sha'), json_extract(payload, '$.new.head_sha')) = ?
-                  AND COALESCE(json_extract(payload, '$.current.state'), json_extract(payload, '$.new.state')) = ?
-                  AND COALESCE(json_extract(payload, '$.current.target_head_sha'), json_extract(payload, '$.new.target_head_sha'), '') = ?
-                ORDER BY julianday(json_extract(payload, '$.occurred_at')) DESC,
-                         created_at DESC,
-                         CASE WHEN event_type = 'change_request.updated' THEN 1 ELSE 0 END,
-                         rowid DESC
-                LIMIT 1
-                """,
-                (snapshot.repository_id, snapshot.number, snapshot.provider,
-                 generation or 1, snapshot.head_sha, snapshot.state, snapshot.target_head_sha),
-            ).fetchone()
-        return ChangeEvent.model_validate_json(row["payload"]) if row is not None else None
+            row = latest_detected_row(connection, snapshot)
+        return ChangeEvent.model_validate_json(row["payload"]) if row else None
 
     def list_snapshots(
         self,
@@ -1228,6 +1360,11 @@ class StateStore:
                            WHERE event.repository_id = json_extract(snapshots.payload, '$.repository_id')
                              AND event.number = json_extract(snapshots.payload, '$.number')
                              AND event.event_type = 'change_request.discovered'
+                           UNION ALL
+                           SELECT 1 FROM event_receipts receipt
+                           WHERE receipt.repository_id = json_extract(snapshots.payload, '$.repository_id')
+                             AND receipt.number = json_extract(snapshots.payload, '$.number')
+                             AND receipt.event_type = 'change_request.discovered'
                        ) AS discovered_event_emitted
                 FROM snapshots
                 LEFT JOIN provider_activity_cursors AS activity
@@ -1420,6 +1557,17 @@ class StateStore:
             connection.commit()
         return inserted
 
+    def newer_source_head(self, repository_id: str, number: int, generation: int) -> str | None:
+        """只返回同一变更请求中代次更高的提交，忽略同一提交上的状态或标签变化。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT head_sha FROM change_request_source_generations
+                   WHERE repository_id = ? AND number = ? AND generation > ?""",
+                (repository_id, number, generation),
+            ).fetchone()
+        return row["head_sha"] if row else None
+
     def source_generation(self, repository_id: str, number: int) -> int | None:
         """读取 MR / PR 当前已观察到的源版本代次。"""
 
@@ -1448,50 +1596,99 @@ class StateStore:
             ).fetchall()
         return [ChangeEvent.model_validate_json(row["payload"]) for row in rows]
 
-    def pending_events_for_dedup(
-        self,
-        max_attempts: int,
-        limit: int | None = None,
-    ) -> list[ChangeEvent]:
-        """读取当前可调度事件，供扫描批次级去重预处理使用。"""
+    @staticmethod
+    def _inbox_tip(connection: sqlite3.Connection) -> str:
+        """按插入顺序读取最新事件标识，避免按平台活动时间漏掉补采的旧提交。"""
 
-        limit_clause = ""
-        parameters: list[Any] = [max_attempts]
-        if limit is not None:
-            limit_clause = " LIMIT ?"
-            parameters.append(limit)
+        row = connection.execute("SELECT event_id FROM event_inbox ORDER BY rowid DESC LIMIT 1").fetchone()
+        return row["event_id"] if row else ""
+
+    def inbox_tip(self) -> str:
+        """未写入新事件时无需反复反序列化整个排队列表。"""
+
         with self.connect() as connection:
-            rows = connection.execute(
-                f"""
-                SELECT payload FROM event_inbox
-                WHERE status = 'pending'
-                   OR (status = 'failed' AND attempts < ? AND retryable = 1)
-                ORDER BY created_at ASC, event_id ASC
-                {limit_clause}
-                """,
-                parameters,
-            ).fetchall()
-        return [ChangeEvent.model_validate_json(row["payload"]) for row in rows]
+            return self._inbox_tip(connection)
+
+    @staticmethod
+    def _pending_scan_rows(
+        connection: sqlite3.Connection, *, after_event: str | None = None,
+    ) -> list[sqlite3.Row]:
+        """排队合并和门禁后复查共用候选范围，复查只读同仓库后入队的扫描事件。"""
+
+        return connection.execute(
+            """
+            SELECT event_id, payload,
+                (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
+                 WHERE s.event_id = e.event_id) AS suppressed
+            FROM event_inbox e
+            WHERE status = 'pending' AND attempts = 0
+              AND (:after IS NULL OR (
+                  e.rowid > (SELECT rowid FROM event_inbox WHERE event_id = :after)
+                  AND e.repository_id = (SELECT repository_id FROM event_inbox WHERE event_id = :after)
+              ))
+              AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
+              AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id = e.event_id)
+              AND NOT EXISTS (SELECT 1 FROM event_preflight_links l WHERE l.event_id = e.event_id)
+            ORDER BY e.rowid
+            """,
+            {"after": after_event},
+        ).fetchall()
+
+    def pending_scan_candidates(self) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
+        """只合并未领取的自动扫描事件，手动批次、已启动的任务和重试保持原上下文。"""
+
+        with self.connect() as connection:
+            rows = self._pending_scan_rows(connection)
+        return (
+            [ChangeEvent.model_validate_json(row["payload"]) for row in rows],
+            {row["event_id"]: set(json.loads(row["suppressed"])) for row in rows if row["suppressed"] != "[]"},
+        )
+
+    def suppress_event_rules(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """按事件和规则持久化部分去重，避免较新的事件完成后旧调用在下一轮复活。"""
+
+        with self.connect() as connection:
+            connection.executemany(
+                """INSERT OR IGNORE INTO event_rule_suppressions (event_id, rule_name)
+                   SELECT event_id, ? FROM event_inbox
+                   WHERE event_id = ? AND status = 'pending' AND attempts = 0""",
+                ((rule, event_id) for event_id, rule in pairs),
+            )
 
     def pending_event_resources(
         self,
         max_attempts: int,
         limit: int = 100,
+        *,
+        scanning: Sequence[tuple[str, str]] = (),
     ) -> list[tuple[str, int]]:
         """按最早事件顺序返回存在待处理工作的变更请求。"""
 
+        # 在分页前排除仍在写入的自动批次，避免慢仓的前 100 个 PR 挡住已扫完的仓库。
+        exclusion = ""
+        parameters: list[Any] = [max_attempts]
+        if scanning:
+            pairs = ", ".join("(?, ?)" for _ in scanning)
+            exclusion = f"""
+                AND (json_extract(payload, '$.origin') = 'manual'
+                     OR (repository_id, COALESCE(json_extract(payload, '$.batch_id'), ''))
+                        NOT IN (VALUES {pairs}))
+            """
+            for pair in scanning:
+                parameters.extend(pair)
         with self.connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT repository_id, number, MIN(created_at) AS first_created_at
                 FROM event_inbox
-                WHERE status = 'pending'
-                   OR (status = 'failed' AND attempts < ? AND retryable = 1)
+                WHERE (status = 'pending'
+                   OR (status = 'failed' AND attempts < ? AND retryable = 1))
+                {exclusion}
                 GROUP BY repository_id, number
                 ORDER BY first_created_at ASC, repository_id ASC, number ASC
                 LIMIT ?
                 """,
-                (max_attempts, limit),
+                (*parameters, limit),
             ).fetchall()
         return [(str(row["repository_id"]), int(row["number"])) for row in rows]
 
@@ -1644,50 +1841,102 @@ class StateStore:
         return tuple(event_id for event_id in ids if event_id in matched_ids)
 
     def claim_event(self, event_id: str, max_attempts: int) -> bool:
-        """原子领取一个事件，并限制总尝试次数。"""
+        """单事件领取沿用批次的原子检查。"""
 
-        now = time.time()
+        return bool(self.claim_event_batch([event_id], max_attempts))
+
+    def claim_event_batch(
+        self, event_ids: Sequence[str], max_attempts: int, *, expected_tip: str | None = None,
+    ) -> dict[str, set[str]] | None:
+        """在同一事务复查队尾并领取批次。None 表示已有新事件，须先重新去重。"""
+
+        if not event_ids:
+            return {}
+        placeholders = ",".join("?" for _ in event_ids)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT status, attempts, retryable FROM event_inbox WHERE event_id = ?",
-                (event_id,),
-            ).fetchone()
-            if (
-                row is None
-                or row["status"] not in {"pending", "failed"}
-                or (row["status"] == "failed" and not row["retryable"])
-                or row["attempts"] >= max_attempts
-            ):
-                connection.rollback()
-                return False
-            connection.execute(
-                """
-                UPDATE event_inbox
-                SET status = 'processing', attempts = attempts + 1,
-                    error = NULL, queue_reason = NULL, unmatched_reason = NULL,
-                    error_code = NULL, retryable = 1,
-                    updated_at = ?
-                WHERE event_id = ?
-                """,
-                (now, event_id),
+            if expected_tip is not None and self._inbox_tip(connection) != expected_tip:
+                return None
+            rows = connection.execute(
+                f"""SELECT e.event_id, s.rule_name FROM event_inbox e
+                    LEFT JOIN event_rule_suppressions s ON s.event_id = e.event_id
+                    WHERE e.event_id IN ({placeholders}) AND e.attempts < ?
+                      AND (e.status = 'pending' OR (e.status = 'failed' AND e.retryable = 1))""",
+                (*event_ids, max_attempts),
+            ).fetchall()
+            claimed: dict[str, set[str]] = {}
+            for row in rows:
+                suppressed = claimed.setdefault(row["event_id"], set())
+                if row["rule_name"] is not None:
+                    suppressed.add(row["rule_name"])
+            now = time.time()
+            connection.executemany(
+                """UPDATE event_inbox SET status = 'processing', attempts = attempts + 1,
+                   error = NULL, queue_reason = NULL, unmatched_reason = NULL,
+                   error_code = NULL, retryable = 1, updated_at = ? WHERE event_id = ?""",
+                ((now, event_id) for event_id in claimed),
             )
-            connection.commit()
-        return True
+        return claimed
+
+    def _recheck_after_ci(
+        self,
+        connection: sqlite3.Connection,
+        checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]],
+        *, queued_key: str | None = None,
+    ) -> set[tuple[str, str]]:
+        """在登记调度的写事务内按规则复查，已登记的运行及其重试不受影响。"""
+
+        skipped: set[tuple[str, str]] = set()
+        for event_id in dict.fromkeys(key[0] for key in checks):
+            dispatched = {
+                row["rule_name"] for row in connection.execute(
+                    """SELECT rule_name FROM event_agent_dispatches WHERE event_id = ?
+                       AND idempotency_key IS NOT ?""", (event_id, queued_key),
+                )
+            }
+            remaining = {
+                name: matches for (source, name), matches in checks.items()
+                if source == event_id and name not in dispatched
+            }
+            if not remaining:
+                continue
+            for row in reversed(self._pending_scan_rows(connection, after_event=event_id)):
+                candidate = ChangeEvent.model_validate_json(row["payload"])
+                suppressed = json.loads(row["suppressed"])
+                for name in tuple(remaining):
+                    if name in suppressed or not remaining[name](candidate):
+                        continue
+                    connection.execute(
+                        """INSERT INTO event_rule_suppressions (event_id, rule_name, post_ci_replacement)
+                           VALUES (?, ?, ?)""",
+                        (event_id, name, candidate.id),
+                    )
+                    skipped.add((event_id, name))
+                    del remaining[name]
+                if not remaining:
+                    break
+        return skipped
 
     def record_event_dispatches(
         self,
         event_ids: Iterable[str],
         dispatches: Iterable[tuple[str, str, str, str]],
-    ) -> None:
-        """记录事件到 Agent 调度的关系，并区分未触发与已触发事件。"""
+        *,
+        post_ci_checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]] | None = None,
+    ) -> set[tuple[str, str]]:
+        """原子记录调度关系，返回 CI 通过后被更新事件替代的事件与规则。"""
 
         ids = tuple(dict.fromkeys(event_ids))
         items = tuple(dispatches)
-        matched_ids = {event_id for event_id, *_ in items}
         now = time.time()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            skipped = self._recheck_after_ci(connection, post_ci_checks) if post_ci_checks else set()
+            if skipped:
+                items = tuple(item for item in items if (item[0], item[2]) not in skipped)
+                # 已通过 CI 的事件由编排器正常结算，不覆盖其他直接触发的规则状态。
+                ids = tuple(dict.fromkeys(item[0] for item in items))
+            matched_ids = {event_id for event_id, *_ in items}
             connection.executemany(
                 """
                 INSERT OR IGNORE INTO event_agent_dispatches (
@@ -1711,6 +1960,7 @@ class StateStore:
                     ),
                 )
             connection.commit()
+        return skipped
 
     def finish_event(
         self,
@@ -1811,16 +2061,54 @@ class StateStore:
             )
             return cursor.rowcount == 1
 
-    def link_preflight_diagnosis_run(self, run_id: str, agent_run_id: str) -> None:
+    def retry_preflight_diagnosis(
+        self, run_id: str, agent_name: str, *, expected_attempt: int, ci_attempt: int,
+    ) -> int:
+        """仅领取用户看到的失败轮次，防止并发点击或旧页面重放。"""
+
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT d.attempt, d.status, p.output FROM preflight_diagnoses d
+                   JOIN preflight_runs p ON p.run_id = d.preflight_run_id
+                   WHERE p.run_id = ? AND p.trigger_source = 'event' AND p.attempts = ?
+                     AND p.status IN ('failure', 'timed_out', 'error')""",
+                (run_id, ci_attempt),
+            ).fetchone()
+            if not row or row["attempt"] != expected_attempt or row["status"] not in {"failed", "timed_out", "cancelled"}:
+                raise ValueError("诊断状态已变化，只有失败、超时或取消的诊断可以重试")
+            # 与 iter_preflight_output 一致，历史记录没有分块时可使用保留的终态输出。
+            if not (row["output"] or "").strip() and not connection.execute(
+                """SELECT 1 FROM preflight_logs WHERE run_id = ? AND event_type = 'output'
+                   AND length(trim(payload)) > 0 LIMIT 1""", (run_id,),
+            ).fetchone():
+                raise ValueError("没有可用的本地 CI 日志，无法重新诊断")
+            connection.execute(
+                """INSERT INTO preflight_diagnosis_history
+                   (preflight_run_id, attempt, agent_name, status, agent_run_id, error, comment_error, created_at, finished_at)
+                   SELECT preflight_run_id, attempt, agent_name, status, agent_run_id, error, comment_error, created_at, finished_at
+                   FROM preflight_diagnoses WHERE preflight_run_id = ?""", (run_id,),
+            )
+            connection.execute(
+                """UPDATE preflight_diagnoses SET attempt = attempt + 1, agent_name = ?, status = 'queued',
+                   agent_run_id = NULL, report = '', error = NULL, comment_error = NULL, created_at = ?, finished_at = NULL
+                   WHERE preflight_run_id = ?""", (agent_name, time.time(), run_id),
+            )
+        return expected_attempt + 1
+
+    def link_preflight_diagnosis_run(self, run_id: str, agent_run_id: str, *, attempt: int = 1) -> None:
         """关联正常 Agent 审计记录，UI 复用运行日志与取消入口。"""
 
         with self.connect() as connection:
             connection.execute(
-                "UPDATE preflight_diagnoses SET status = 'running', agent_run_id = ? WHERE preflight_run_id = ? AND status = 'queued'",
-                (agent_run_id, run_id),
+                """UPDATE preflight_diagnoses SET status = 'running', agent_run_id = ?
+                   WHERE preflight_run_id = ? AND attempt = ? AND status = 'queued'""",
+                (agent_run_id, run_id, attempt),
             )
 
-    def finish_preflight_diagnosis(self, run_id: str, *, status: str, report: str = "", error: str | None = None) -> None:
+    def finish_preflight_diagnosis(
+        self, run_id: str, *, status: str, report: str = "", error: str | None = None, attempt: int = 1,
+    ) -> None:
         """诊断终态与 CI 结果分开保存，中断恢复后的迟到结果不再覆盖。"""
 
         if status not in {"completed", "failed", "timed_out", "cancelled"}:
@@ -1828,8 +2116,8 @@ class StateStore:
         with self.connect() as connection:
             connection.execute(
                 """UPDATE preflight_diagnoses SET status = ?, report = ?, error = ?, finished_at = ?
-                   WHERE preflight_run_id = ? AND status IN ('queued', 'running')""",
-                (status, report, error, time.time(), run_id),
+                   WHERE preflight_run_id = ? AND attempt = ? AND status IN ('queued', 'running')""",
+                (status, report, error, time.time(), run_id, attempt),
             )
 
     def get_preflight_diagnosis(self, run_id: str) -> dict[str, Any] | None:
@@ -1839,11 +2127,14 @@ class StateStore:
             row = connection.execute("SELECT * FROM preflight_diagnoses WHERE preflight_run_id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
-    def set_preflight_diagnosis_comment_error(self, run_id: str, error: str | None) -> None:
+    def set_preflight_diagnosis_comment_error(self, run_id: str, error: str | None, *, attempt: int | None = None) -> None:
         """评论同步失败仍保留本地完整报告。"""
 
         with self.connect() as connection:
-            connection.execute("UPDATE preflight_diagnoses SET comment_error = ? WHERE preflight_run_id = ?", (error, run_id))
+            connection.execute(
+                """UPDATE preflight_diagnoses SET comment_error = ?
+                   WHERE preflight_run_id = ? AND (? IS NULL OR attempt = ?)""", (error, run_id, attempt, attempt),
+            )
 
     def latest_preflight_run_id(self, repository_id: str, number: int) -> str | None:
         """报告写回只针对同一 MR/PR 最新的真实 CI，兼容同 SHA 重跑。"""
@@ -1855,25 +2146,36 @@ class StateStore:
             ).fetchone()
         return str(row["run_id"]) if row else None
 
-    def enqueue_preflight_log_delivery(self, run_id: str, *, refresh: bool = False) -> None:
+    def enqueue_preflight_log_delivery(
+        self, run_id: str, *, refresh: bool = False, cleanup_only: bool = False,
+    ) -> None:
         """只把已发布终态的自动 CI 放入附件队列，重复事件不能重置已完成任务。"""
 
         with self.connect() as connection:
             connection.execute(
-                """INSERT OR IGNORE INTO preflight_log_deliveries (run_id, ci_attempt)
-                SELECT run_id, attempts FROM preflight_runs WHERE run_id=?
+                """INSERT OR IGNORE INTO preflight_log_deliveries (run_id, ci_attempt, cleanup_only)
+                SELECT run_id, attempts, ? FROM preflight_runs WHERE run_id=?
                 AND trigger_source='event' AND status_published=1
                 AND status IN ('success', 'failure', 'timed_out', 'error', 'cancelled')""",
-                (run_id,),
+                (cleanup_only, run_id),
             )
             if refresh:
                 # 新诊断是新材料；运行中的旧发布不能用其终态覆盖这次刷新请求。
                 connection.execute(
-                    """UPDATE preflight_log_deliveries SET revision=revision+1,
+                    """UPDATE preflight_log_deliveries SET revision=revision+1, cleanup_only=0,
                     status='queued', attempts=0, error=NULL, next_attempt_at=0
                     WHERE run_id=? AND ci_attempt=(SELECT attempts FROM preflight_runs WHERE run_id=?)""",
                     (run_id, run_id),
                 )
+
+    def mark_preflight_cleanup_only(self, run_id: str, ci_attempt: int, revision: int) -> None:
+        """报告入口已发布。清理重试不能重复发布状态，也不能覆盖并发到达的诊断刷新。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """UPDATE preflight_log_deliveries SET cleanup_only=1
+                WHERE run_id=? AND ci_attempt=? AND revision=?""", (run_id, ci_attempt, revision),
+            )
 
     def pending_preflight_log_deliveries(self) -> list[dict[str, Any]]:
         """读取当前执行尝试的待办；running 项可在进程中断后由租约保护恢复。"""
@@ -1897,7 +2199,7 @@ class StateStore:
                 ON run.run_id=job.run_id AND run.attempts=job.ci_attempt WHERE job.run_id=?""",
                 (run_id,),
             ).fetchone()
-        return dict(row) if row else None
+        return {**dict(row), "cleanup_only": bool(row["cleanup_only"])} if row else None
 
     def update_preflight_log_delivery(
         self, run_id: str, ci_attempt: int, *, status: str, attempts: int,
@@ -1947,6 +2249,75 @@ class StateStore:
                     ELSE preflight_log_uploads.comment_body_bytes END""",
                 (run_id, ci_attempt, status, attempts, url, error, time.time(), inline_body, layout_key, comment_body_bytes),
             )
+
+    def preflight_log_artifacts(self, run_id: str, ci_attempt: int) -> dict[int, tuple[str, str]]:
+        """恢复当前执行已上传的各卷，只有摘要一致时才能复用链接。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT part, digest, url FROM preflight_log_artifacts WHERE run_id=? AND ci_attempt=?",
+                (run_id, ci_attempt),
+            )
+            return {row["part"]: (row["digest"], row["url"]) for row in rows}
+
+    def save_preflight_log_artifact(
+        self, run_id: str, ci_attempt: int, part: int, digest: str, url: str,
+    ) -> None:
+        """每卷上传成功就保存，超时或服务中断后无需重复传输。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """INSERT INTO preflight_log_artifacts (run_id, ci_attempt, part, digest, url)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, ci_attempt, part)
+                DO UPDATE SET digest=excluded.digest, url=excluded.url""",
+                (run_id, ci_attempt, part, digest, url),
+            )
+
+    def has_preflight_artifacts(self, repository_id: str, number: int, layout_key: str) -> bool:
+        """成功时按需入队。正在发送首卷的上传也要等它结束后再检查。"""
+
+        with self.connect() as connection:
+            return connection.execute(
+                """SELECT 1 FROM preflight_runs AS r
+                JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
+                WHERE r.repository_id=? AND r.number=? AND r.trigger_source='event' AND u.layout_key=?
+                AND (u.status='uploading' OR EXISTS (
+                    SELECT 1 FROM preflight_log_artifacts AS a
+                    WHERE a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
+                )) LIMIT 1""", (repository_id, number, layout_key),
+            ).fetchone() is not None
+
+    def obsolete_preflight_artifacts(self, run: dict, layout_key: str) -> list[dict[str, Any]]:
+        """只查本 PR 已登记的旧卷，保留当前失败报告的所有卷及相同入口。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT a.* FROM preflight_runs AS r
+                JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
+                JOIN preflight_log_artifacts AS a ON a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
+                WHERE r.repository_id=? AND r.number=? AND r.trigger_source='event' AND u.layout_key=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM preflight_log_artifacts AS keep
+                    WHERE keep.run_id=? AND keep.ci_attempt=? AND keep.url=a.url
+                )""",
+                (run["repository_id"], run["number"], layout_key,
+                 run["run_id"] if run["status"] != "success" else None, run["attempts"]),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def forget_preflight_artifact(self, artifact: dict[str, Any]) -> None:
+        """远端确认删除后逐卷保存进度，并撤下包含失效链接的旧目录。"""
+
+        with self.connect() as connection:
+            deleted = connection.execute(
+                """DELETE FROM preflight_log_artifacts
+                WHERE run_id=:run_id AND ci_attempt=:ci_attempt AND part=:part AND url=:url""", artifact,
+            )
+            if deleted.rowcount:
+                connection.execute(
+                    """UPDATE preflight_log_uploads SET status='obsolete', url=NULL, inline_body='', updated_at=?
+                    WHERE run_id=? AND ci_attempt=?""", (time.time(), artifact["run_id"], artifact["ci_attempt"]),
+                )
 
     def list_preflight_log_comments(self, run_id: str, ci_attempt: int) -> list[dict[str, Any]]:
         """只查当前执行尝试受管的日志评论，合并时不能删除其他评论。"""
@@ -2022,9 +2393,9 @@ class StateStore:
                     INSERT INTO preflight_runs (
                         run_id, idempotency_key, event_id, repository_id, number,
                         head_sha, source_generation, config_revision, trigger_source, phase,
-                        status, attempts, started_at
+                        status, attempts, started_at, performance
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'event', 'preparing',
-                              'running', 1, ?)
+                              'running', 1, ?, json_object('queue_only_seconds', 0))
                     """,
                     (
                         proposed_run_id,
@@ -2067,9 +2438,9 @@ class StateStore:
                     INSERT INTO preflight_runs (
                         run_id, idempotency_key, event_id, repository_id, number,
                         head_sha, source_generation, config_revision, trigger_source, phase,
-                        status, attempts, started_at
+                        status, attempts, started_at, performance
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'event', 'preparing',
-                              'running', 1, ?)
+                              'running', 1, ?, json_object('queue_only_seconds', 0))
                     """,
                     (
                         proposed_run_id,
@@ -2096,6 +2467,7 @@ class StateStore:
                     source_generation = ?, config_revision = ?,
                     trigger_source = 'event', phase = 'preparing',
                     branch = NULL, cache_path = NULL, cancel_requested = 0,
+                    performance = json_object('queue_only_seconds', 0),
                     remote_status_target = NULL, status_published = 0,
                     failed_step = NULL, exit_code = NULL, output = '', error = NULL,
                     started_at = ?, finished_at = NULL
@@ -2124,9 +2496,9 @@ class StateStore:
                 INSERT INTO preflight_runs (
                     run_id, idempotency_key, event_id, repository_id, number,
                     head_sha, config_revision, trigger_source, phase,
-                    status, attempts, started_at
+                    status, attempts, started_at, performance
                 ) VALUES (?, ?, NULL, ?, NULL, '', ?, 'manual', 'queued',
-                          'running', 1, ?)
+                          'running', 1, ?, json_object('queue_only_seconds', 0))
                 """,
                 (
                     run_id,
@@ -2236,6 +2608,36 @@ class StateStore:
             [(event_id, run_id, int(reused), linked_at, event_id, run_id) for event_id in event_ids],
         )
 
+    def review_check_summary(self, event: ChangeEvent, run_id: str) -> dict[str, list[str]]:
+        """只取本事件实际关联的同源通过记录，历史记录缺失时不根据当前配置猜测。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT p.performance FROM preflight_runs p
+                   JOIN event_preflight_links l ON l.run_id = p.run_id
+                   WHERE p.run_id = ? AND l.event_id = ? AND p.repository_id = ?
+                     AND p.number = ? AND p.head_sha = ? AND p.status = 'success'""",
+                (run_id, event.id, event.repository_id, event.number, event.current_snapshot.head_sha),
+            ).fetchone()
+        if not row or not row[0]:
+            return {}
+        try:
+            stats = json.loads(row[0])
+        except ValueError:
+            return {}
+        if not isinstance(stats, dict):
+            return {}
+        summary = {}
+        steps = stats.get("checked_steps")
+        if isinstance(steps, list):
+            summary["checked_steps"] = [name[:100] for name in steps[:16] if isinstance(name, str)]
+        # 脚本标题来自不可信输出，只作范围线索，不作为测试通过或覆盖的证据。
+        stages = stats.get("script_stages")
+        if isinstance(stages, list):
+            summary["stage_hints"] = [stage["name"][:100] for stage in stages[:16]
+                                      if isinstance(stage, dict) and isinstance(stage.get("name"), str)]
+        return {key: names for key, names in summary.items() if names}
+
     def initialize_preflight_steps(
         self,
         run_id: str,
@@ -2268,6 +2670,36 @@ class StateStore:
                 ],
             )
 
+    def update_preflight_queue(
+        self, run_id: str, attempt: int, seconds: float, started_at: float | None,
+    ) -> None:
+        """仅在整次 CI 进入或退出纯等待时写入，拒绝旧尝试和终态后的更新。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE preflight_runs
+                SET performance = json_set(COALESCE(performance, '{}'),
+                    '$.queue_only_seconds', ?, '$.queue_started_at', ?)
+                WHERE run_id = ? AND attempts = ? AND status = 'running'
+                """,
+                (seconds, started_at, run_id, attempt),
+            )
+
+    def update_preflight_peak(self, run_id: str, attempt: int, peak: int) -> None:
+        """只更新当前执行轮次的峰值，迟到的采样不能覆盖重试或终态。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE preflight_runs
+                SET performance = json_set(COALESCE(performance, '{}'), '$.peak_rss_bytes', ?)
+                WHERE run_id = ? AND attempts = ? AND status = 'running'
+                  AND COALESCE(json_extract(performance, '$.peak_rss_bytes'), 0) < ?
+                """,
+                (peak, run_id, attempt, peak),
+            )
+
     def update_preflight_step(
         self,
         run_id: str,
@@ -2277,8 +2709,10 @@ class StateStore:
         timeout_seconds: float | None = None,
         exit_code: int | None = None,
         error: str | None = None,
-    ) -> None:
-        """更新单个 CI 步骤的实时状态与最终结果。"""
+        performance: dict[str, Any] | None = None,
+        concurrency_limit: int | None = None,
+    ) -> bool:
+        """原子申请全局 CI 名额并更新步骤及耗时，容量已满时由执行器稍后重试。"""
 
         now = time.time()
         terminal = status in {
@@ -2290,6 +2724,13 @@ class StateStore:
             "skipped",
         }
         with self.connect() as connection:
+            if status == "running" and concurrency_limit is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                active = connection.execute(
+                    "SELECT COUNT(*) FROM preflight_step_runs WHERE status = 'running'"
+                ).fetchone()[0]
+                if active >= concurrency_limit:
+                    return False
             connection.execute(
                 """
                 UPDATE preflight_step_runs
@@ -2317,6 +2758,18 @@ class StateStore:
                 ),
             )
 
+            if performance:
+                # 并行分支的准入快照可能过期，峰值和纯排队进度由各自的采集逻辑维护。
+                metrics = {key: value for key, value in performance.items()
+                           if key not in {"peak_rss_bytes", "queue_only_seconds", "queue_started_at"}}
+                connection.execute(
+                    """UPDATE preflight_runs SET performance = json_patch(COALESCE(performance, '{}'), ?)
+                       WHERE run_id = ? AND status = 'running'""",
+                    (json.dumps(metrics), run_id),
+                )
+
+        return True
+
     def latest_event_preflight_key(
         self, repository_id: str, number: int, head_sha: str,
     ) -> tuple[str, str] | None:
@@ -2340,6 +2793,31 @@ class StateStore:
                 (new_key, old_key),
             )
 
+    def restore_preflight_result(self, key: str, event: ChangeEvent) -> PreflightResult | None:
+        """仅真实事件命中同一门禁键时恢复结论，并在同一事务中建立新引用。"""
+
+        with self.connect() as connection:
+            cursor = connection.execute("""
+                INSERT OR IGNORE INTO preflight_runs (
+                    run_id, idempotency_key, event_id, repository_id, number, head_sha,
+                    source_generation, config_revision, phase, status, failed_step, exit_code,
+                    started_at, finished_at, status_published, performance
+                )
+                SELECT run_id, idempotency_key, :event, repository_id, number, head_sha,
+                       source_generation, config_revision, 'finished', status, failed_step, exit_code,
+                       started_at, finished_at, status_published, '{"history_expired":true}'
+                FROM preflight_receipts
+                WHERE idempotency_key=:key AND repository_id=:repository AND number=:number AND head_sha=:head
+                  AND EXISTS (SELECT 1 FROM event_inbox WHERE event_id=:event)
+            """, {"key": key, "event": event.id, "repository": event.repository_id,
+                  "number": event.number, "head": event.current_snapshot.head_sha})
+            if cursor.rowcount:
+                run_id = connection.execute(
+                    "SELECT run_id FROM preflight_receipts WHERE idempotency_key=?", (key,),
+                ).fetchone()[0]
+                self._link_events_to_preflight(connection, (event.id,), run_id, reused=True, linked_at=time.time())
+        return self.load_preflight_result(key) if cursor.rowcount else None
+
     def load_preflight_result(self, idempotency_key: str) -> PreflightResult | None:
         """按幂等键读取当前 CI 结果。"""
 
@@ -2348,7 +2826,7 @@ class StateStore:
                 """
                 SELECT run_id, repository_id, number, head_sha, status,
                        source_generation, failed_step, exit_code, output, error,
-                       status_published, remote_status_target,
+                       status_published, remote_status_target, json_extract(performance,'$.history_expired') AS expired,
                        (SELECT payload FROM preflight_disk_waits WHERE run_id = preflight_runs.run_id) AS disk_wait
                 FROM preflight_runs WHERE idempotency_key = ?
                 """,
@@ -2366,6 +2844,7 @@ class StateStore:
             failed_step=row["failed_step"],
             exit_code=row["exit_code"],
             output=str(row["output"] or ""),
+            history_expired=bool(row["expired"]),
             error=row["error"],
             status_published=bool(row["status_published"]),
             disk_wait=json.loads(row["disk_wait"]) if row["disk_wait"] else None,
@@ -2384,7 +2863,9 @@ class StateStore:
                 (target.model_dump_json(), run_id),
             )
 
-    def finish_preflight_run(self, result: PreflightResult) -> None:
+    def finish_preflight_run(
+        self, result: PreflightResult, *, performance: dict[str, Any] | None = None,
+    ) -> None:
         """保存一次 CI 运行的终态与有界输出。"""
 
         finished_at = time.time()
@@ -2395,7 +2876,8 @@ class StateStore:
                 UPDATE preflight_runs
                 SET status = ?, failed_step = ?, exit_code = ?, output = ?,
                     error = ?, status_published = ?, phase = 'finished',
-                    finished_at = ?, remote_status_target = COALESCE(?, remote_status_target)
+                    finished_at = ?, performance = COALESCE(?, performance),
+                    remote_status_target = COALESCE(?, remote_status_target)
                 WHERE run_id = ?
                 """,
                 (
@@ -2406,6 +2888,7 @@ class StateStore:
                     result.error,
                     int(result.status_published),
                     finished_at,
+                    json.dumps(performance) if performance else None,
                     result.remote_status_target.model_dump_json() if result.remote_status_target else None,
                     result.run_id,
                 ),
@@ -2802,7 +3285,8 @@ class StateStore:
             row = connection.execute(
                 """
                 SELECT run_id, root_run_id, parent_run_id, status, attempts,
-                       cancel_source, retryable, queue_reason
+                       cancel_source, retryable, queue_reason, repository_id, started_at,
+                       workspace_path, workspace_status, workspace_reason, workspace_started_at
                 FROM agent_runs WHERE idempotency_key = ?
                 """,
                 (idempotency_key,),
@@ -2815,9 +3299,9 @@ class StateStore:
                         event_id, rule_name, agent_name, resource_key,
                         repository_id, trigger_source, trigger_context,
                         status, attempts, prompt, environment, config_revision,
-                        model_snapshot, started_at
+                        model_snapshot, started_at, queue_started_at, queue_only_seconds
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1,
-                              ?, ?, ?, ?, ?)
+                              ?, ?, ?, ?, ?, ?, 0)
                     """,
                     (
                         proposed_run_id,
@@ -2844,6 +3328,7 @@ class StateStore:
                             else None
                         ),
                         now,
+                        now,
                     ),
                 )
                 connection.commit()
@@ -2868,6 +3353,16 @@ class StateStore:
                 if service_interrupted or deferred
                 else int(row["attempts"]) + 1
             )
+            # 重试沿用运行 ID。前次独立目录可能还在等待锁，不能在排队时丢失其归属。
+            keep_workspace = (
+                row["workspace_status"] in {"active", "retained"}
+                and bool(row["workspace_path"])
+                and (repository_id is None or row["repository_id"] == repository_id)
+            )
+            # 热更新只移交尚未执行的任务，等待沿用本轮起点，真正重试则重新计时。
+            started_at = row["started_at"] if deferred else now
+            # 旧库首次重试时仍能从尚未覆盖的 started_at 取得原尝试时间。
+            workspace_start = row["workspace_started_at"] if row["workspace_started_at"] is not None else row["started_at"]
             connection.execute(
                 """
                 UPDATE agent_runs
@@ -2877,10 +3372,10 @@ class StateStore:
                     trigger_source = ?, trigger_context = ?, error = NULL,
                     error_code = NULL, retryable = 1,
                     final_message = NULL, events = NULL, usage = NULL,
-                    workspace_path = NULL, workspace_status = NULL,
-                    workspace_reason = NULL, cancel_requested = 0,
+                    workspace_path = ?, workspace_status = ?, workspace_reason = ?,
+                    workspace_started_at = ?, cancel_requested = 0,
                     cancel_source = NULL, concurrency_acquired = 0,
-                    queue_reason = NULL,
+                    queue_reason = NULL, queue_started_at = ?, queue_only_seconds = 0,
                     started_at = ?, finished_at = NULL
                 WHERE run_id = ?
                 """,
@@ -2901,10 +3396,17 @@ class StateStore:
                         if trigger_context is not None
                         else None
                     ),
-                    now,
+                    row["workspace_path"] if keep_workspace else None,
+                    "retained" if keep_workspace else None,
+                    row["workspace_reason"] if keep_workspace else None,
+                    workspace_start if keep_workspace else None,
+                    started_at,
+                    started_at,
                     row["run_id"],
                 ),
             )
+            if deferred:
+                self._queue_marker(connection, row["run_id"], None)
             connection.commit()
             return RunReservation(
                 row["run_id"],
@@ -2958,6 +3460,54 @@ class StateStore:
                 (json.dumps(context, ensure_ascii=False), run_id),
             )
 
+    @staticmethod
+    def _queue_marker(connection: sqlite3.Connection, run_id: str, reason: str | None) -> None:
+        """只在等待原因变化时追加时间点，和准入事务一同提交，不保存锁键或平台正文。"""
+
+        connection.execute(
+            """INSERT INTO run_logs(run_id, created_at, stream, event_type, payload)
+               VALUES (?, ?, 'system', 'run.queue', json_object('reason', ?))""",
+            (run_id, time.time(), reason),
+        )
+
+    @staticmethod
+    def _queue_priority_wait(
+        connection: sqlite3.Connection, run: sqlite3.Row, *, last_slot: bool,
+    ) -> str | None:
+        """同一审核队列里优先处理源提交。锁冲突、交接、手动触发和诊断均不参与竞争。"""
+
+        if not run["event_id"] or run["trigger_context"] or run["attempts"] != 1:
+            return None
+        current = connection.execute(
+            """SELECT event_type FROM event_inbox WHERE event_id = ?
+               AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'""", (run["event_id"],),
+        ).fetchone()
+        if not current:
+            return None
+        target = current[0] == TARGET_COMMITS_CHANGED_EVENT
+        cutoff = time.time() - TARGET_PRIORITY_AGE_SECONDS
+        if (target and run["started_at"] <= cutoff) or (not target and current[0] not in SOURCE_REVIEW_EVENTS):
+            return None
+        # 已被资源锁挡住的任务不能让可运行的另一条任务空等。老目标任务恢复优先权时
+        # 使用同一个时间分界，避免与源提交互相让行。
+        candidates = connection.execute(
+            """SELECT e.event_type, a.started_at FROM agent_runs a
+               JOIN event_inbox e ON e.event_id = a.event_id
+               WHERE a.status='queued' AND a.parent_run_id IS NULL AND a.agent_name = ?
+                 AND a.run_id <> ? AND a.concurrency_acquired = 0 AND a.cancel_requested = 0
+                 AND (? OR a.repository_id = ?)
+                 AND a.attempts = 1 AND a.trigger_context IS NULL
+                 AND COALESCE(a.queue_reason, '') NOT IN ('repository_lock', 'resource_lock', 'backend_update')
+                 AND COALESCE(json_extract(e.payload, '$.origin'), 'scanner') = 'scanner'""",
+            (run["agent_name"], run["run_id"], last_slot, run["repository_id"]),
+        )
+        for kind, started in candidates:
+            if target and kind in SOURCE_REVIEW_EVENTS:
+                return "source_priority"
+            if not target and kind == TARGET_COMMITS_CHANGED_EVENT and started <= cutoff and started < run["started_at"]:
+                return "aged_priority"
+        return None
+
     def try_acquire_agent_run_capacity(
         self,
         run_id: str,
@@ -2966,15 +3516,17 @@ class StateStore:
         runtime_limit: int,
         agent_limit: int | None,
         acquire_global: bool,
+        lock_groups: Sequence[tuple[str, list[str], str, int]] = (),
+        queue_check: Callable[[ChangeEvent], bool] | None = None,
     ) -> tuple[bool, str | None]:
-        """原子申请根任务总额度和同名 Agent 额度。"""
+        """同一事务申请额度和全部租约，未获准的任务不会占用其中任何一项。"""
 
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT agent_name, status, cancel_requested,
-                       concurrency_acquired
+                SELECT run_id, agent_name, status, cancel_requested, queue_reason,
+                       concurrency_acquired, started_at, event_id, trigger_context, attempts, repository_id
                 FROM agent_runs WHERE run_id = ?
                 """,
                 (run_id,),
@@ -2991,6 +3543,7 @@ class StateStore:
                 return True, None
 
             reason: str | None = None
+            last_slot = False
             if acquire_global:
                 global_count = connection.execute(
                     """
@@ -3001,6 +3554,7 @@ class StateStore:
                     """
                 ).fetchone()
                 active_roots = int(global_count["count"])
+                last_slot = active_roots + 1 >= min(global_limit, runtime_limit)
                 if active_roots >= global_limit:
                     reason = "global_concurrency"
                 elif active_roots >= runtime_limit:
@@ -3017,8 +3571,26 @@ class StateStore:
                 ).fetchone()
                 if int(agent_count["count"]) >= agent_limit:
                     reason = "agent_concurrency"
+                last_slot = last_slot or int(agent_count["count"]) + 1 >= agent_limit
 
+            if reason is None and acquire_global:
+                reason = self._queue_priority_wait(connection, row, last_slot=last_slot)
+            if reason is None and lock_groups:
+                connection.execute("SAVEPOINT admission")
+                for blocked, keys, owner, ttl in lock_groups:
+                    if keys and not self._take_locks(connection, keys, owner, ttl):
+                        connection.execute("ROLLBACK TO admission")
+                        reason = blocked
+                        break
+                connection.execute("RELEASE admission")
             if reason is not None:
+                # 队列满时也能交还过时任务，让同一 PR 后续事件及时进入 CI。
+                if queue_check and self._supersede_queued_agent(connection, run_id, queue_check):
+                    return False, "cross_scan_deduplicated"
+                if reason == row["queue_reason"]:
+                    connection.rollback()
+                    return False, reason
+                self._queue_marker(connection, run_id, reason)
                 connection.execute(
                     """
                     UPDATE agent_runs SET queue_reason = ?
@@ -3029,6 +3601,8 @@ class StateStore:
                 connection.commit()
                 return False, reason
 
+            if row["queue_reason"]:
+                self._queue_marker(connection, run_id, None)
             cursor = connection.execute(
                 """
                 UPDATE agent_runs
@@ -3038,6 +3612,9 @@ class StateStore:
                 """,
                 (run_id,),
             )
+            if not cursor.rowcount:
+                connection.rollback()
+                return False, None
             connection.commit()
         return cursor.rowcount == 1, None
 
@@ -3050,6 +3627,8 @@ class StateStore:
                    WHERE run_id = ? AND parent_run_id IS NULL AND status = 'queued'
                      AND cancel_requested = 0""", (run_id,),
             )
+            if cursor.rowcount:
+                self._queue_marker(connection, run_id, "backend_update")
             return cursor.rowcount == 1
 
     def deferred_schedules(self) -> list[dict[str, str]]:
@@ -3099,34 +3678,78 @@ class StateStore:
             ).fetchone()
         return None if row is None else str(row["status"])
 
+    def _supersede_queued_agent(
+        self, connection: sqlite3.Connection, run_id: str, check: Callable[[ChangeEvent], bool],
+    ) -> bool:
+        """只允许尚未准备的首轮扫描任务让位，保留排队审计和所属事件的 CI。"""
+
+        run = connection.execute(
+            """SELECT a.event_id, a.rule_name, a.idempotency_key FROM agent_runs a
+               JOIN event_inbox e ON e.event_id = a.event_id
+               JOIN event_agent_dispatches d ON d.event_id = e.event_id AND d.idempotency_key = a.idempotency_key
+               WHERE a.run_id = ? AND a.status = 'queued' AND a.cancel_requested = 0
+                 AND a.parent_run_id IS NULL AND a.attempts = 1 AND a.trigger_context IS NULL
+                 AND a.workspace_path IS NULL AND e.attempts = 1 AND e.status = 'triggered'
+                 AND COALESCE(json_extract(e.payload, '$.origin'), 'scanner') = 'scanner'""", (run_id,),
+        ).fetchone()
+        if not run:
+            return False
+        # 只忽略本条未启动的登记，若同一规则还登记了其他 Agent，保持整组原有语义。
+        if not self._recheck_after_ci(
+            connection, {(run["event_id"], run["rule_name"]): check}, queued_key=run["idempotency_key"],
+        ):
+            return False
+        now = time.time()
+        connection.execute(
+            """UPDATE agent_runs SET status='cancelled', error_code='cross_scan_deduplicated',
+                      error='排队期间已有更新事件，跨轮去重，未启动 Agent', retryable=0,
+                      concurrency_acquired=0, queue_reason=NULL, finished_at=?,
+                      queue_only_seconds=MAX(0, ? - started_at), queue_started_at=NULL,
+                      workspace_status='not-created' WHERE run_id=?""", (now, now, run_id),
+        )
+        # 事件只统计真正启动的调用。原排队记录仍通过 agent_runs.event_id 关联及回收。
+        connection.execute(
+            "DELETE FROM event_agent_dispatches WHERE event_id=? AND idempotency_key=?",
+            (run["event_id"], run["idempotency_key"]),
+        )
+        return True
+
+    def _start_agent_phase(
+        self, run_id: str, phase: str, *, queue_check: Callable[[ChangeEvent], bool] | None = None,
+    ) -> bool | None:
+        """首次进入准备或直接运行时结清等待，后续阶段转换保留原值。"""
+
+        with self.connect() as connection:
+            if queue_check:
+                # 复查与 queued → preparing 在同一写事务中完成，排除新事件恰好插入的竞态。
+                connection.execute("BEGIN IMMEDIATE")
+                if self._supersede_queued_agent(connection, run_id, queue_check):
+                    return None
+            cursor = connection.execute(
+                """
+                UPDATE agent_runs
+                SET status = ?, queue_reason = NULL,
+                    queue_only_seconds = CASE WHEN queue_started_at IS NOT NULL
+                        THEN MAX(0, ? - queue_started_at) ELSE queue_only_seconds END,
+                    queue_started_at = NULL
+                WHERE run_id = ? AND cancel_requested = 0
+                  AND (status = 'queued' OR (status = 'preparing' AND ? = 'running'))
+                """,
+                (phase, time.time(), run_id, phase),
+            )
+        return cursor.rowcount == 1
+
     def mark_agent_run_running(self, run_id: str) -> bool:
-        """在 Codex CLI 即将启动时把 Agent 从排队切换为执行中。"""
+        """模型即将启动时将 Agent 切换为执行中。"""
 
-        with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                UPDATE agent_runs
-                SET status = 'running', queue_reason = NULL
-                WHERE run_id = ? AND status IN ('queued', 'preparing')
-                    AND cancel_requested = 0
-                """,
-                (run_id,),
-            )
-        return cursor.rowcount == 1
+        return bool(self._start_agent_phase(run_id, "running"))
 
-    def mark_agent_run_preparing(self, run_id: str) -> bool:
-        """取得仓库管理锁后把 Agent 从排队切换为准备工作区。"""
+    def mark_agent_run_preparing(
+        self, run_id: str, *, queue_check: Callable[[ChangeEvent], bool] | None = None,
+    ) -> bool | None:
+        """取得名额和资源锁后准备环境。False 表示已取消，None 表示被更新扫描替代。"""
 
-        with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                UPDATE agent_runs
-                SET status = 'preparing', queue_reason = NULL
-                WHERE run_id = ? AND status = 'queued' AND cancel_requested = 0
-                """,
-                (run_id,),
-            )
-        return cursor.rowcount == 1
+        return self._start_agent_phase(run_id, "preparing", queue_check=queue_check)
 
     def agent_run_cancel_requested(self, run_id: str) -> bool:
         """返回某次运行是否已收到持久化取消请求。"""
@@ -3357,17 +3980,31 @@ class StateStore:
         status: str,
         reason: str | None = None,
     ) -> None:
-        """保存本次运行的实际工作区与清理状态。"""
+        """保存本轮实际工作区，前置检查失败时不得覆盖前次待回收的自有目录。"""
 
         with self.connect() as connection:
             connection.execute(
                 """
                 UPDATE agent_runs
-                SET workspace_path = ?, workspace_status = ?, workspace_reason = ?
+                SET workspace_path = ?, workspace_status = ?, workspace_reason = ?,
+                    workspace_started_at = CASE WHEN ? IN ('active', 'retained') THEN started_at END
                 WHERE run_id = ?
+                  AND (? != 'not-created' OR COALESCE(workspace_path, '') = ''
+                       OR COALESCE(workspace_status, '') NOT IN ('active', 'retained'))
                 """,
-                (path, status, reason, run_id),
+                (path, status, reason, status, run_id, status),
             )
+
+    @staticmethod
+    def _ensure_workspace_indexes(connection: sqlite3.Connection) -> None:
+        """避免批量清理逐目录扫描包含原始事件和 Prompt 的运行大表。"""
+
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_agent_workspace_path ON agent_runs(workspace_path)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_agent_workspace_status ON agent_runs(workspace_status)")
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_agent_workspace_users ON agent_runs(status)
+            WHERE status IN ('queued', 'preparing', 'running')
+        """)
 
     def workspace_cleanup_record(self, run_id: str) -> dict[str, Any] | None:
         """仅返回清理归属核验需要的元数据，不读取 Prompt 或凭据。"""
@@ -3375,7 +4012,8 @@ class StateStore:
         with self.connect() as connection:
             row = connection.execute(
                 "SELECT run_id, root_run_id, repository_id, status, workspace_path, "
-                "workspace_status, started_at, finished_at FROM agent_runs WHERE run_id = ?",
+                "workspace_status, workspace_reason, workspace_started_at, started_at, finished_at "
+                "FROM agent_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -3389,6 +4027,43 @@ class StateStore:
                 "WHERE status IN ('queued', 'preparing', 'running')",
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def pending_workspace_retries(self) -> list[dict[str, Any]]:
+        """只取已结束且等待回收的自有工作区，保留其他异常现场。"""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT run_id, repository_id FROM agent_runs WHERE workspace_status='retained' "
+                "AND workspace_reason=? AND status IN ('completed','failed','cancelled','timed_out') "
+                "AND finished_at IS NOT NULL AND repository_id IS NOT NULL ORDER BY finished_at",
+                (TERMINAL_WORKSPACE_PENDING,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def expired_preflight_checkout(self, repository_id: str, head: str, cutoff: float) -> bool:
+        """确认有对应的旧 CI 记录，并保护同仓库尚未结束的门禁及预热任务。"""
+
+        with self.connect() as connection:
+            return bool(connection.execute(
+                "SELECT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=?1 AND head_sha=?2 "
+                "AND status IN ('success','failure','error','timed_out','cancelled') AND finished_at < ?3 "
+                "UNION ALL SELECT 1 FROM preflight_checkout_history "
+                "WHERE repository_id=?1 AND head_sha=?2 AND finished_at < ?3) "
+                "AND NOT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=?1 "
+                "AND (status='running' OR finished_at IS NULL))",
+                (repository_id, head, cutoff),
+            ).fetchone()[0])
+
+    def trim_expired_event_copies(self, older_than: float) -> int:
+        """分批释放已结束 Agent 的过期消息副本。"""
+
+        with self.connect() as connection:
+            count = run_retention.trim_expired_copies(connection, older_than, ci=False)
+        # 对已支持增量回收的库限制单批耗时，大库的剩余空页供后续写入复用。
+        with self.connect() as connection:
+            if connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+                connection.execute("PRAGMA incremental_vacuum(256)").fetchall()
+        return count
 
     def run_workspace_cleanup_records(self, root_run_id: str) -> list[dict[str, Any]]:
         """只读取任务树自有工作区元数据，不加载 Prompt、环境或日志。"""
@@ -3472,6 +4147,35 @@ class StateStore:
             ).fetchone()
         return int(row["count"])
 
+    @staticmethod
+    def _take_locks(connection: sqlite3.Connection, keys: list[str], owner: str, ttl_seconds: int) -> bool:
+        """由外层写事务决定提交或回滚，保证额度与可重入租约不可分割。"""
+
+        now = time.time()
+        expires_at = now + ttl_seconds
+        connection.execute("DELETE FROM resource_locks WHERE expires_at <= ?", (now,))
+        for key in keys:
+            row = connection.execute(
+                "SELECT owner FROM resource_locks WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+            if row is not None and row["owner"] != owner:
+                return False
+        for key in keys:
+            connection.execute(
+                """
+                INSERT INTO resource_locks (
+                    resource_key, owner, hold_count, expires_at, updated_at
+                ) VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(resource_key) DO UPDATE SET
+                    hold_count = hold_count + 1,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at
+                """,
+                (key, owner, expires_at, now),
+            )
+        return True
+
     def acquire_locks(
         self,
         resource_keys: Iterable[str],
@@ -3483,32 +4187,11 @@ class StateStore:
         keys = sorted(set(resource_keys))
         if not keys:
             return True
-        now = time.time()
-        expires_at = now + ttl_seconds
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("DELETE FROM resource_locks WHERE expires_at <= ?", (now,))
-            for key in keys:
-                row = connection.execute(
-                    "SELECT owner FROM resource_locks WHERE resource_key = ?",
-                    (key,),
-                ).fetchone()
-                if row is not None and row["owner"] != owner:
-                    connection.rollback()
-                    return False
-            for key in keys:
-                connection.execute(
-                    """
-                    INSERT INTO resource_locks (
-                        resource_key, owner, hold_count, expires_at, updated_at
-                    ) VALUES (?, ?, 1, ?, ?)
-                    ON CONFLICT(resource_key) DO UPDATE SET
-                        hold_count = hold_count + 1,
-                        expires_at = excluded.expires_at,
-                        updated_at = excluded.updated_at
-                    """,
-                    (key, owner, expires_at, now),
-                )
+            if not self._take_locks(connection, keys, owner, ttl_seconds):
+                connection.rollback()
+                return False
             connection.commit()
         return True
 
@@ -3714,10 +4397,12 @@ class StateStore:
             ).fetchone()
             if row is None:
                 return None
+            performance = agent_performance(connection, row)
             children = connection.execute(
                 """
                 SELECT run_id, agent_name, status, started_at, finished_at,
-                       queue_reason, workspace_path, workspace_status,
+                       queue_reason, queue_only_seconds, queue_started_at,
+                       workspace_path, workspace_status,
                        workspace_reason, error, error_code, retryable
                 FROM agent_runs WHERE parent_run_id = ? ORDER BY started_at ASC
                 """,
@@ -3728,6 +4413,7 @@ class StateStore:
             if result.get(key):
                 result[key] = json.loads(result[key])
         result.pop("events", None)
+        result["performance"] = performance
         result["children"] = [dict(child) for child in children]
         # 等待记录只含阶段、期限和安全摘要，不包含凭据或平台原始输出。
         from .run_waits import RunWaits
@@ -3846,7 +4532,7 @@ class StateStore:
                        agent_runs.resource_key, agent_runs.status,
                        agent_runs.attempts, agent_runs.error,
                        agent_runs.error_code, agent_runs.retryable,
-                       agent_runs.queue_reason,
+                       agent_runs.queue_reason, agent_runs.queue_only_seconds, agent_runs.queue_started_at,
                        agent_runs.cancel_requested, agent_runs.cancel_source,
                        agent_runs.workspace_path, agent_runs.workspace_status,
                        agent_runs.workspace_reason, agent_runs.started_at,
@@ -3924,6 +4610,34 @@ class StateStore:
             "change_requests": change_requests,
         }
 
+    @staticmethod
+    def _event_list_filter(
+        status: str | Sequence[str] | None,
+        repository_id: str | None,
+        number: int | None,
+        event_id: str | None,
+    ) -> tuple[str, list[Any]]:
+        """分页和总数共用事件表条件，所有筛选值都通过参数绑定。"""
+
+        conditions: list[str] = []
+        parameters: list[Any] = []
+        statuses = [status] if isinstance(status, str) else list(status or ())
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            conditions.append(f"status IN ({placeholders})")
+            parameters.extend(statuses)
+        if repository_id:
+            conditions.append("repository_id = ?")
+            parameters.append(repository_id)
+        if number is not None:
+            conditions.append("number = ?")
+            parameters.append(number)
+        if event_id:
+            conditions.append("event_id = ?")
+            parameters.append(event_id)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where, parameters
+
     def list_events(
         self,
         limit: int | None = 50,
@@ -3952,36 +4666,37 @@ class StateStore:
         sort_expression = sort_expressions[sort_by]
         order_direction = normalized_direction.upper()
 
-        conditions: list[str] = []
-        parameters: list[Any] = []
-        statuses = [status] if isinstance(status, str) else list(status or ())
-        if statuses:
-            placeholders = ", ".join("?" for _ in statuses)
-            conditions.append(f"event_inbox.status IN ({placeholders})")
-            parameters.extend(statuses)
-        if repository_id:
-            conditions.append("event_inbox.repository_id = ?")
-            parameters.append(repository_id)
-        if number is not None:
-            conditions.append("event_inbox.number = ?")
-            parameters.append(number)
-        if event_id:
-            conditions.append("event_inbox.event_id = ?")
-            parameters.append(event_id)
-        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        limit_clause = ""
-        if limit is not None:
-            limit_clause = "LIMIT ? OFFSET ?"
-            parameters.extend((limit, max(0, offset)))
+        where, parameters = self._event_list_filter(status, repository_id, number, event_id)
+        # 精确定位沿用主键或 MR / PR 索引。宽范围筛选只扫时间索引，
+        # 防止 SQLite 选用单列状态索引后，回表解析所有命中事件的正文再排序。
+        index = "INDEXED BY idx_event_inbox_timeline"
+        if event_id or (repository_id and number is not None):
+            index = ""
+        # 内外排序保持一致，即使多个扫描事件时间相同或历史时间缺失也能稳定翻页。
+        order = f"""sort_value {order_direction} NULLS LAST,
+                    event_inbox.repository_id ASC, event_inbox.number DESC,
+                    event_inbox.created_at DESC, event_inbox.event_id DESC"""
+        parameters.extend((limit, max(0, offset)) if limit is not None else (-1, 0))
         with self.connect() as connection:
             rows = connection.execute(
                 f"""
+                WITH event_page AS (
+                    SELECT event_id, {sort_expression} AS sort_value
+                    FROM event_inbox {index}
+                    {where}
+                    ORDER BY {order}
+                    LIMIT ? OFFSET ?
+                )
                 SELECT event_inbox.event_id, event_inbox.event_type,
                        event_inbox.repository_id, event_inbox.number,
                        event_inbox.status, event_inbox.attempts,
                        event_inbox.error, event_inbox.error_code,
                        event_inbox.retryable, event_inbox.queue_reason,
                        event_inbox.unmatched_reason,
+                       (SELECT json_group_array(s.rule_name)
+                        FROM event_rule_suppressions s
+                        WHERE s.event_id = event_inbox.event_id AND s.post_ci_replacement IS NOT NULL
+                       ) AS post_ci_skipped_rules,
                        event_inbox.created_at,
                        event_inbox.updated_at,
                        json_extract(event_inbox.payload, '$.occurred_at')
@@ -4025,7 +4740,8 @@ class StateStore:
                            AS agent_timed_out_count,
                        COALESCE(dispatch_stats.agent_cancelled_count, 0)
                            AS agent_cancelled_count
-                FROM event_inbox
+                FROM event_page
+                JOIN event_inbox ON event_inbox.event_id = event_page.event_id
                 LEFT JOIN (
                     SELECT dispatch.event_id,
                            COUNT(DISTINCT dispatch.idempotency_key)
@@ -4060,6 +4776,8 @@ class StateStore:
                         ON root_run.idempotency_key = dispatch.idempotency_key
                     LEFT JOIN agent_runs AS family
                         ON family.root_run_id = root_run.run_id
+                    -- 只汇总当页事件，保留同一事件的全部根任务和子任务。
+                    WHERE dispatch.event_id IN (SELECT event_id FROM event_page)
                     GROUP BY dispatch.event_id
                 ) AS dispatch_stats
                     ON dispatch_stats.event_id = event_inbox.event_id
@@ -4073,18 +4791,16 @@ class StateStore:
                     )
                 LEFT JOIN preflight_runs AS preflight
                     ON preflight.run_id = preflight_link.run_id
-                {where}
-                ORDER BY CASE WHEN {sort_expression} IS NULL THEN 1 ELSE 0 END ASC,
-                         {sort_expression} {order_direction},
-                         event_inbox.repository_id ASC,
-                         event_inbox.number DESC,
-                         event_inbox.created_at DESC,
-                         event_inbox.event_id DESC
-                {limit_clause}
+                ORDER BY {order}
                 """,
                 parameters,
             ).fetchall()
-        return [{**dict(row), "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None} for row in rows]
+        # 列表和详情复用同一组规则，部分跳过不能掩盖其他 Agent 的真实执行状态。
+        return [{
+            **dict(row),
+            "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None,
+            "post_ci_skipped_rules": sorted(json.loads(row["post_ci_skipped_rules"])),
+        } for row in rows]
 
     def count_events(
         self,
@@ -4096,29 +4812,57 @@ class StateStore:
     ) -> int:
         """返回与事件列表筛选条件一致的记录总数。"""
 
-        conditions: list[str] = []
-        parameters: list[Any] = []
-        statuses = [status] if isinstance(status, str) else list(status or ())
-        if statuses:
-            placeholders = ", ".join("?" for _ in statuses)
-            conditions.append(f"status IN ({placeholders})")
-            parameters.extend(statuses)
-        if repository_id:
-            conditions.append("repository_id = ?")
-            parameters.append(repository_id)
-        if number is not None:
-            conditions.append("number = ?")
-            parameters.append(number)
-        if event_id:
-            conditions.append("event_id = ?")
-            parameters.append(event_id)
-        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        where, parameters = self._event_list_filter(status, repository_id, number, event_id)
         with self.connect() as connection:
             row = connection.execute(
                 f"SELECT COUNT(*) AS count FROM event_inbox {where}",
                 parameters,
             ).fetchone()
         return int(row["count"])
+
+    def _read_test_timings(
+        self, run_id: str, finished_at: float, steps: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """结束时间区分复用同一运行 ID 的不同重试，流式读取保留的脱敏输出。"""
+
+        return analyze_test_timings(self.iter_preflight_output(run_id), set(steps))
+
+    def _compare_ci_versions(self, repo: str, previous: str, current: str) -> str:
+        """两版历史均可读取时才细分变更，避免把无关配置保存当成重跑原因。"""
+
+        versions = [self.get_config_version(rev) for rev in (previous, current)]
+        return config_change_reason(repo, [v["content"] for v in versions if v])
+
+    def _preflight_reason(self, connection: sqlite3.Connection, run: sqlite3.Row) -> str:
+        """解释原始执行，与后续事件对本次结果的复用分开显示，不参与幂等判断。"""
+
+        if run["trigger_source"] == "manual":
+            return "manual"
+        if run["attempts"] > 1:
+            return "retry"
+        prior = connection.execute(
+            """
+            SELECT head_sha, source_generation, config_revision, status
+            FROM preflight_runs
+            WHERE repository_id = ? AND number = ? AND trigger_source = 'event'
+              AND started_at < ?
+            ORDER BY (head_sha = ?) DESC, started_at DESC LIMIT 1
+            """,
+            (run["repository_id"], run["number"], run["started_at"], run["head_sha"]),
+        ).fetchone()
+        if prior is None:
+            return "no_history"
+        if prior["head_sha"] != run["head_sha"]:
+            return "source_changed"
+        if prior["source_generation"] != run["source_generation"]:
+            return "source_switched"
+        if prior["config_revision"] != run["config_revision"]:
+            reason = self._config_change(run["repository_id"], prior["config_revision"], run["config_revision"])
+            if reason != "no_match":
+                return reason
+        if prior["status"] in {"cancelled", "superseded", "error"}:
+            return "previous_incomplete"
+        return "no_match"
 
     def get_event_detail(self, event_id: str) -> dict[str, Any] | None:
         """按需返回单个事件、Agent 调度和全部 CI 摘要。"""
@@ -4152,7 +4896,7 @@ class StateStore:
                        run.status AS run_status,
                        run.error AS run_error, run.error_code AS run_error_code,
                        run.retryable AS run_retryable, run.started_at,
-                       run.finished_at
+                       run.finished_at, run.queue_only_seconds, run.queue_started_at
                 FROM event_agent_dispatches AS dispatch
                 LEFT JOIN agent_runs AS run
                     ON run.idempotency_key = dispatch.idempotency_key
@@ -4171,7 +4915,7 @@ class StateStore:
                        family.error AS run_error,
                        family.error_code AS run_error_code,
                        family.retryable AS run_retryable, family.started_at,
-                       family.finished_at
+                       family.finished_at, family.queue_only_seconds, family.queue_started_at
                 FROM event_agent_dispatches AS dispatch
                 JOIN agent_runs AS root_run
                     ON root_run.idempotency_key = dispatch.idempotency_key
@@ -4182,25 +4926,43 @@ class StateStore:
                 """,
                 (event_id,),
             ).fetchall()
+            # 失败诊断不属于普通规则调度树，事件计时只需它的状态和起止时间。
             preflight_rows = connection.execute(
                 """
                 SELECT preflight.run_id, preflight.repository_id,
                        preflight.number, preflight.head_sha,
+                       preflight.source_generation, preflight.trigger_source,
                        preflight.config_revision, preflight.status,
                        preflight.attempts, preflight.failed_step,
                        preflight.exit_code,
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
-                       link.reused, link.linked_at
+                       json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
+                       json_extract(preflight.performance, '$.queue_only_seconds') AS queue_only_seconds,
+                       json_extract(preflight.performance, '$.queue_started_at') AS queue_started_at,
+                       link.reused, link.linked_at,
+                       diagnosis.status AS diagnosis_status,
+                       diagnosis.attempt AS diagnosis_attempt,
+                       diagnosis.error AS diagnosis_error,
+                       COALESCE(first_diagnosis.created_at, diagnosis.created_at) AS diagnosis_created_at,
+                       COALESCE(first_diagnosis.finished_at, diagnosis.finished_at) AS diagnosis_finished_at
                 FROM event_preflight_links AS link
                 JOIN preflight_runs AS preflight
                     ON preflight.run_id = link.run_id
+                LEFT JOIN preflight_diagnoses AS diagnosis
+                    ON diagnosis.preflight_run_id = link.run_id
+                -- 手动重新诊断只刷新状态，原事件耗时仍按首轮诊断计算。
+                LEFT JOIN preflight_diagnosis_history AS first_diagnosis
+                    ON first_diagnosis.preflight_run_id = link.run_id AND first_diagnosis.attempt = 1
                 WHERE link.event_id = ?
                 ORDER BY link.linked_at DESC, link.id DESC
                 """,
                 (event_id,),
             ).fetchall()
-        preflights = [dict(row) for row in preflight_rows]
+            preflights = [
+                {**dict(row), "reuse_reason": "reused" if row["reused"] else self._preflight_reason(connection, row)}
+                for row in preflight_rows
+            ]
         return {
             **records[0],
             "change_request_url": (
@@ -4263,7 +5025,10 @@ class StateStore:
                        preflight.failed_step, preflight.exit_code,
                        preflight.error, preflight.status_published,
                        preflight.started_at, preflight.finished_at,
-                       event.event_type,
+                       json_extract(preflight.performance, '$.peak_rss_bytes') AS peak_rss_bytes,
+                       json_extract(preflight.performance, '$.queue_only_seconds') AS queue_only_seconds,
+                       json_extract(preflight.performance, '$.queue_started_at') AS queue_started_at,
+                       COALESCE(event.event_type, receipt.event_type) AS event_type,
                        json_extract(snapshot.payload, '$.title')
                            AS change_request_title,
                        json_extract(snapshot.payload, '$.web_url')
@@ -4275,6 +5040,7 @@ class StateStore:
                 FROM preflight_runs AS preflight
                 LEFT JOIN event_inbox AS event
                     ON event.event_id = preflight.event_id
+                LEFT JOIN event_receipts AS receipt ON receipt.event_id = preflight.event_id
                 LEFT JOIN snapshots AS snapshot
                     ON snapshot.snapshot_key = (
                         preflight.repository_id || ':' || preflight.number
@@ -4294,7 +5060,9 @@ class StateStore:
             ).fetchall()
         return [{**dict(row), "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None} for row in rows]
 
-    def get_preflight_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_preflight_run(
+        self, run_id: str, *, include_history: bool = False,
+    ) -> dict[str, Any] | None:
         """按需返回单次本地 Preflight / CI 的完整结果与事件关联。"""
 
         with self.connect() as connection:
@@ -4304,7 +5072,7 @@ class StateStore:
                        preflight.repository_id, preflight.number,
                        preflight.head_sha, preflight.config_revision,
                        preflight.trigger_source, preflight.branch,
-                       preflight.phase, preflight.cache_path,
+                       preflight.phase, preflight.cache_path, preflight.performance,
                        preflight.cancel_requested,
                        preflight.status, preflight.attempts,
                        (SELECT payload FROM preflight_disk_waits WHERE run_id = preflight.run_id) AS disk_wait,
@@ -4313,7 +5081,7 @@ class StateStore:
                        preflight.source_generation, preflight.remote_status_target,
                        preflight.status_published, preflight.started_at,
                        preflight.finished_at,
-                       event.event_type,
+                       COALESCE(event.event_type, receipt.event_type) AS event_type,
                        json_extract(snapshot.payload, '$.title')
                            AS change_request_title,
                        json_extract(snapshot.payload, '$.web_url')
@@ -4321,6 +5089,7 @@ class StateStore:
                 FROM preflight_runs AS preflight
                 LEFT JOIN event_inbox AS event
                     ON event.event_id = preflight.event_id
+                LEFT JOIN event_receipts AS receipt ON receipt.event_id = preflight.event_id
                 LEFT JOIN snapshots AS snapshot
                     ON snapshot.snapshot_key = (
                         preflight.repository_id || ':' || preflight.number
@@ -4354,21 +5123,63 @@ class StateStore:
                 """,
                 (run_id,),
             ).fetchall()
+            # 只在 UI 详情请求时聚合，实时日志轮询和附件导出不额外查询历史。
+            diagnosis = connection.execute(
+                "SELECT * FROM preflight_diagnoses WHERE preflight_run_id = ?", (run_id,),
+            ).fetchone()
+            diagnosis_history = []
+            if include_history and diagnosis and diagnosis["attempt"] > 1:
+                diagnosis_history = [dict(item) for item in connection.execute(
+                    """SELECT * FROM preflight_diagnosis_history
+                       WHERE preflight_run_id = ? AND attempt < ? ORDER BY attempt DESC""",
+                    (run_id, diagnosis["attempt"]),
+                )]
+            history = {}
+            analysis: dict[str, Any] = {}
+            if include_history:
+                analysis["reuse_reason"] = self._preflight_reason(connection, row)
+            if include_history and step_rows:
+                samples = connection.execute(
+                    """
+                    WITH recent AS (
+                        SELECT run_id FROM preflight_runs
+                        WHERE repository_id = ? AND started_at < ? AND finished_at IS NOT NULL
+                        ORDER BY started_at DESC LIMIT 10
+                    )
+                    SELECT step.name, step.command, COUNT(*) AS samples,
+                           AVG(step.finished_at - step.started_at) AS average_seconds
+                    FROM recent JOIN preflight_step_runs AS step ON step.run_id = recent.run_id
+                    WHERE step.status = 'success' AND step.finished_at >= step.started_at
+                    GROUP BY step.name, step.command
+                    """,
+                    (row["repository_id"], row["started_at"]),
+                ).fetchall()
+                history = {(item["name"], item["command"]): item for item in samples}
         steps: list[dict[str, Any]] = []
         for step_row in step_rows:
             step = dict(step_row)
+            if sample := history.get((step["name"], step["command"])):
+                step.update(history_count=sample["samples"], history_average_seconds=sample["average_seconds"])
             try:
                 command = json.loads(str(step["command"]))
             except (TypeError, ValueError):
                 command = []
             step["command"] = command if isinstance(command, list) else []
             steps.append(step)
+        # 实时输出、日志下载与结果回写均不读取历史日志，终态详情才做文件级统计。
+        if include_history and row["finished_at"] is not None and row["status"] != "waiting_for_space":
+            timings = self._test_timings(run_id, row["finished_at"], tuple(step["name"] for step in steps))
+            if timings:
+                analysis["test_timings"] = timings
         return {
             **dict(row),
+            **analysis,
+            "performance": json.loads(row["performance"]) if row["performance"] else None,
             "disk_wait": json.loads(row["disk_wait"]) if row["disk_wait"] else None,
             "linked_events": [dict(event_row) for event_row in event_rows],
             "steps": steps,
-            "diagnosis": self.get_preflight_diagnosis(run_id),
+            "diagnosis": dict(diagnosis) if diagnosis else None,
+            "diagnosis_history": diagnosis_history,
             "log_upload": self.get_preflight_log_upload(run_id),
             "log_delivery": self.get_preflight_log_delivery(run_id),
             "remote_status_target": json.loads(row["remote_status_target"]) if row["remote_status_target"] else None,
@@ -4448,53 +5259,31 @@ class StateStore:
         return payload
 
     def prune_run_logs(self, older_than: float) -> int:
-        """删除超过保留期的 Agent 与 CI 实时日志。"""
+        """清理实时日志、消息副本及 CI 输出，删除条数仍按实时日志计算。"""
 
         with self.connect() as connection:
-            run_cursor = connection.execute(
-                "DELETE FROM run_logs WHERE created_at < ?",
-                (older_than,),
-            )
-            preflight_cursor = connection.execute(
-                "DELETE FROM preflight_logs WHERE created_at < ?",
-                (older_than,),
-            )
-        return run_cursor.rowcount + preflight_cursor.rowcount
+            run_retention.trim_expired_copies(connection, older_than, ci=False)
+            run_retention.trim_expired_copies(connection, older_than, ci=True)
+            return run_retention.prune_logs(connection, older_than)
 
-    def prune_terminal_target_events(
-        self,
-        older_than: float,
-        *,
-        max_attempts: int,
+    def prune_run_history(
+        self, *, ci_cutoff: float, ci_limit: int, agent_cutoff: float, agent_limit: int, max_attempts: int,
+    ) -> tuple[int, int]:
+        """回收失去最后一个事件的终态运行，并单独限制无事件的运行历史。"""
+
+        with self.connect() as connection:
+            return run_retention.prune_run_history(
+                connection, ci_cutoff=ci_cutoff, ci_limit=ci_limit, agent_cutoff=agent_cutoff,
+                agent_limit=agent_limit, max_attempts=max_attempts,
+            )
+
+    def prune_events(
+        self, *, older_than: float, unmatched_older_than: float, max_events: int, max_attempts: int,
     ) -> int:
-        """删除过期终态目标事件，活动事件及其手动批次的去重依据继续保留。"""
+        """按独立保留期和全局上限清理终态事件，保留调度与重放依据。"""
 
         with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                DELETE FROM event_inbox
-                WHERE event_type = ?
-                  AND (
-                      status IN ('completed', 'unmatched', 'cancelled')
-                      OR (status = 'failed' AND (attempts >= ? OR retryable = 0))
-                  )
-                  AND updated_at < ?
-                  AND NOT (
-                      COALESCE(json_extract(payload, '$.origin'), '') = 'manual'
-                      AND COALESCE(json_extract(payload, '$.batch_id'), '') != ''
-                      AND EXISTS (
-                          SELECT 1 FROM event_inbox AS member
-                          WHERE json_extract(member.payload, '$.origin') = 'manual'
-                            AND json_extract(member.payload, '$.batch_id') =
-                                json_extract(event_inbox.payload, '$.batch_id')
-                            AND (
-                                member.status IN ('pending', 'processing', 'triggered', 'waiting_for_space')
-                                OR (member.status = 'failed' AND member.attempts < ?
-                                    AND member.retryable = 1)
-                            )
-                      )
-                  )
-                """,
-                (TARGET_COMMITS_CHANGED_EVENT, max_attempts, older_than, max_attempts),
+            return prune_event_history(
+                connection, older_than=older_than, unmatched_older_than=unmatched_older_than,
+                max_events=max_events, max_attempts=max_attempts,
             )
-        return cursor.rowcount

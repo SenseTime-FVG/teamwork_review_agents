@@ -81,7 +81,8 @@ async def test_scan_uses_repository_tokens_and_isolates_repository_errors(
     await orchestrator.scan(summary)
 
     assert created_tokens == ["first-token", "second-token"]
-    assert scanned == [
+    # 客户端按配置顺序创建，仓库就绪顺序可不同。逐项验证凭据归属和请求次数。
+    assert sorted(scanned) == [
         ("demo", "first-token"),
         ("second", "second-token"),
     ]

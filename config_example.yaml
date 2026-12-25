@@ -16,6 +16,8 @@ database:
 # scanner:
 #   # 两次自动扫描之间的秒数；300 秒即 5 分钟，服务启动后会先立即扫描一次。
 #   interval_seconds: 300
+#   # 同时扫描的仓库数，设为 1 恢复串行扫描，不影响 CI 命令并发。
+#   max_concurrent_repositories: 2
 #   # 单个仓库每轮最多补充详情的 MR/PR 数量；后台会自动处理 API 分页。
 #   max_items_per_repository: 100
 #   # 高级参数：单次平台列表 API 的分页大小，允许 1～100；通常无需修改。
@@ -31,6 +33,10 @@ database:
 #   max_concurrent_agents: 5
 #   # 当前 Agent 调度执行额度；与全局上限取较小值。
 #   agent_concurrency_limit: 5
+#   # 共享主机按 CPU 和内存允许 1 或 2 条 CI 命令并行，不改变脚本内部的并行度。
+#   ci_shared_host: true
+#   # 可选的固定上限，设置为 1 后自动和手动 CI 命令共用一个名额。
+#   ci_step_concurrency_limit: null
 #   # 等待 MR/PR 或工作目录写锁的最长秒数。
 #   lock_timeout_seconds: 300
 #   # 写锁租约有效秒数；运行期间会自动续租。
@@ -202,8 +208,18 @@ web:
   config_poll_seconds: 2
   # 本地 Git 提交包含后端更新且 Python 源码干净时，校验通过并等待活动任务结束后重启。
   backend_auto_update: true
-  # 运行日志在 SQLite 中保留的天数。
+  # 实时日志、Agent 消息副本和 CI 输出保留天数。运行先清理时一起删除。
   log_retention_days: 30
+  # 事件按最后更新时间清理，未触发（含已去重）单独计算。
+  event_retention_days: 60
+  unmatched_event_retention_days: 30
+  # 所有仓库合计，超过上限时优先清理最旧的终态事件，保护活动任务和可重试事件。
+  event_retention_limit: 10000
+  # 有事件的运行随最后一个关联事件清理。以下设置仅用于无事件的独立运行。
+  standalone_ci_retention_days: 60
+  standalone_ci_retention_limit: 5000
+  standalone_agent_retention_days: 60
+  standalone_agent_retention_limit: 5000
   # 可选：填写“保存管理员 Token 的宿主机环境变量名”，不是 Token 本身。
   # admin_token_env: TEAMWORK_ADMIN_TOKEN
 
@@ -319,13 +335,19 @@ web:
 #       enabled: true
 #       # 同一仓库的全部分支和 MR / PR 共享常用依赖下载缓存；工作区仍逐次隔离。
 #       cache_enabled: true
+#       # 可选，填写脚本自行安装的工具目录及版本输入文件，保持为空则不归档。
+#       runtime_cache_paths: []
+#       runtime_cache_inputs: []
+#       # 源分支提交变化时默认停止旧版自动 CI。目标分支变化和重复扫描不会取消。
+#       cancel_superseded: true
 #       # 自动 MR / PR CI 失败时创建或更新同一条评论；后续通过后删除。
 #       # 成功结果和手动仓库 CI 不发布评论。
 #       publish_failure_comment: false
 #       # 仅运行可信内部 PR；环境会过滤，但这不是容器或系统级安全沙箱。
 #       # 应同时将此名称配置为 GitHub Ruleset 的 required status check。
 #       status_context: teamwork/local-ci
-#       # 全部步骤共享的总超时和最大持久化日志字节数。
+#       # 准备、缓存和正式检查共享执行超时。仅等待全局名额时暂停，有命令执行时继续计时。
+#       # max_output_bytes 控制最大持久化日志字节数。
 #       timeout_seconds: 1800
 #       max_output_bytes: 1000000
 #       # command 是参数数组，不经过 shell；按顺序执行，首个失败即停止。
@@ -549,11 +571,12 @@ rules:
       - general-reviewer
     # 留空表示不限制仓库，也不附加快照字段条件。
     conditions: {}
-    # 同轮同一 MR / PR 的多个匹配事件只保留最新事件触发。
-    deduplicate_per_scan: true
-    # 同轮同一仓库源分支的多个匹配事件只保留最新事件触发。
+    # 三项独立选择 false（关闭）、true（单轮）、across_scans（跨轮合并排队事件）。
+    # 审核按 MR / PR 跨轮去重。CI 通过后有更新的匹配事件时，跳过本轮审核。
+    deduplicate_per_scan: across_scans
+    # 同一仓库内按源分支合并，可能覆盖不同 MR / PR。
     deduplicate_source_branch_per_scan: false
-    # 同轮同一仓库目标分支的多个匹配事件只保留最新事件触发。
+    # 同一仓库内按目标分支合并，可能覆盖不同 MR / PR。
     deduplicate_target_branch_per_scan: false
     # 仓库已启用本地 CI 且 PR 仍打开时先执行门禁；仓库未配置时直接运行 Agent。
     run_preflight: true
@@ -568,7 +591,8 @@ rules:
     conditions: {}
     deduplicate_per_scan: false
     deduplicate_source_branch_per_scan: false
-    deduplicate_target_branch_per_scan: true
+    # 同一目标分支多次合并时，只为最新的排队事件更新依赖和文档。
+    deduplicate_target_branch_per_scan: across_scans
     # 合并后文档更新不需要执行 PR Head 的本地 CI。
     run_preflight: false
     # sub-agent 复用入口 Agent 的 Git 工作区、分支、暂存区和未提交文件。

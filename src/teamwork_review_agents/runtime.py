@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from .config import ScheduledRuleConfig
-from .executor import RunDeferredForUpdate
+from .executor import AgentExecutor, RunDeferredForUpdate
 from .models import ScheduledRunContext
 from .curl_runtime import CurlRuntimeManager
 from .repository_migration import has_pending_repository_migration
@@ -47,6 +47,12 @@ class BackgroundRuntime:
         self._stop_event = asyncio.Event()
         self._scan_wake_event = asyncio.Event()
         self._dispatch_event = asyncio.Event()
+        # 长任务跨越多轮扫描时，扫描与调度共用一个清理入口。
+        self._event_cleanup_lock = asyncio.Lock()
+        # 日志分块数量远多于运行行数。仅在首次检查、调整期限或距上次满一小时后遍历。
+        self._last_log_cleanup: tuple[int, float] | None = None
+        # 不同配置快照共享仓库扫描进度，唤醒时仍只有一个调度循环。
+        self._scan_barriers: dict[tuple[str, str], asyncio.Event] = {}
         self._schedule_wake_event = asyncio.Event()
         self._scan_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
@@ -58,6 +64,8 @@ class BackgroundRuntime:
         self._scheduled_occurrence_tasks: set[asyncio.Task[None]] = set()
         self._schedule_deadlines: dict[str, tuple[str, float]] = {}
         self._orchestrator = self._new_orchestrator()
+        # 扫描和分发可以同时使用同一实例，扫描结束不能移除仍在执行的旧配置实例。
+        self._scanning_orchestrator: Orchestrator | None = None
         self._active_orchestrators: set[Orchestrator] = set()
         self._revision = manager.config.revision
         self.repository_migrating = False
@@ -84,6 +92,7 @@ class BackgroundRuntime:
 
         return Orchestrator(
             self.manager.config, recover_interrupted=False, update_pending=lambda: self.draining,
+            scan_barriers=self._scan_barriers, notify_events=self.dispatch_events_now,
         )
 
     def set_draining(self, value: bool) -> None:
@@ -167,6 +176,8 @@ class BackgroundRuntime:
             self._orchestrator,
             *self._active_orchestrators,
         }
+        if self._scanning_orchestrator is not None:
+            orchestrators.add(self._scanning_orchestrator)
         # 自动交接已经等到在途工作完成，不能把保留的排队运行标记为取消。
         if orchestrators and not self.update_handoff:
             await asyncio.gather(
@@ -186,6 +197,11 @@ class BackgroundRuntime:
         self._schedule_task = None
         self._log_upload_task = None
         self._scheduled_occurrence_tasks.clear()
+        # 原地 exec 不会执行临时目录析构，必须等所有工作线程结束后显式回收。
+        for orchestrator in orchestrators:
+            executor = getattr(orchestrator, "executor", None)
+            if isinstance(executor, AgentExecutor):
+                await asyncio.to_thread(executor.clear_git_caches)
 
     def _failure_message(self, exc: BaseException) -> str:
         """保留异常类型及 SQLite 诊断，剩余空间仅代表记录异常时的状态。"""
@@ -469,16 +485,24 @@ class BackgroundRuntime:
         self.last_started_at = time.time()
         try:
             self._persist_status()
+            # 调度会持续接收新任务，不能一直等到队列清空才回收历史事件。
+            if self.dispatching_events and not self._event_cleanup_lock.locked():
+                try:
+                    await self._prune_events()
+                except Exception as exc:
+                    LOGGER.warning("事件清理暂未完成，本轮继续扫描：%s", self._failure_message(exc))
             summary = CycleSummary()
             orchestrator = self._orchestrator
-            self._active_orchestrators.add(orchestrator)
+            self._scanning_orchestrator = orchestrator
             try:
                 await orchestrator.scan(summary)
             finally:
-                self._active_orchestrators.discard(orchestrator)
+                self._scanning_orchestrator = None
             self.last_summary = summary.to_dict()
-            self.last_error = "; ".join(summary.errors) if summary.errors else None
-            if not summary.errors:
+            # 仓库失败随本轮摘要展示。只有后台自身的故障才让扫描循环保持异常状态。
+            warnings = set(summary.repository_failures.values())
+            self.last_error = "; ".join(error for error in summary.errors if error not in warnings) or None
+            if not self.last_error:
                 self._clear_worker_failure("scanner")
         except Exception as exc:
             self.last_error = self._failure_message(exc)
@@ -511,6 +535,8 @@ class BackgroundRuntime:
                 await orchestrator.process_events(summary)
             finally:
                 self._active_orchestrators.discard(orchestrator)
+            # 清理也是本轮调度的一部分，防止自动更新或仓库迁移在清理中途启动。
+            await self._prune_events()
             self.last_dispatch_summary = summary.to_dict()
             self.last_dispatch_error = "; ".join(summary.errors) if summary.errors else None
         except Exception as exc:
@@ -521,15 +547,40 @@ class BackgroundRuntime:
             self.dispatching_events = False
             self.last_dispatch_finished_at = time.time()
             self._persist_status_safely()
-        cutoff = time.time() - self.manager.config.web.log_retention_days * 86400
-        await asyncio.to_thread(self.store.prune_run_logs, cutoff)
-        await asyncio.to_thread(
-            self.store.prune_terminal_target_events,
-            cutoff,
-            max_attempts=self.manager.config.runtime.event_retry_count + 1,
-        )
         if not self.last_dispatch_error:
             self._clear_worker_failure("dispatcher")
+
+    async def _prune_events(self) -> None:
+        """串行读取最新配置并清理事件，日志期限仍由调度单独处理。"""
+
+        async with self._event_cleanup_lock:
+            config = self.manager.config
+            now = time.time()
+            removed = await asyncio.to_thread(
+                self.store.prune_events,
+                older_than=now - config.web.event_retention_days * 86400,
+                unmatched_older_than=now - config.web.unmatched_event_retention_days * 86400,
+                max_events=config.web.event_retention_limit,
+                max_attempts=config.runtime.event_retry_count + 1,
+            )
+            # 即使本轮没有过期事件，也要接续处理旧数据、独立任务和已解除保护的记录。
+            ci, agents = await asyncio.to_thread(
+                self.store.prune_run_history,
+                ci_cutoff=now - config.web.standalone_ci_retention_days * 86400,
+                ci_limit=config.web.standalone_ci_retention_limit,
+                agent_cutoff=now - config.web.standalone_agent_retention_days * 86400,
+                agent_limit=config.web.standalone_agent_retention_limit,
+                max_attempts=config.runtime.event_retry_count + 1,
+            )
+            if ci or agents:
+                LOGGER.info("本轮已清理 %d 条 CI 和 %d 条 Agent 运行记录", ci, agents)
+            days = config.web.log_retention_days
+            last = self._last_log_cleanup
+            if last is None or last[0] != days or time.monotonic() - last[1] >= 3600:
+                await asyncio.to_thread(self.store.prune_run_logs, now - days * 86400)
+                self._last_log_cleanup = (days, time.monotonic())
+        if removed:
+            LOGGER.info("本轮已清理 %d 条到期或超出总数上限的终态事件", removed)
 
     async def _log_upload_loop(self) -> None:
         """附件在独立循环发布，故障由同一监督机制显示到 Dashboard。"""

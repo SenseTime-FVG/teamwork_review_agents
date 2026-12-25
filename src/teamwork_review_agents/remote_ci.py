@@ -84,13 +84,14 @@ async def _gitlab_pipeline_matches_head(provider, project: str, pipeline: dict, 
     return isinstance(parents, list) and len(parents) == 2 and str(parents[1]).lower() == sha
 
 
-async def ci_snapshot(provider, repository, number: int, sha: str) -> dict:
+async def ci_snapshot(provider, repository, number: int, sha: str, *, detail: dict | None = None) -> dict:
     """只返回数字和枚举，平台正文、检查名称及 URL 不进入调度记录。"""
 
     project = quote(repository.project, safe="/" if provider.config.kind == "github" else "")
     if provider.config.kind == "github":
         root = f"repos/{project}"
-        pr = await provider.get_json(f"{root}/pulls/{number}")
+        # 只复用同一次只读查询刚刚收到的详情，独立等待循环仍每次重新检查。
+        pr = detail if detail is not None else await provider.get_json(f"{root}/pulls/{number}")
         if not isinstance(pr, dict) or not isinstance(pr.get("head"), dict):
             raise ValueError("平台 PR 响应格式无效")
         if str(pr["head"].get("sha", "")).lower() != sha:
@@ -120,7 +121,7 @@ async def ci_snapshot(provider, repository, number: int, sha: str) -> dict:
                   else "pending")
         return {"status": status, "check_count": len(checks), "status_count": statuses["total_count"]}
     if provider.config.kind == "gitlab":
-        mr = await provider.get_json(f"projects/{project}/merge_requests/{number}")
+        mr = detail if detail is not None else await provider.get_json(f"projects/{project}/merge_requests/{number}")
         if not isinstance(mr, dict):
             raise ValueError("平台 MR 响应格式无效")
         if str(mr.get("sha", "")).lower() != sha:

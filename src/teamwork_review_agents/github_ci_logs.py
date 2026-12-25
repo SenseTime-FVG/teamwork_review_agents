@@ -1,9 +1,10 @@
-"""把完整本地 CI 日志发布为 GitHub PR 内可折叠、可恢复的分段评论。"""
+"""将 GitHub 本地 CI 的完整脱敏日志发布为 PR 内的静态 HTML 报告。"""
 
 from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import html
 import tempfile
 import uuid
@@ -12,57 +13,146 @@ from typing import BinaryIO, Iterator
 from .config import AppConfig, RepositoryConfig
 from .environment import SecretRedactor, resolve_provider_token, resolve_repository_process_environment
 from .locks import ResourceLease
-from .managed_comments import (
-    GITHUB_COMMENT_BODY_BYTES, MANAGED_COMMENT_BODY_BYTES,
-    ManagedCommentService, comment_body_byte_limit,
-)
-from .models import PreflightResult, stable_hash
+from .models import stable_hash
 from .preflight_log_uploads import export_ci_log
-from .providers.base import BaseProvider, ProviderCommentTooLong, ProviderError
+from .providers.base import BaseProvider
 from .state import StateStore
 
 
-LOG_PART_BYTES = 48 * 1024
-DIRECTORY_BYTES = 40 * 1024
-COMMENT_INTERVAL_SECONDS = 1
+# 上限包含每一卷的 HTML 外壳，控制 GitHub 预览的加载量。
+ARTIFACT_BYTES = 7 * 1024 * 1024
+DIRECTORY_BYTES = 16 * 1024
 REPORT_TIMEOUT_SECONDS = 600
+ARTIFACT_LAYOUT = "github-pr-artifacts-v1"
 
 
-class _ObsoleteReport(Exception):
-    """旧运行停止发布日志，但不作为传输失败重试。"""
+def _escaped_size(file: BinaryIO) -> int:
+    """预扫脱敏后的临时文件，按 html.escape(quote=False) 的字节增量计数。"""
 
-
-def _escaped_log_parts(file: BinaryIO, *, byte_limit: int = LOG_PART_BYTES) -> Iterator[str]:
-    """按转义后的字节数切段，不拆 Unicode 字符或 HTML 实体，不截断日志。"""
-
-    reader = codecs.getreader("utf-8")(file)
-    part: list[str] = []
+    start = file.tell()
     size = 0
-    while text := reader.read(8192):
-        for character in text:
-            escaped = html.escape(character, quote=False)
-            length = len(escaped.encode("utf-8"))
-            if size + length > byte_limit:
-                yield "".join(part)
-                part, size = [], 0
-            part.append(escaped)
-            size += length
-    if part:
-        yield "".join(part)
+    while block := file.read(64 * 1024):
+        size += len(block) + 4 * block.count(b"&") + 3 * (block.count(b"<") + block.count(b">"))
+    file.seek(start)
+    return size
 
 
-def _layout_key(diagnosis: dict | None, budget: int) -> str:
-    """排版指纹覆盖平台默认值和实际预算，旧分段与降级结果都能正确复用。"""
+def _safe_cut(data: bytearray, cut: int) -> int:
+    """切点落在 UTF-8 字符、转义实体或 CRLF 内时，退回该单元的起点。"""
 
-    return stable_hash(
-        "github-inline-log-v3", GITHUB_COMMENT_BODY_BYTES, budget,
-        diagnosis.get("status") if diagnosis else None,
-        diagnosis.get("report", "") if diagnosis else "",
+    while data[cut] & 0xC0 == 0x80:
+        cut -= 1
+    # 转义后的 & 必定是实体起点，最长的 &amp; 占五个字节。
+    amp = data.rfind(b"&", max(0, cut - 4), cut)
+    if amp >= 0 and b";" not in data[amp:cut]:
+        return amp
+    if data[cut - 1:cut + 1] == b"\r\n":
+        return cut - 1
+    return cut
+
+
+def _balanced_cut(data: bytearray, remaining: int, volumes: int, limit: int) -> int:
+    """在平均值附近选最近的行尾，不能把放不下的内容留给最后一卷。"""
+
+    target = (remaining + volumes - 1) // volumes
+    minimum = remaining - (volumes - 1) * limit
+    tolerance = min(64 * 1024, max(5, target // 20))
+    lower = max(minimum, target - tolerance)
+    upper = min(limit, target + tolerance)
+    before = data.rfind(b"\n", lower - 1, target) + 1
+    after = data.find(b"\n", target, upper) + 1
+    if before or after:
+        return before if before and (not after or target - before <= after - target) else after
+
+    # 没有合适的行尾时，按字符切开。恰好满卷时优先保障单卷上限。
+    cut = _safe_cut(data, target)
+    if cut < target:
+        # 最长实体只有五字节，同时检查前后两个边界，避免始终向下取整。
+        for end in range(target + 1, min(limit, cut + 5) + 1):
+            if _safe_cut(data, end) == end:
+                return end if cut < minimum or end - target < target - cut else cut
+    return cut
+
+
+def _escaped_log_parts(file: BinaryIO, *, byte_limit: int) -> Iterator[str]:
+    """先按单卷上限求最少卷数，再按剩余字节均分，只缓冲一卷及少量预读。"""
+
+    if byte_limit < 5:
+        raise ValueError("日志分卷空间不足")
+    remaining = _escaped_size(file)
+    reader = codecs.getreader("utf-8")(file)
+    data = bytearray()
+    while remaining:
+        while len(data) < min(remaining, byte_limit + 1):
+            text = reader.read(64 * 1024)
+            if not text:
+                raise ValueError("导出的日志长度与分卷统计不一致")
+            data.extend(html.escape(text, quote=False).encode("utf-8"))
+        volumes = (remaining + byte_limit - 1) // byte_limit
+        cut = remaining if volumes == 1 else _balanced_cut(data, remaining, volumes, byte_limit)
+        yield data[:cut].decode("utf-8")
+        del data[:cut]
+        remaining -= cut
+
+
+def _reports(file: BinaryIO, run: dict) -> Iterator[tuple[str, str]]:
+    """日志只作为转义后的文本展示，报告不执行脚本，也不加载第三方资源。"""
+
+    prefix = (
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>Teamwork 本地 CI 运行日志</title>'
+        '<style>body{margin:24px;background:#0d1117;color:#e6edf3;font:14px system-ui}'
+        'h1{font-size:18px}p{color:#a5b5c5}pre{white-space:pre-wrap;overflow-wrap:anywhere;'
+        'padding:16px;border:1px solid #30363d;border-radius:8px;background:#090e14;'
+        'font:13px/1.6 ui-monospace,monospace}</style>'
+        f'<h1>Teamwork 本地 CI · PR #{run["number"]}</h1>'
+        f'<p>Head SHA <code>{html.escape(run["head_sha"])}</code></p><pre>'
+    )
+    suffix = '</pre></html>'
+    budget = ARTIFACT_BYTES - len((prefix + suffix).encode("utf-8"))
+    for part in _escaped_log_parts(file, byte_limit=budget):
+        body = prefix + part + suffix
+        yield body, hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _report_links(urls: list[str], run_tag: str) -> str:
+    """链接和开启说明共用一条失败评论，极长目录使用 GitHub 自带的报告列表。"""
+
+    if len(urls) == 1:
+        links = f"[查看完整 CI 运行日志 ↗]({urls[0]})"
+    else:
+        parts = " · ".join(f"[第 {n} 卷]({url})" for n, url in enumerate(urls, 1))
+        links = f"**完整 CI 运行日志（共 {len(urls)} 卷）**　{parts}"
+        if len(links.encode("utf-8")) > DIRECTORY_BYTES:
+            index = urls[0].rsplit("/", 1)[0]
+            links = (
+                f"[查看全部 {len(urls)} 卷日志]({index})，在列表中搜索运行标识 `{run_tag}`。"
+                f" [第一卷]({urls[0]}) · [最后一卷]({urls[-1]})"
+            )
+    return (
+        f"{links}\n\n首次查看需开启 **Pull Request Artifacts**。\n\n"
+        "<details>\n<summary>如何开启预览？点开报告后又回到 PR 首页也请看这里</summary>\n\n"
+        "1. 登录 GitHub，点击右上角头像，选择 **Feature preview**。\n"
+        "2. 选择 **Pull Request Artifacts**，将开关切到 **On**（启用）。\n"
+        f"3. [重新打开报告]({urls[0]})。如果看到 HTML 源码，点击左上角的眼睛图标 **Preview**。\n\n"
+        "[GitHub 官方说明](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts)\n\n"
+        "</details>"
     )
 
 
+def github_log_details(upload: dict | None) -> str:
+    """只展示新版报告入口，避免重试或晚到诊断把旧版内嵌日志带回评论。"""
+
+    if not upload or upload.get("layout_key") != ARTIFACT_LAYOUT:
+        return ""
+    if upload["status"] == "failed":
+        return "完整 CI 日志暂未上传成功，请先查看上方的失败信息。"
+    return upload["inline_body"] if upload["status"] == "completed" else ""
+
+
 def _is_current(store: StateStore, repository: RepositoryConfig, run: dict) -> bool:
-    """发布前核对运行、执行尝试和源代次，避免重试覆盖新结果。"""
+    """每次远端写入前核对运行、执行尝试和源代次。"""
 
     current = store.get_preflight_run(run["run_id"])
     generation = store.source_generation(repository.id, run["number"])
@@ -74,226 +164,115 @@ def _is_current(store: StateStore, repository: RepositoryConfig, run: dict) -> b
     )
 
 
+def _artifact_lease(store: StateStore, repository: RepositoryConfig, run: dict) -> ResourceLease:
+    """同一 PR 的上传和清理串行执行，防止旧上传在清理结束后才写入分卷记录。"""
+
+    return ResourceLease(
+        store, [f"ci-artifacts:{repository.id}:{run['number']}"], f"ci-artifacts:{uuid.uuid4()}",
+        ttl_seconds=60, timeout_seconds=REPORT_TIMEOUT_SECONDS,
+    )
+
+
+async def clean_github_log_artifacts(
+    store: StateStore, repository: RepositoryConfig, run: dict, remote: BaseProvider,
+) -> str:
+    """仅在新失败报告已发布或 CI 已通过后，按登记的精确链接清理本 PR 的旧卷。"""
+
+    async with _artifact_lease(store, repository, run) as lease:
+        if not await asyncio.to_thread(_is_current, store, repository, run):
+            return "obsolete"
+        if run["status"] != "success":
+            upload = await asyncio.to_thread(store.get_preflight_log_upload, run["run_id"])
+            if not upload or upload["status"] != "completed" or not github_log_details(upload):
+                return "obsolete"
+        artifacts = await asyncio.to_thread(store.obsolete_preflight_artifacts, run, ARTIFACT_LAYOUT)
+        for artifact in artifacts:
+            if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
+                return "obsolete"
+            await remote.delete_ci_artifact(repository, run["number"], url=artifact["url"])
+            await asyncio.to_thread(store.forget_preflight_artifact, artifact)
+        return "completed"
+
+
 async def ensure_github_log_report(
     config: AppConfig, store: StateStore, repository: RepositoryConfig,
-    run_id: str, remote: BaseProvider,
+    run: dict, remote: BaseProvider,
 ) -> str | None:
-    """复用已完成目录，部分失败保留评论映射，由外层队列有限重试。"""
+    """完成全部分卷后才公布入口，评论和状态补发不重新上传。"""
 
-    run = await asyncio.to_thread(store.get_preflight_run, run_id)
-    if run is None or run["number"] is None or run["trigger_source"] != "event":
+    if (run["number"] is None or run["trigger_source"] != "event"
+        or run["status"] not in {"failure", "timed_out", "error"}):
         return None
-    attempt = run["attempts"]
-    async with ResourceLease(
-        store, [f"ci-log-upload:{run_id}:{attempt}"], f"ci-log-upload:{uuid.uuid4()}",
-        ttl_seconds=60, timeout_seconds=35,
-    ):
+    run_id, attempt = run["run_id"], run["attempts"]
+    async with _artifact_lease(store, repository, run) as lease:
         if not await asyncio.to_thread(_is_current, store, repository, run):
             return None
         record = await asyncio.to_thread(store.get_preflight_log_upload, run_id)
-        diagnosis = await asyncio.to_thread(store.get_preflight_diagnosis, run_id)
-        budget = comment_body_byte_limit("github", saved_limit=(record or {}).get("comment_body_bytes", 0))
-        layout_key = _layout_key(diagnosis, budget)
-        if (record and record["status"] == "completed" and record.get("inline_body")
-            and record.get("layout_key") == layout_key):
+        if record and record["status"] == "completed" and github_log_details(record):
             return record["url"]
         tries = (record["attempts"] if record else 0) + 1
-        await asyncio.to_thread(
-            store.save_preflight_log_upload, run_id, attempt, status="uploading", attempts=tries,
-            inline_body=(record or {}).get("inline_body", ""),
-            layout_key=layout_key,
-            comment_body_bytes=budget,
-        )
         token = resolve_provider_token(config, config.providers[repository.provider], repository)
         environment = resolve_repository_process_environment(config, repository, run_id)
         redactor = SecretRedactor((*environment.secret_values, token))
+        # 卷号放在侧栏可见的开头，同一执行的各卷使用相同后缀，方便搜索。
+        run_tag = stable_hash(run_id, attempt)[:12]
+
+        async def save(status: str, **fields: str) -> None:
+            """状态与链接绑定执行尝试，不能更新到下一次运行。"""
+
+            await asyncio.to_thread(
+                store.save_preflight_log_upload, run_id, attempt, status=status, attempts=tries,
+                layout_key=ARTIFACT_LAYOUT, **fields,
+            )
+
+        await save("uploading")
+        urls: list[str] = []
         try:
             async with asyncio.timeout(REPORT_TIMEOUT_SECONDS):
-                try:
-                    url, details = await _publish_report(config, store, repository, run, remote, redactor, tries, budget)
-                except ProviderCommentTooLong:
-                    if budget <= MANAGED_COMMENT_BODY_BYTES:
-                        raise
-                    # 平台已明确拒绝大正文，同次任务只降级一次，并供诊断和后台重试复用。
-                    budget = MANAGED_COMMENT_BODY_BYTES
-                    layout_key = _layout_key(diagnosis, budget)
-                    await asyncio.to_thread(
-                        store.save_preflight_log_upload, run_id, attempt,
-                        status="uploading", attempts=tries, layout_key=layout_key,
-                        comment_body_bytes=budget,
-                    )
-                    url, details = await _publish_report(config, store, repository, run, remote, redactor, tries, budget)
-        except _ObsoleteReport:
-            await asyncio.to_thread(
-                store.save_preflight_log_upload, run_id, attempt, status="obsolete", attempts=tries,
-            )
-            return None
+                saved = await asyncio.to_thread(store.preflight_log_artifacts, run_id, attempt)
+                with tempfile.TemporaryFile(mode="w+b") as file:
+                    # 先跨原始块脱敏，再分卷，防止凭据刚好横跨两卷。
+                    await asyncio.to_thread(export_ci_log, store, run, file, redactor, include_comments=False)
+                    reports = _reports(file, run)
+                    while report := await asyncio.to_thread(next, reports, None):
+                        body, body_digest = report
+                        part = len(urls) + 1
+                        name = f"CI 第{part}卷 - {run_tag}"
+                        # 同名且内容相同才能跳过上传，避免跨版本续传混用新旧卷名。
+                        digest = stable_hash(name, body_digest)
+                        if part in saved and saved[part][0] == digest:
+                            urls.append(saved[part][1])
+                            continue
+                        if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
+                            await save("obsolete")
+                            return None
+                        url = await remote.put_ci_artifact(
+                            repository, run["number"], name=name,
+                            body=body, head_sha=run["head_sha"],
+                        )
+                        await asyncio.to_thread(store.save_preflight_log_artifact, run_id, attempt, part, digest, url)
+                        urls.append(url)
+                if not await asyncio.to_thread(_is_current, store, repository, run):
+                    await save("obsolete")
+                    return None
+                await save("completed", url=urls[0], inline_body=_report_links(urls, run_tag))
+                return urls[0]
         except Exception as exc:
-            prepared = await asyncio.to_thread(store.get_preflight_log_upload, run_id)
-            await asyncio.to_thread(
-                store.save_preflight_log_upload, run_id, attempt, status="failed", attempts=tries,
-                error=redactor.text(str(exc) or type(exc).__name__),
-                inline_body=(prepared or {}).get("inline_body", ""),
-                layout_key=layout_key,
-                comment_body_bytes=budget,
-            )
+            await save("failed", error=redactor.text(str(exc) or type(exc).__name__))
             raise
-        await asyncio.to_thread(
-            store.save_preflight_log_upload, run_id, attempt, status="completed", attempts=tries, url=url,
-            inline_body=details,
-            layout_key=layout_key,
-            comment_body_bytes=budget,
-        )
-        return url
 
 
-async def _publish_report(
-    config: AppConfig, store: StateStore, repository: RepositoryConfig,
-    run: dict, remote: BaseProvider, redactor: SecretRedactor, tries: int,
-    budget: int,
-) -> tuple[str, str]:
-    """优先把整份日志补入主评论，只有实际放不下时才创建续页。"""
+async def clean_legacy_log_comments(
+    store: StateStore, repository: RepositoryConfig, run: dict, remote: BaseProvider,
+) -> None:
+    """新入口发布成功后，仅回收同次执行原先创建的日志分段与目录。"""
 
-    from .preflight import build_failure_comment_body
-
-    service = ManagedCommentService(config, store)
-    prefix = f"{run['run_id']}:{run['attempts']}"
-    title = "## Teamwork 本地 CI 运行报告"
-    status = {
-        "success": "通过", "failure": "未通过", "timed_out": "超时",
-        "error": "基础设施异常", "cancelled": "已取消",
-    }.get(run["status"], run["status"])
-    summary = (
-        f"{title}\n\n- 状态：**{html.escape(status)}**\n"
-        f"- Head SHA：`{html.escape(run['head_sha'])}`\n"
-        f"- CI 运行：`{html.escape(prefix)}`\n"
-        f"- 退出码：{run['exit_code'] if run['exit_code'] is not None else '—'}\n"
-    )
-    if run["failed_step"]:
-        summary += f"- 失败步骤：<code>{html.escape(redactor.text(run['failed_step'])[:1000])}</code>\n"
-    diagnosis = await asyncio.to_thread(store.get_preflight_diagnosis, run["run_id"])
-    use_failure_comment = repository.preflight.publish_failure_comment and (
-        run["status"] in {"failure", "timed_out"}
-        or (run["status"] == "error" and diagnosis and diagnosis["status"] == "completed")
-    )
-    kept_slots: set[str] = set()
-
-    async def publish(slot: str, body: str) -> str:
-        """每次写入前检查新运行，并为创建操作留出写入间隔。"""
-
-        if not await asyncio.to_thread(_is_current, store, repository, run):
-            raise _ObsoleteReport()
-        kept_slots.add(f"{prefix}:{slot}")
-        record = await asyncio.to_thread(
-            store.get_managed_comment, repository_id=repository.id, number=run["number"],
-            namespace="preflight-log", slot=f"{prefix}:{slot}", source_generation=run["source_generation"],
-        )
-        if record and record["content_hash"] == stable_hash(body.strip()):
-            # 已成功的分段只核对链接，不重复写入和等待，长日志重试才能继续向前。
-            url = await remote.change_request_comment_url(repository, run["number"], str(record["remote_comment_id"]))
-            if url:
-                return url
-        result = await service.publish(
-            repository_id=repository.id, number=run["number"], namespace="preflight-log",
-            slot=f"{prefix}:{slot}", source_generation=run["source_generation"],
-            source_head_sha=run["head_sha"], body=body,
-        )
-        url = await remote.change_request_comment_url(repository, run["number"], result["comment_id"])
-        if not url:
-            raise ProviderError("刚发布的 GitHub CI 日志评论已不可用，等待队列重试")
-        await asyncio.sleep(COMMENT_INTERVAL_SECONDS)
-        return url
-
-    def log_section(content: str) -> str:
-        """日志正文或续页目录都在主评论的同一个折叠区内。"""
-
-        return f"<details>\n<summary>完整 CI 运行日志</summary>\n\n{content}\n</details>"
-
-    with tempfile.TemporaryFile(mode="w+b") as file:
-        await asyncio.to_thread(export_ci_log, store, run, file, redactor)
-        raw = file.read(budget + 1)
-        details = ""
-        if len(raw) <= budget:
-            candidate = log_section(f"<pre>{html.escape(raw.decode('utf-8'), quote=False)}</pre>")
-            baseline = summary + candidate
-            reserve = 0
-            if use_failure_comment:
-                baseline = build_failure_comment_body(
-                    repository, PreflightResult.model_validate(run), redactor=redactor, log_details=candidate,
-                    comment_body_bytes=budget,
-                )
-                diagnosis = await asyncio.to_thread(store.get_preflight_diagnosis, run["run_id"])
-                # 诊断稍后完成时仍保留空间；已完成报告按其实际大小判断是否需要日志续页。
-                if diagnosis and diagnosis["status"] == "completed":
-                    reserve = len(redactor.text(diagnosis["report"]).encode("utf-8")) + 200
-                elif repository.preflight.failure_diagnosis_enabled and (
-                    not diagnosis or diagnosis["status"] in {"queued", "running"}
-                ):
-                    reserve = 12 * 1024
-            if len(baseline.encode("utf-8")) + reserve <= budget:
-                details = candidate
-
-        file.seek(0)
-        links: list[str] = []
-        if not details:
-            # 标题、执行标识和折叠标签计入同条预算，切段仍按转义后的真实字节数计算。
-            for index, text in enumerate(_escaped_log_parts(file, byte_limit=budget - 12 * 1024), 1):
-                body = (
-                    f"### Teamwork CI 完整日志 · 第 {index} 段\n\n"
-                    f"Head SHA：`{html.escape(run['head_sha'])}` · CI：`{html.escape(prefix)}`\n\n"
-                    f"<details>\n<summary>展开第 {index} 段日志</summary>\n\n"
-                    f"<pre>{text}</pre>\n</details>"
-                )
-                url = await publish(f"part:{index}", body)
-                links.append(f"- [第 {index} 段]({url})")
-
-    # 超长记录的目录也分组，避免所有日志已上传却因单条评论上限丢失入口。
-    level = 0
-    while len("\n".join(links).encode("utf-8")) > DIRECTORY_BYTES:
-        grouped: list[str] = []
-        for offset in range(0, len(links), 100):
-            page = offset // 100 + 1
-            url = await publish(f"directory:{level}:{page}", summary + "\n" + "\n".join(links[offset:offset + 100]))
-            grouped.append(f"- [日志目录 {page}]({url})")
-        links = grouped
-        level += 1
-    if not details:
-        details = log_section("\n".join(links))
-    if not await asyncio.to_thread(_is_current, store, repository, run):
-        raise _ObsoleteReport()
-    # 先保存合并材料，再在评论锁内读取最新诊断，避免后完成的报告覆盖完整日志。
-    await asyncio.to_thread(
-        store.save_preflight_log_upload, run["run_id"], run["attempts"], status="uploading", attempts=tries,
-        inline_body=details,
-        comment_body_bytes=budget,
-    )
-    if use_failure_comment:
-        result = await service.publish_latest(
-            repository_id=repository.id, number=run["number"], namespace="preflight",
-            slot=repository.preflight.status_context, source_generation=run["source_generation"],
-            source_head_sha=run["head_sha"], body="更新当前 CI 完整日志",
-            replace_existing=False, update_existing=True, preflight_run_id=run["run_id"],
-            refresh_preflight_body=True,
-        )
-        if result["action"] == "obsolete":
-            raise _ObsoleteReport()
-        url = await remote.change_request_comment_url(repository, run["number"], result["comment_id"])
-        if not url:
-            raise ProviderError("GitHub CI 主评论已不可用，等待队列重试")
-    else:
-        url = await publish("index", summary + "\n" + details)
-
-    # 主评论成功合并后才删除本次执行多余的旧目录和分段，失败时保留可访问证据。
     records = await asyncio.to_thread(store.list_preflight_log_comments, run["run_id"], run["attempts"])
     for record in records:
-        if record["slot"] in kept_slots:
-            continue
         if not await asyncio.to_thread(_is_current, store, repository, run):
-            raise _ObsoleteReport()
+            return
         await remote.delete_change_request_comment(repository, str(record["remote_comment_id"]), number=run["number"])
         await asyncio.to_thread(
             store.delete_managed_comment, repository_id=repository.id, number=run["number"],
             namespace="preflight-log", slot=record["slot"], source_generation=record["source_generation"],
         )
-        await asyncio.sleep(COMMENT_INTERVAL_SECONDS)
-    return url, details

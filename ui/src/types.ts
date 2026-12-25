@@ -9,12 +9,17 @@ export type EnvironmentVariable = {
 export type EnvironmentMap = Record<string, EnvironmentVariable | string | number | boolean | null>;
 
 export type RepositoryPreflightStep = {
+  // 正式步骤未指定时等待前面全部，空数组表示准备完毕即可调度。
+  depends_on?: string[] | null;
   name: string;
   command: string[];
   timeout_seconds?: number;
 };
 
 export type RepositoryPreflight = {
+  parallel_enabled?: boolean;
+  max_parallel_steps?: number;
+  fail_fast?: boolean;
   enabled?: boolean;
   cache_enabled?: boolean;
   publish_failure_comment?: boolean;
@@ -23,7 +28,17 @@ export type RepositoryPreflight = {
   status_context?: string;
   timeout_seconds?: number;
   max_output_bytes?: number;
+  // 准备步骤可由快照替代，正式步骤每次都执行。
+  prepare_steps?: RepositoryPreflightStep[];
   steps?: RepositoryPreflightStep[];
+  snapshot_enabled?: boolean;
+  snapshot_paths?: string[];
+  snapshot_inputs?: string[];
+  // 运行环境在准备完成后恢复，命中仍执行全部检查。
+  runtime_cache_paths?: string[];
+  runtime_cache_inputs?: string[];
+  cancel_superseded?: boolean;
+  environment?: EnvironmentMap;
 };
 
 export type RepositoryAgentWorkspacePrepareStep = {
@@ -224,6 +239,8 @@ export type RuntimeConfig = Record<string, unknown> & {
   remote_ci_wait_timeout_seconds?: number;
   max_concurrent_agents?: number;
   agent_concurrency_limit?: number;
+  ci_step_concurrency_limit?: number | null;
+  ci_shared_host?: boolean;
   codex_binary?: string;
   codex_home?: string;
   expected_codex_version?: string;
@@ -408,15 +425,18 @@ export type Skill = {
   path: string;
 };
 
+// 保留历史的关闭和单轮布尔配置。
+export type RuleDeduplication = boolean | "across_scans";
+
 export type Rule = {
   name: string;
   events: string[];
   agents: string[];
   repositories?: string[];
   conditions?: Record<string, unknown>;
-  deduplicate_per_scan?: boolean;
-  deduplicate_source_branch_per_scan?: boolean;
-  deduplicate_target_branch_per_scan?: boolean;
+  deduplicate_per_scan?: RuleDeduplication;
+  deduplicate_source_branch_per_scan?: RuleDeduplication;
+  deduplicate_target_branch_per_scan?: RuleDeduplication;
   inherit_workspace?: boolean;
   run_preflight?: boolean;
   enabled?: boolean;
@@ -473,7 +493,11 @@ export type RuntimeStatus = {
   config_error?: string | null;
   last_started_at?: number | null;
   last_finished_at?: number | null;
-  last_summary?: Record<string, unknown> | null;
+  // 旧后台没有仓库级失败明细，仍按 last_error 展示。
+  last_summary?: (Record<string, unknown> & {
+    repositories?: number;
+    repository_failures?: Record<string, string>;
+  }) | null;
   last_error?: string | null;
   last_dispatch_started_at?: number | null;
   last_dispatch_finished_at?: number | null;
@@ -583,7 +607,13 @@ export type ManualEventReplayBatchResponse = {
   reason: string;
 };
 
-export type RunSummary = {
+// 已结算的纯排队秒数不含正在等待的区间，缺失表示旧记录无法拆分。
+export type QueueTiming = {
+  queue_only_seconds?: number | null;
+  queue_started_at?: number | null;
+};
+
+export type RunSummary = QueueTiming & {
   run_id: string;
   root_run_id: string;
   parent_run_id?: string | null;
@@ -667,7 +697,20 @@ export type AgentModelSnapshot = {
   context_compactions?: Array<Record<string, unknown>>;
 };
 
+// 耗时按单次尝试互斥统计，旧记录没有逐轮 Token 时不推算历史百分比。
+export type AgentPerformance = {
+  // 等待是排队与初始化的子项，旧记录没有原因时间点。
+  queue_breakdown?: Record<string, number>;
+  seconds: Partial<Record<"startup" | "workspace" | "dependencies" | "provider_queue" | "inference" | "compaction" | "tools" | "other", number>>;
+  snapshot_status?: string | null;
+  requests: { inference: number; compaction: number };
+  tool_calls: number;
+  latest_context: { input_tokens: number; window_tokens: number } | null;
+  peak_utilization: number | null;
+};
+
 export type RunDetail = RunSummary & {
+  performance?: AgentPerformance | null;
   waits?: Array<{ kind: string; wait_key: string; started_at: number; deadline: number; status: string; detail: Record<string, unknown> }>;
   prompt: string;
   environment: Record<string, string>;
@@ -707,6 +750,8 @@ export type EventRecord = {
   retryable?: number | boolean | null;
   queue_reason?: string | null;
   unmatched_reason?: string | null;
+  // 已通过 CI，但在正式调度前被更新扫描替代的规则。历史记录可缺省。
+  post_ci_skipped_rules?: string[];
   trigger_count: number;
   sub_agent_count: number;
   agent_queued_count: number;
@@ -734,7 +779,7 @@ export type EventRecord = {
   updated_at: number;
 };
 
-export type EventDispatchDetail = {
+export type EventDispatchDetail = QueueTiming & {
   idempotency_key: string;
   rule_name: string;
   agent_name: string;
@@ -750,7 +795,7 @@ export type EventDispatchDetail = {
   finished_at?: number | null;
 };
 
-export type EventAgentRunSummary = {
+export type EventAgentRunSummary = QueueTiming & {
   run_id: string;
   root_run_id: string;
   parent_run_id?: string | null;
@@ -765,7 +810,11 @@ export type EventAgentRunSummary = {
   finished_at?: number | null;
 };
 
-export type EventPreflightSummary = {
+export type EventPreflightSummary = QueueTiming & {
+  // 同一运行在不同事件中可分别表示新执行和复用。
+  reuse_reason?: string;
+  // 历史记录可能没有本轮命令的采样峰值。
+  peak_rss_bytes?: number | null;
   run_id: string;
   repository_id: string;
   number: number;
@@ -781,17 +830,25 @@ export type EventPreflightSummary = {
   finished_at?: number | null;
   reused: number | boolean;
   linked_at: number;
+  // 事件卡片只展示诊断状态和脱敏原因，报告正文仍由 CI 详情按需加载。
+  diagnosis_status?: PreflightDiagnosis["status"] | null;
+  diagnosis_attempt?: number | null;
+  diagnosis_error?: string | null;
+  diagnosis_created_at?: number | null;
+  diagnosis_finished_at?: number | null;
 };
 
 export type EventDetailRecord = EventRecord & {
+  retry_pending?: boolean;
   change_request_url?: string | null;
   dispatches: EventDispatchDetail[];
   agent_runs: EventAgentRunSummary[];
-  preflights: EventPreflightSummary[];
+  preflights?: EventPreflightSummary[];
   preflight?: EventPreflightSummary | null;
 };
 
-export type PreflightRunSummary = {
+export type PreflightRunSummary = QueueTiming & {
+  peak_rss_bytes?: number | null;
   disk_wait?: DiskSpaceWait | null;
   run_id: string;
   event_id?: string | null;
@@ -820,6 +877,8 @@ export type PreflightRunSummary = {
 };
 
 export type PreflightStepRunDetail = {
+  history_count?: number;
+  history_average_seconds?: number;
   step_index: number;
   name: string;
   command: string[];
@@ -831,17 +890,50 @@ export type PreflightStepRunDetail = {
   error?: string | null;
 };
 
-export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" | "reused_event_count"> & {
+export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" | "reused_event_count" | "peak_rss_bytes"> & {
+  // 仅终态且日志含测试器计时的详情才有测试分析。
+  reuse_reason?: string;
+  test_timings?: {
+    shards: { index: number; total: number; files: number; seconds: number; step: string }[];
+    slow_files: { kind: "Bun" | "pytest"; path: string; step: string; shard: string; samples: number; seconds: number }[];
+    partial: boolean;
+  };
+  // 兼容旧记录及未进入执行阶段的运行。
+  performance?: {
+    snapshot?: "disabled" | "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
+    runtime_cache?: "miss" | "hit" | "fallback" | "save_failed" | "interrupted";
+    snapshot_reason?: string;
+    runtime_cache_reason?: string;
+    runtime_restore_seconds?: number;
+    runtime_save_seconds?: number;
+    command_limit?: number;
+    limit_reason?: string;
+    peak_rss_bytes?: number;
+    // 纯排队按本次 CI 的实际等待统计，旧记录只有按命令累加的 queue_seconds。
+    queue_only_seconds?: number;
+    queue_seconds?: number;
+    script_stages?: { step: string; name: string; seconds: number }[];
+    setup_seconds?: number;
+    restore_seconds?: number;
+    prepare_seconds?: number;
+    save_seconds?: number;
+    check_seconds?: number;
+    cleanup_seconds?: number;
+  } | null;
   diagnosis?: PreflightDiagnosis | null;
+  // 已归档的失败轮次按时间倒序排列，报告只在当前成功记录中。
+  diagnosis_history?: Omit<PreflightDiagnosis, "report">[];
   // 已发布 CI 终态后，附件仍可独立排队、上传或重试补链。
   log_delivery?: {
     status: "queued" | "running" | "completed" | "failed" | "obsolete";
+    // 清理阶段不再发布报告或改写 CI 状态。
+    cleanup_only?: boolean;
     attempts: number;
     error?: string | null;
   } | null;
   // 附件上传与 CI 结果独立，避免把上传失败展示成测试失败。
   log_upload?: {
-    status: "uploading" | "completed" | "failed";
+    status: "uploading" | "completed" | "failed" | "obsolete";
     attempts: number;
     url?: string | null;
     error?: string | null;
@@ -860,6 +952,7 @@ export type PreflightRunDetail = Omit<PreflightRunSummary, "linked_event_count" 
 
 export type PreflightDiagnosis = {
   preflight_run_id: string;
+  attempt: number;
   agent_name: string;
   status: "queued" | "running" | "completed" | "failed" | "timed_out" | "cancelled" | "skipped";
   agent_run_id?: string | null;

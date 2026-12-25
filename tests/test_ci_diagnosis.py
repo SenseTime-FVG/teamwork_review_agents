@@ -7,15 +7,19 @@ import html
 import json
 import re
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
 
 from teamwork_review_agents.builtin_agents import CI_DIAGNOSIS_AGENT
-from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
-from teamwork_review_agents.ci_diagnosis_tools import execute_ci_diagnosis_tool
+from teamwork_review_agents.ci_diagnosis import DiagnosisRetryManager, diagnose_ci_failure
+from teamwork_review_agents.ci_diagnosis_tools import ci_diagnosis_tools, execute_ci_diagnosis_tool
 from teamwork_review_agents.config_manager import ConfigManager
 from teamwork_review_agents.config import RuleConfig
 from teamwork_review_agents.events import detect_events
@@ -26,6 +30,11 @@ from teamwork_review_agents.models import AgentResult, InvocationContext, Prefli
 from teamwork_review_agents.orchestrator import CycleSummary, Orchestrator
 from teamwork_review_agents.preflight import PreflightExecutor, build_failure_comment_body
 from teamwork_review_agents.state import StateStore
+from teamwork_review_agents.webapp import create_app
+
+
+# 用实际评论中的折叠标题核对两个平台的复制入口。
+COPY_HEADING = "<summary>📋 复制诊断报告（Markdown）</summary>"
 
 
 @pytest.fixture
@@ -94,6 +103,18 @@ def test_ci_diagnosis_default_and_explicit_choice_survive_reload(configured_app_
         assert settings.enabled is enabled
         assert settings.failure_diagnosis_enabled is expected
         assert settings.failure_diagnosis_agent == CI_DIAGNOSIS_AGENT
+
+
+def test_diagnosis_round_limit_preserves_saved_overrides(configured_app_factory):
+    """提高首次安装的诊断限额，同时保留已保存的独立轮数和全局配置。"""
+
+    manager = ConfigManager(configured_app_factory().config_path)
+    assert manager.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds == 64
+    assert manager.config.runtime.max_tool_rounds == 256
+    document = manager.document()
+    document["agents"][CI_DIAGNOSIS_AGENT]["max_tool_rounds"] = 32
+    manager.save(document)
+    assert ConfigManager(manager.config.config_path).config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds == 32
 
 
 @pytest.mark.parametrize("explicit_reference", [False, True])
@@ -232,6 +253,14 @@ async def test_model_error_is_redacted_and_does_not_change_ci(diagnosis_case):
     assert record["status"] == "failure"
     assert record["diagnosis"]["status"] == "failed"
     assert "diagnosis-test-secret" not in record["diagnosis"]["error"]
+    # 事件页沿用本次 CI 的脱敏诊断原因，不能混入命令输出或诊断报告。
+    event = case.store.get_event_detail(case.event.id)
+    check = event["preflights"][0]
+    assert check == event["preflight"]
+    assert check["status"] == "failure" and check["diagnosis_status"] == "failed"
+    assert check["diagnosis_error"] == record["diagnosis"]["error"]
+    assert "模型错误" in check["diagnosis_error"]
+    assert "output" not in check and "report" not in check
     assert not await diagnose(case)
 
 
@@ -277,9 +306,10 @@ def test_long_report_preserves_original_output_and_fold_structure(diagnosis_case
     assert len(body.encode("utf-8")) <= 54 * 1024
     assert body.count("<details>") == 2
     assert body.count("</details>") == 3
-    assert after[-1].startswith("<details>\n<summary>CI 失败诊断报告</summary>\n\n## 失败原因")
+    assert after[-1].startswith("<details>\n<summary>✅ CI 失败诊断报告</summary>\n\n## 失败原因")
     assert f"\n{fence}\n\n> 诊断报告超过评论长度限制" in after[-1]
     assert "最终修复建议" not in body
+    assert COPY_HEADING not in body
     assert body.endswith("本地 CI 通过后会自动删除活动失败评论。")
 
 
@@ -291,10 +321,54 @@ def test_report_fold_tags_cannot_close_outer_fold(diagnosis_case):
         diagnosis_case.config.repositories[0], diagnosis_case.result,
         redactor=SecretRedactor(()), diagnosis_report=report,
     )
-    assert body.count("<details>") == body.count("</details>") == 2
-    assert "<details open>" not in body
-    assert html.escape("</details><DETAILS open><summary>内部</summary>") in body
-    assert "错误\n```\n\n</details>" in body
+    reading, copy = body.split("\n\n<details>\n" + COPY_HEADING)
+    assert reading.count("<details>") == reading.count("</details>") == 2
+    assert "<details open>" not in reading
+    assert html.escape("</details><DETAILS open><summary>内部</summary>") in reading
+    assert reading.endswith("错误\n```\n\n</details>")
+    # 复制区内的 HTML 和未闭合围栏都应当是字面内容，不能把阅读版的转义或补齐带进去。
+    assert copy.startswith(f"\n\n````markdown\n{report}\n````\n\n</details>")
+
+
+@pytest.mark.parametrize("github", [False, True])
+def test_diagnosis_copy_preserves_redacted_markdown(diagnosis_case, github):
+    """代码块内保留原始 Markdown，混用两种围栏或更长反引号也不能提前结束。"""
+
+    report = "## 错误原因\n\n- 失败 😀\n\n`````python\nprint('<&>')\n`````\n\n~~~text\ndiagnosis-test-secret\n~~~"
+    body = build_failure_comment_body(
+        diagnosis_case.config.repositories[0], diagnosis_case.result, github=github,
+        redactor=SecretRedactor(("diagnosis-test-secret",)), diagnosis_report=report,
+    )
+    safe = report.replace("diagnosis-test-secret", "********")
+    assert "diagnosis-test-secret" not in body
+    assert body.count(safe) == 2
+    assert body.count(COPY_HEADING) == 1
+    assert f"<details>\n{COPY_HEADING}\n\n``````markdown\n{safe}\n``````\n\n</details>" in body
+
+
+@pytest.mark.parametrize("github, budget", [(False, 54 * 1024), (True, 60 * 1024)])
+def test_copy_fold_budget_preserves_readable_report_and_evidence(diagnosis_case, github, budget):
+    """按真实 UTF-8 字节测试刚好容纳和多出一字节，空间不足时只省略复制区。"""
+
+    report = "## 根因\n" + "中文😀" * 2300
+
+    def render(extra: str) -> str:
+        """变化的日志说明只出现一次，可精确调整整条评论的大小。"""
+
+        return build_failure_comment_body(
+            diagnosis_case.config.repositories[0], diagnosis_case.result, github=github,
+            redactor=SecretRedactor(()), diagnosis_report=report, log_details="日志链接" + extra,
+        )
+
+    padding = "x" * (budget - len(render("").encode()))
+    exact = render(padding)
+    assert len(exact.encode()) == budget and exact.count(report) == 2
+    assert COPY_HEADING in exact
+    overflow = render(padding + "x")
+    assert COPY_HEADING not in overflow
+    assert overflow.count(report) == 1 and "诊断报告超过" not in overflow
+    assert "日志链接" + padding + "x" in overflow and "AssertionError" in overflow
+    assert len(overflow.encode()) <= budget
 
 
 async def test_cancelled_diagnosis_keeps_ci_result(diagnosis_case):
@@ -364,11 +438,15 @@ async def test_report_updates_existing_comment_and_never_revives_stale_failure(d
     remote.update_change_request_comment.assert_awaited_once()
     remote.create_change_request_comment.assert_awaited_once()
     body = remote.update_change_request_comment.call_args.args[2]
-    report_fold = re.search(r"\n<details>\n<summary>CI 失败诊断报告</summary>.*?</details>", body, re.DOTALL)
+    report_fold = re.search(r"\n<details>\n<summary>✅ CI 失败诊断报告</summary>.*?</details>", body, re.DOTALL)
     assert report_fold is not None
-    assert body.replace(report_fold.group(0) + "\n", "", 1) == original
+    copy_fold = f"\n<details>\n{COPY_HEADING}\n\n```markdown\n## 错误报告\n测试断言失败。\n```\n\n</details>"
+    assert body.replace(report_fold.group(0) + "\n" + copy_fold + "\n", "", 1) == original
     assert "## 错误报告\n测试断言失败。" in report_fold.group(0)
-    assert "<details>\n<summary>末尾输出</summary>" in body
+    if provider == "github-main":
+        assert "**末尾输出**" in body
+    else:
+        assert "<details>\n<summary>末尾输出</summary>" in body
     assert "- 失败步骤：`test-all`" in body
     assert "- 退出码：`1`" in body
     assert "AssertionError: 预期拒绝，实际成功" in body
@@ -443,6 +521,28 @@ def test_log_search_spans_chunks_and_paginates_original_line_numbers(diagnosis_c
     assert not second["has_more"]
 
 
+async def test_diagnosis_extracts_redacted_errors_and_groups_log_matches(diagnosis_case):
+    """跨块异常自动带入诊断，批量检索合并重叠邻行并保持下一页连续。"""
+
+    case = diagnosis_case
+    for chunk in ["启动\nTraceba", "ck (most recent call last):\n  at abc\nValueError: diagnosis-test-", "secret\n退出\n结束"]:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=chunk)
+    assert await diagnose(case)
+    excerpt = case.executor.execute.await_args.kwargs["extra_context"]["failure_excerpt"]
+    assert excerpt[3] == {"line": 4, "text": "ValueError: ********"}
+    args = {"searches": ["Traceback", "valueerror"], "context_lines": 1, "limit": 3}
+    context = diagnosis_context(case)
+    page = execute_ci_diagnosis_tool(case.config, context, "read_ci_log", args, None)
+    assert [row["line"] for row in page["lines"]] == [1, 2, 3]
+    args["offset"] = page["next_offset"]
+    page = execute_ci_diagnosis_tool(case.config, context, "read_ci_log", args, None)
+    assert [row["line"] for row in page["lines"]] == [4, 5]
+    assert not page["has_more"]
+    for bad in [{"searches": [""]}, {"searches": ["a"] * 9}, {"context_lines": 9}]:
+        with pytest.raises(ValueError):
+            execute_ci_diagnosis_tool(case.config, context, "read_ci_log", bad, None)
+
+
 def test_historical_log_fallback_and_result_file_boundaries(diagnosis_case, tmp_path):
     """旧 CI 输出仍可检索，补读大结果只允许当前运行的受管文件。"""
 
@@ -483,7 +583,8 @@ def test_source_is_read_from_failure_commit_not_current_checkout(diagnosis_case)
     git("config", "user.email", "ci-test@example.com")
     git("config", "user.name", "CI 测试")
     (root / "test.ts").write_text("失败提交的原始断言\n", encoding="utf-8")
-    git("add", "test.ts")
+    (root / "source.ts").write_text("第一行\n第二行\n", encoding="utf-8")
+    git("add", "test.ts", "source.ts")
     git("commit", "-m", "初始测试")
     sha = git("rev-parse", "HEAD")
     (root / "test.ts").write_text("最新分支的新断言\n", encoding="utf-8")
@@ -495,7 +596,33 @@ def test_source_is_read_from_failure_commit_not_current_checkout(diagnosis_case)
     output = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"path": "test.ts"}, None)
     assert output["sha"] == sha
     assert output["lines"][0]["text"] == "失败提交的原始断言"
-    assert execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {}, None)["lines"][0]["text"] == "test.ts"
+    assert execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {}, None)["lines"][0]["text"] == "source.ts"
+    ranges = [{"path": "test.ts"}, {"path": "source.ts", "offset": 1}, {"path": "source.ts", "limit": 1}]
+    batch = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"ranges": ranges}, None)
+    assert batch["sha"] == sha
+    assert [page["lines"][0]["text"] for page in batch["ranges"]] == ["失败提交的原始断言", "第二行", "第一行"]
+    # 重现模型自动填充顶层字段的请求，顶层路径即使不存在也不应被读取。
+    schema = next(tool["parameters"] for tool in ci_diagnosis_tools() if tool["name"] == "read_ci_source")
+    validator = Draft202012Validator(schema)
+    for top in [
+        {"path": "", "offset": 0, "limit": 100, "search": ""},
+        {"path": "missing.ts", "offset": 50, "limit": 1, "search": "无匹配"},
+    ]:
+        arguments = {**top, "ranges": ranges}
+        validator.validate(arguments)
+        assert execute_ci_diagnosis_tool(case.config, context, "read_ci_source", arguments, None) == batch
+    listing = {"ranges": [{"path": "", "search": "test.ts"}, {"path": "source.ts"}]}
+    validator.validate(listing)
+    pages = execute_ci_diagnosis_tool(case.config, context, "read_ci_source", listing, None)["ranges"]
+    assert pages[0]["lines"] == [{"line": 2, "text": "test.ts"}]
+    assert pages[1]["lines"][0]["text"] == "第一行"
+    for bad in [None, [], ranges * 3, [{}], [{"path": "../secret"}], [{"path": "test.ts", "sha": sha}],
+                [{"path": "test.ts", "offset": -1}], [{"path": "source.ts", "limit": True}]]:
+        with pytest.raises(ValueError):
+            execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"ranges": bad}, None)
+    for bad in [{"sha": sha}, {"path": "/secret"}, {"limit": 101}, {"offset": -1}, {"search": 2}]:
+        with pytest.raises(ValueError):
+            execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {**bad, "ranges": ranges}, None)
     with pytest.raises(ValueError):
         execute_ci_diagnosis_tool(case.config, context, "read_ci_source", {"path": "../auth.json"}, None)
     assert (root / "test.ts").read_text(encoding="utf-8") == "最新分支的新断言\n"
@@ -535,6 +662,74 @@ async def test_end_to_end_model_uses_only_diagnosis_tools_and_redacted_evidence(
     assert len(payloads) == 2
 
 
+@pytest.mark.parametrize(("limit", "rounds", "reason"), [
+    (64, [[-1, -1, -1], [-1], [-1]], "连续 3 轮"),
+    (64, [[-1], [-1], [-1, 0], [-1], [-1], [-1]], "连续 3 轮"),
+    (64, [[-1], [-1], [101], [101], [101]], "连续 3 轮"),
+    (3, [[0], [0]], "仅剩最后一轮"),
+])
+async def test_diagnosis_reserves_report_round(
+    diagnosis_case, monkeypatch, mock_codex_client_version, limit, rounds, reason,
+):
+    """同轮并发失败只计一次，成功或错误变化中断连续失败，最后一轮只生成报告。"""
+
+    from teamwork_review_agents.codex_model_client import CodexResponsesClient
+
+    case = diagnosis_case
+    case.config.runtime.managed_sandbox.enabled = False
+    case.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds = limit
+    case.executor = AgentExecutor(case.config, case.store)
+    payloads = []
+
+    async def respond(_self, payload, **_kwargs):
+        """用非法页码、非法页长和正常查询模拟真实的工具结果。"""
+
+        index = len(payloads)
+        payloads.append(payload)
+        if index < len(rounds):
+            calls = [{
+                "type": "function_call", "call_id": f"call-{index}-{i}", "name": "read_ci_log",
+                "arguments": json.dumps({"limit": value} if value == 101 else {"offset": value}),
+            } for i, value in enumerate(rounds[index])]
+            return {"id": f"resp-{index}", "output": calls}
+        return {"id": "final", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "## 失败原因\n部分证据缺失，具体原因待验证。"},
+        ]}]}
+
+    monkeypatch.setattr(CodexResponsesClient, "create_response", respond)
+    assert await diagnose(case)
+    record = case.store.get_preflight_diagnosis(case.result.run_id)
+    assert record["status"] == "completed", record
+    assert "证据缺失" in record["report"]
+    assert [payload["tool_choice"] for payload in payloads] == ["auto"] * len(rounds) + ["none"]
+    assert payloads[-1]["parallel_tool_calls"] is False
+    assert reason in payloads[-1]["instructions"]
+    assert case.store.get_preflight_run(case.result.run_id)["status"] == "failure"
+
+
+async def test_diagnosis_rejects_calls_during_report(diagnosis_case, monkeypatch, mock_codex_client_version):
+    """即使上游忽略禁用工具的要求，最后一轮也不会再执行工具或追加轮次。"""
+
+    from teamwork_review_agents.codex_model_client import CodexResponsesClient
+    from teamwork_review_agents.model_tools import ModelToolExecutor
+
+    case = diagnosis_case
+    case.config.runtime.managed_sandbox.enabled = False
+    case.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds = 1
+    case.executor = AgentExecutor(case.config, case.store)
+    respond = AsyncMock(return_value={"id": "resp", "output": [{
+        "type": "function_call", "call_id": "call", "name": "read_ci_log", "arguments": "{}",
+    }]})
+    execute = AsyncMock()
+    monkeypatch.setattr(CodexResponsesClient, "create_response", respond)
+    monkeypatch.setattr(ModelToolExecutor, "execute", execute)
+    assert await diagnose(case)
+    record = case.store.get_preflight_diagnosis(case.result.run_id)
+    assert record["status"] == "failed" and "已禁用工具" in record["error"]
+    respond.assert_awaited_once()
+    execute.assert_not_awaited()
+
+
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])
 async def test_diagnosis_model_total_deadline_and_cancellation(diagnosis_case, monkeypatch, stop):
     """诊断根 Agent 也有总时限，且支持 UI 取消正在等待的模型。"""
@@ -563,3 +758,308 @@ async def test_diagnosis_model_total_deadline_and_cancellation(diagnosis_case, m
         context=diagnosis_context(case), prompt="诊断", process_environment={}, cancel_check=cancelled,
     ), timeout=5)
     assert result.status == ("cancelled" if stop == "cancel" else "timed_out")
+
+
+@pytest.fixture(params=["github-main", "gitlab-main"])
+def diagnosis_comments(diagnosis_case, request, monkeypatch):
+    """两个平台均走真实评论锁，网络写入只保存到测试内存中。"""
+
+    case = diagnosis_case
+    case.repo = case.config.repositories[0]
+    case.repo.provider = request.param
+    case.repo.preflight.publish_failure_comment = True
+    monkeypatch.setenv("GITLAB_TOKEN", "diagnosis-test-secret")
+    remote = AsyncMock()
+    remote.__aenter__.return_value = remote
+    remote.create_change_request_comment.return_value = "123"
+    remote.update_change_request_comment.return_value = True
+    monkeypatch.setattr("teamwork_review_agents.managed_comments.create_provider", lambda *_a, **_kw: remote)
+    case.remote = remote
+    case.publisher = PreflightExecutor(case.config, case.store)
+    return case
+
+
+async def test_only_started_diagnosis_shows_progress_then_merges_log(diagnosis_comments):
+    """排队不占位，启动才提示，日志补链仍留提示，最后报告在同一评论内替换提示。"""
+
+    case = diagnosis_comments
+    await case.publisher._sync_failure_comment(case.repo, case.result)
+    assert "诊断" not in case.remote.create_change_request_comment.call_args.args[2]
+    link = "https://example.com/ci/123"
+
+    async def run(**kwargs):
+        """模拟 Agent 启动前后各有一次附件补链。"""
+
+        assert case.store.get_preflight_diagnosis(case.result.run_id)["status"] == "queued"
+        await case.publisher._sync_failure_comment(case.repo, case.result, replace_existing=False, update_existing=True)
+        assert "诊断" not in case.remote.update_change_request_comment.call_args.args[2]
+        await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
+        progress = case.remote.update_change_request_comment.call_args.args[2]
+        assert "⏳ **CI 失败诊断中**" in progress and "完成后将自动更新本评论" in progress
+        assert "CI 失败诊断报告" not in progress and COPY_HEADING not in progress
+        options = {}
+        if case.repo.provider == "github-main":
+            from teamwork_review_agents.github_ci_logs import ARTIFACT_LAYOUT
+            options = {"layout_key": ARTIFACT_LAYOUT, "inline_body": f"[查看完整 CI 运行日志]({link})"}
+        case.store.save_preflight_log_upload(case.result.run_id, 1, status="completed", attempts=1, url=link, **options)
+        await case.publisher._sync_failure_comment(case.repo, case.result, replace_existing=False, update_existing=True)
+        updated = case.remote.update_change_request_comment.call_args.args[2]
+        assert link in updated and updated.count("CI 失败诊断中") == 1
+        return case.executor.execute.return_value
+
+    case.executor.execute.side_effect = run
+    assert await diagnose(case)
+    final = case.remote.update_change_request_comment.call_args.args[2]
+    assert link in final and "CI 失败诊断中" not in final
+    assert "<summary>✅ CI 失败诊断报告</summary>" in final and "测试断言失败" in final
+    assert final.count(COPY_HEADING) == 1
+    assert "AssertionError" in final and "test-all" in final
+    case.remote.create_change_request_comment.assert_awaited_once()
+    case.remote.delete_change_request_comment.assert_not_awaited()
+    assert all(call.args[1] == "123" for call in case.remote.update_change_request_comment.await_args_list)
+
+
+@pytest.mark.parametrize("scenario", ["disabled", "skipped", "comments_off"])
+async def test_no_placeholder_without_diagnosis_or_comment(diagnosis_comments, scenario):
+    """关闭或跳过诊断不能显示提示，关闭评论时只生成本地报告。"""
+
+    case = diagnosis_comments
+    settings = case.repo.preflight
+    if scenario == "disabled":
+        settings.failure_diagnosis_enabled = False
+    elif scenario == "skipped":
+        del case.config.agents[settings.failure_diagnosis_agent]
+    else:
+        settings.publish_failure_comment = False
+
+    async def start(**kwargs):
+        """关闭评论时即使诊断确实启动，也不得远端写入。"""
+
+        await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
+        return case.executor.execute.return_value
+
+    case.executor.execute.side_effect = start
+    await case.publisher._sync_failure_comment(case.repo, case.result)
+    assert await diagnose(case) == (scenario == "comments_off")
+    case.remote.update_change_request_comment.assert_not_awaited()
+    if scenario == "comments_off":
+        case.remote.create_change_request_comment.assert_not_awaited()
+        return
+    # 禁用配置下即使读取到切换前的运行记录，也不可重新生成进度占位。
+    if scenario == "disabled":
+        case.store.begin_preflight_diagnosis(case.result.run_id, CI_DIAGNOSIS_AGENT)
+        case.store.link_preflight_diagnosis_run(case.result.run_id, "previous")
+    await case.publisher._sync_failure_comment(case.repo, case.result, replace_existing=False, update_existing=True)
+    assert "诊断" not in case.remote.update_change_request_comment.call_args.args[2]
+
+
+@pytest.mark.parametrize("outcome,label", [
+    ("failed", "异常"), ("cancelled", "已取消"), ("timed_out", "超时"),
+])
+async def test_diagnosis_terminal_error_replaces_progress(diagnosis_comments, outcome, label, monkeypatch):
+    """终态错误脱敏并按纯文本显示，不会破坏评论折叠或更改 CI 结果。"""
+
+    case = diagnosis_comments
+    await case.publisher._sync_failure_comment(case.repo, case.result)
+    monkeypatch.setattr(case.store, "get_run", lambda _id: {"status": outcome})
+
+    async def fail(**kwargs):
+        """先触发真实的启动回调，再由执行器返回异常。"""
+
+        await kwargs["run_started_callback"](SimpleNamespace(run_id="failed-agent"))
+        assert "CI 失败诊断中" in case.remote.update_change_request_comment.call_args.args[2]
+        if outcome == "cancelled":
+            raise asyncio.CancelledError()
+        raise RuntimeError("错误" * 2000 + "诊断中断 </pre> diagnosis-test-secret")
+
+    case.executor.execute.side_effect = fail
+    if outcome == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await diagnose(case)
+    else:
+        assert await diagnose(case)
+    body = case.remote.update_change_request_comment.call_args.args[2]
+    assert f"❌ **CI 失败诊断{label}**" in body
+    assert "CI 失败诊断中" not in body and "CI 失败诊断报告" not in body
+    assert COPY_HEADING not in body
+    assert "diagnosis-test-secret" not in body and "失败步骤" in body
+    if outcome != "cancelled":
+        assert "诊断中断 &lt;/pre&gt; ********" in body
+        assert len(body.rsplit("<pre>", 1)[1].split("</pre>")[0].encode()) <= 1024
+    assert case.store.get_preflight_run(case.result.run_id)["status"] == "failure"
+    case.remote.create_change_request_comment.assert_awaited_once()
+
+
+async def test_failed_progress_write_does_not_stop_diagnosis(diagnosis_comments):
+    """平台拒绝进度更新时仍执行诊断，完成后补入最终报告。"""
+
+    case = diagnosis_comments
+    await case.publisher._sync_failure_comment(case.repo, case.result)
+    case.remote.update_change_request_comment.side_effect = [RuntimeError("临时失败"), True]
+
+    async def run(**kwargs):
+        """开始时的网络错误不应传给模型运行器。"""
+
+        await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
+        return case.executor.execute.return_value
+
+    case.executor.execute.side_effect = run
+    assert await diagnose(case)
+    assert case.store.get_preflight_diagnosis(case.result.run_id)["status"] == "completed"
+    assert case.remote.update_change_request_comment.await_count == 2
+    assert "CI 失败诊断报告" in case.remote.update_change_request_comment.call_args.args[2]
+
+
+def seed_failed_diagnosis(case, status="failed"):
+    """模拟升级前的失败记录，保留旧运行入口。"""
+
+    run_id = case.result.run_id
+    assert case.store.begin_preflight_diagnosis(run_id, "old-agent")
+    case.store.link_preflight_diagnosis_run(run_id, "old-run")
+    case.store.finish_preflight_diagnosis(run_id, status=status, error="旧诊断达到轮数上限")
+    return run_id
+
+
+def test_retry_claim_is_atomic_and_rejects_stale_requests(diagnosis_case):
+    """两页同时点击只启动一次；旧回调、旧请求不能覆盖或再启动新一轮。"""
+
+    case = diagnosis_case
+    run_id = seed_failed_diagnosis(case, "timed_out")
+
+    def retry(attempt):
+        """使用相互独立的数据库连接模拟两个客户端。"""
+
+        return case.store.retry_preflight_diagnosis(run_id, "new-agent", expected_attempt=attempt, ci_attempt=1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(retry, 1) for _ in range(2)]
+    assert sum(isinstance(request.exception(), ValueError) for request in requests) == 1
+    assert [request.result() for request in requests if not request.exception()] == [2]
+    case.store.link_preflight_diagnosis_run(run_id, "late")
+    case.store.finish_preflight_diagnosis(run_id, status="completed", report="迟到的报告")
+    case.store.set_preflight_diagnosis_comment_error(run_id, "旧评论错误", attempt=1)
+    current = case.store.get_preflight_diagnosis(run_id)
+    assert current["status"] == "queued" and current["agent_run_id"] is None
+    assert current["comment_error"] is None and not current["report"]
+    case.store.finish_preflight_diagnosis(run_id, attempt=2, status="cancelled")
+    with pytest.raises(ValueError):
+        retry(1)
+    assert retry(2) == 3
+    case.store.finish_preflight_diagnosis(run_id, attempt=3, status="completed", report="有效报告")
+    with pytest.raises(ValueError):
+        retry(3)
+    history = case.store.get_preflight_run(run_id, include_history=True)["diagnosis_history"]
+    assert [item["status"] for item in history] == ["cancelled", "timed_out"]
+    assert not case.store.begin_preflight_diagnosis(run_id, "other")
+
+
+def test_retry_api_uses_only_saved_evidence_and_current_agent(diagnosis_case, monkeypatch):
+    """走真实 API 与运行状态机，只模拟模型响应，重试期间不重放事件和 CI。"""
+
+    case = diagnosis_case
+    run_id = seed_failed_diagnosis(case)
+    before = case.store.get_preflight_run(run_id)
+    # 即使事件快照已经前移，工具仍须读失败提交与当时的日志。
+    changed = case.event.model_copy(update={"current": case.event.new.model_copy(update={"head_sha": "f" * 40})})
+    with case.store.connect() as connection:
+        connection.execute("UPDATE event_inbox SET payload=?", (changed.model_dump_json(),))
+    app = create_app(case.config.config_path, start_scheduler=False)
+    config = app.state.config_manager.config
+    config.runtime.codex.model = "gpt-5.6-terra"
+    config.repositories[0].preflight.enabled = True
+    entered, release = threading.Event(), threading.Event()
+    prepare = AsyncMock(side_effect=AssertionError("不能重建工作区"))
+    monkeypatch.setattr("teamwork_review_agents.executor.prepare_agent_workspace", prepare)
+
+    async def model(_self, **kwargs):
+        """阻塞模型返回，验证接口异步受理与待更新保护。"""
+
+        context = kwargs["context"]
+        assert context.preflight_run_id == run_id and context.event.current_snapshot.head_sha == before["head_sha"]
+        assert kwargs["agent_name"] == CI_DIAGNOSIS_AGENT
+        assert kwargs["agent"].sandbox == "read-only" and kwargs["agent"].max_tool_rounds == 64
+        lines = execute_ci_diagnosis_tool(config, context, "read_ci_log", {}, None)["lines"]
+        assert lines[0]["text"] == case.result.output.strip()
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return AgentResult(run_id=kwargs["run_id"], root_run_id=kwargs["root_run_id"],
+                           agent_name=kwargs["agent_name"], status="completed", final_message="## 重新诊断报告")
+
+    monkeypatch.setattr("teamwork_review_agents.codex_model_runner.CodexModelRunner.run", model)
+    url = f"/api/preflight-runs/{run_id}"
+    retry = f"{url}/diagnosis/retry"
+    with TestClient(app) as client:
+        assert client.post(retry, json={}).status_code == 422
+        assert client.post(retry.replace(run_id, "missing"), json={"attempt": 1}).status_code == 404
+        config.repositories[0].preflight.failure_diagnosis_enabled = False
+        assert client.post(retry, json={"attempt": 1}).status_code == 409
+        config.repositories[0].preflight.failure_diagnosis_enabled = True
+        try:
+            result = client.post(retry, json={"attempt": 1})
+            assert result.status_code == 202 and result.json()["attempt"] == 2
+            assert entered.wait(5), case.store.get_preflight_diagnosis(run_id)
+            assert app.state.pending_operations() > 0
+            assert client.post(retry, json={"attempt": 1}).status_code == 409
+            check = client.get(f"/api/events/{case.event.id}").json()["preflight"]
+            assert check["diagnosis_attempt"] == 2 and check["diagnosis_status"] == "running"
+            assert check["diagnosis_finished_at"] == before["diagnosis"]["finished_at"]
+            detail = client.get(url).json()
+            assert detail["diagnosis_history"][0]["agent_run_id"] == "old-run"
+            assert detail["diagnosis"]["agent_run_id"] != "old-run"
+        finally:
+            release.set()
+        # 等待模型写入终态，再验证过期请求不能导致第二次执行。
+        for _ in range(100):
+            after = client.get(url).json()
+            if after["diagnosis"]["status"] == "completed":
+                break
+            time.sleep(0.02)
+        assert after["diagnosis"]["report"] == "## 重新诊断报告", after["diagnosis"]
+        assert client.post(retry, json={"attempt": 2}).status_code == 409
+        assert case.store.get_run(after["diagnosis"]["agent_run_id"])["workspace_status"] == "not-created"
+        for field in ("status", "output", "attempts", "failed_step", "started_at", "finished_at", "linked_events", "steps"):
+            assert after[field] == before[field]
+    prepare.assert_not_called()
+
+
+async def test_retry_missing_logs_keeps_previous_failure(diagnosis_case):
+    """证据清空时拒绝重试，不能创建空白诊断或回退到重新执行 CI。"""
+
+    case = diagnosis_case
+    run_id = seed_failed_diagnosis(case)
+    case.config.repositories[0].preflight.enabled = True
+    with case.store.connect() as connection:
+        connection.execute("UPDATE preflight_runs SET output=''")
+    manager = DiagnosisRetryManager()
+    with pytest.raises(ValueError, match="日志"):
+        await manager.start(case.config, case.store, run_id, 1)
+    assert not manager.has_active_operations()
+    assert case.store.get_preflight_diagnosis(run_id)["agent_run_id"] == "old-run"
+
+
+@pytest.mark.parametrize("scenario", ["active", "new-ci", "removed", "missing"])
+async def test_manual_retry_updates_only_existing_current_comment(diagnosis_comments, monkeypatch, scenario):
+    """仅同一活动评论允许更新，重试不得删除、创建或复活旧评论。"""
+
+    case = diagnosis_comments
+    case.repo.preflight.enabled = True
+    run_id = seed_failed_diagnosis(case, "cancelled")
+    if scenario != "missing":
+        await case.publisher._sync_failure_comment(case.repo, case.result)
+    if scenario == "new-ci":
+        case.create_run("new-ci", "success")
+    case.remote.reset_mock()
+    case.remote.update_change_request_comment.return_value = scenario != "removed"
+    monkeypatch.setattr(AgentExecutor, "execute", case.executor.execute)
+    manager = DiagnosisRetryManager()
+    assert await manager.start(case.config, case.store, run_id, 1) == 2
+    await manager.close()
+    assert case.store.get_preflight_diagnosis(run_id)["status"] == "completed"
+    case.remote.create_change_request_comment.assert_not_called()
+    case.remote.delete_change_request_comment.assert_not_called()
+    if scenario in {"active", "removed"}:
+        case.remote.update_change_request_comment.assert_awaited_once()
+        assert "测试断言失败" in case.remote.update_change_request_comment.call_args.args[2]
+        assert case.remote.update_change_request_comment.call_args.args[2].count(COPY_HEADING) == 1
+    else:
+        case.remote.update_change_request_comment.assert_not_called()

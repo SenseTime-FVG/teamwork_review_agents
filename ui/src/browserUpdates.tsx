@@ -1,7 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { pendingBuild, reloadWithLocation } from "./browserNavigation";
+import { RESTART_TIMEOUT_MS } from "./overviewRefresh";
 import type { ConfigDocument, RuntimeStatus } from "./types";
+import type { OverviewReconnect } from "./overviewRefresh";
 
 type Activity = "editing" | "saving";
 type ConfigSnapshot = { revision: string; document: ConfigDocument; error?: string };
@@ -17,6 +19,7 @@ export function useUpdateGuard(editing: boolean, saving: boolean) {
 
 export function useBrowserUpdates(options: {
   status: RuntimeStatus;
+  reconnect: OverviewReconnect;
   revision: string;
   loading: boolean;
   tokenEditing: boolean;
@@ -34,7 +37,7 @@ export function useBrowserUpdates(options: {
   const editing = options.editing || activity.editing > 0;
   const blockedByForm = saving || editing || options.loading;
   const blocked = blockedByForm || options.tokenEditing;
-  const { status, revision, refresh } = options;
+  const { status, revision, refresh, reconnect } = options;
   const remote = status.saved_config_revision ?? status.config_revision;
   const changed = Boolean(remote && revision && remote !== revision);
   const build = pendingBuild(status.ui_version);
@@ -72,9 +75,10 @@ export function useBrowserUpdates(options: {
   const target = build?.target;
   const repeated = build?.repeated;
   useEffect(() => {
-    if (blocked || !revision) return;
-    // 等运行日志、确认弹窗等临时视图关闭，避免中断阅读和正在进行的操作。
-    if (target && !repeated && !document.querySelector('[role="dialog"]:not(.provider-detail-drawer), dialog[open]')) {
+    // 自动交接期间继续轮询状态，等后台可用再刷新页面或同步配置。
+    if (blocked || !revision || status.backend_update?.state === "restarting" || reconnect === "waiting") return;
+    // 只有登记了恢复位置的只读详情可随版本重载，嵌套的确认框仍会阻止更新。
+    if (target && !repeated && !document.querySelector('[role="dialog"]:not([data-update-drawer]), [role="alertdialog"]:not(dialog), dialog[open]')) {
       reloadWithLocation(target);
       return;
     }
@@ -94,7 +98,7 @@ export function useBrowserUpdates(options: {
       .finally(() => {
         if (request.current === controller) request.current = null;
       });
-  }, [status, revision, changed, blocked, target, repeated]);
+  }, [status, revision, changed, blocked, target, repeated, reconnect]);
 
   function loadLatest() {
     if (saving) return;
@@ -104,13 +108,15 @@ export function useBrowserUpdates(options: {
 
   // 手动放弃编辑时才重建所有局部表单。普通配置同步始终在当前页面内完成。
   const messages = [
+    reconnect === "waiting" && "后台正在更新，等待恢复连接。当前保留上次数据。",
+    reconnect === "timeout" && `后台更新已超过 ${RESTART_TIMEOUT_MS / 1000} 秒，概览数据尚未恢复，仍在自动重试。`,
     target && repeated && "页面仍是旧版本，已暂停自动刷新。",
     target && !repeated && (editing || saving) && "发现新版界面，结束编辑后将自动更新。",
     changed && editing && !saving && "其他用户已更新配置，当前草稿已保留。",
     failure,
   ].filter(Boolean);
   const banner = messages.length > 0 ? (
-    <div className="browser-update-notice" role="status">
+    <div className="browser-update-notice" role={reconnect === "timeout" ? "alert" : "status"}>
       <span>{messages.join(" ")}</span>
       {!saving && (changed || repeated) && <button type="button" className="button secondary"
         onClick={loadLatest}>{changed ? "加载最新配置" : "重新加载界面"}</button>}

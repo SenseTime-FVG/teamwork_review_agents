@@ -1,4 +1,4 @@
-import type { PreflightDiagnosis, PreflightRunDetail } from "./types";
+import type { EventPreflightSummary, PreflightDiagnosis, PreflightRunDetail } from "./types";
 
 export function diagnosisStatusLabel(status?: PreflightDiagnosis["status"]): string {
   // 诊断结果单独表达，不能把“报告已生成”显示为 CI 通过。
@@ -6,6 +6,23 @@ export function diagnosisStatusLabel(status?: PreflightDiagnosis["status"]): str
     queued: "等待诊断", running: "正在诊断", completed: "报告已生成",
     failed: "诊断失败", timed_out: "诊断超时", cancelled: "诊断已取消", skipped: "诊断已跳过",
   }[status] : "尚未生成诊断报告";
+}
+
+// CI 结论与诊断结果独立展示，缺少诊断记录时不推测诊断状态。
+export function eventDiagnosisBadge(ci: Pick<EventPreflightSummary, "status" | "diagnosis_status" | "diagnosis_error">) {
+  const status = ci.diagnosis_status;
+  if (!status || !["failure", "timed_out", "error"].includes(ci.status)) return null;
+  return {
+    label: diagnosisStatusLabel(status),
+    visualStatus: status === "skipped" ? "unmatched" : status,
+    reason: ci.diagnosis_error?.trim() || undefined,
+  };
+}
+
+// 只有已经实际发起过诊断的失败 CI 才能重试，不给跳过或成功的记录补发任务。
+export function canRetryDiagnosis(ciStatus: string, status?: PreflightDiagnosis["status"] | null): boolean {
+  return ["failure", "timed_out", "error"].includes(ciStatus)
+    && (status === "failed" || status === "timed_out" || status === "cancelled");
 }
 
 export function shouldRefreshPreflight(detail: PreflightRunDetail): boolean {

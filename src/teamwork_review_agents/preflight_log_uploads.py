@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import tempfile
 import uuid
 from contextlib import suppress
@@ -14,7 +13,7 @@ from typing import BinaryIO, Iterable
 import httpx
 
 from .config import AppConfig, RepositoryConfig
-from .environment import MASK, SecretRedactor, resolve_provider_token, resolve_repository_process_environment
+from .environment import StreamingRedactor, SecretRedactor, resolve_provider_token, resolve_repository_process_environment
 from .locks import ResourceLease
 from .providers.base import BaseProvider
 from .state import StateStore
@@ -27,30 +26,15 @@ MAX_UPLOAD_ATTEMPTS = 3
 def _write_redacted(file: BinaryIO, chunks: Iterable[str], redactor: SecretRedactor) -> None:
     """保留足够的跨块尾部，已知凭据在输出块边界被拆开时也不能泄露。"""
 
-    secrets = redactor.secret_values
-    pattern = re.compile("|".join(re.escape(secret) for secret in secrets)) if secrets else None
-    overlap = max((len(secret) for secret in secrets), default=1) - 1
-    pending = ""
+    stream = StreamingRedactor(redactor)
     for chunk in chunks:
-        pending += chunk
-        cutoff = max(0, len(pending) - overlap)
-        if cutoff == 0:
-            continue
-        start = 0
-        if pattern is not None:
-            for match in pattern.finditer(pending):
-                if match.start() >= cutoff:
-                    break
-                file.write(pending[start:match.start()].encode("utf-8"))
-                file.write(MASK.encode("utf-8"))
-                start = match.end()
-                cutoff = max(cutoff, start)
-        file.write(pending[start:cutoff].encode("utf-8"))
-        pending = pending[cutoff:]
-    file.write(redactor.text(pending).encode("utf-8"))
+        file.write(stream.feed(chunk).encode("utf-8"))
+    file.write(stream.feed("", final=True).encode("utf-8"))
 
 
-def export_ci_log(store: StateStore, run: dict, file: BinaryIO, redactor: SecretRedactor) -> None:
+def export_ci_log(
+    store: StateStore, run: dict, file: BinaryIO, redactor: SecretRedactor, *, include_comments: bool = True,
+) -> None:
     """导出执行元数据、完整过程及原始输出；旧记录退化时明确提示日志不完整。"""
 
     def chunks() -> Iterable[str]:
@@ -69,6 +53,9 @@ def export_ci_log(store: StateStore, run: dict, file: BinaryIO, redactor: Secret
         has_output = False
         for entry in store.iter_preflight_logs(run["run_id"]):
             if entry["event_type"].startswith("log_upload"):
+                continue
+            # 评论补链期间会追加管理事件，不能改变 GitHub 分卷总长度和已上传卷的摘要。
+            if not include_comments and entry["event_type"].startswith("comment_"):
                 continue
             if entry["event_type"] == "output":
                 has_output = True

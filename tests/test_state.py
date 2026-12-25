@@ -161,7 +161,7 @@ def test_terminal_target_event_is_lightweight_retained_and_pruned_without_losing
             "UPDATE event_inbox SET updated_at = ? WHERE event_id = ?",
             (1.0, event.id),
         )
-    assert store.prune_terminal_target_events(2.0, max_attempts=2) == 1
+    assert store.prune_events(older_than=2, unmatched_older_than=2, max_events=10000, max_attempts=2) == 1
     assert store.list_events(None) == []
 
     detail_after_prune = store.get_run("target-run")
@@ -232,7 +232,7 @@ def test_target_event_retention_prune_only_removes_terminal_statuses(
     active_events.append(retryable_failed_event)
 
     assert (
-        store.prune_terminal_target_events(2.0, max_attempts=2)
+        store.prune_events(older_than=2, unmatched_older_than=2, max_events=10000, max_attempts=2)
         == len(terminal_events)
     )
     assert {record["event_id"] for record in store.list_events(None)} == {
@@ -257,6 +257,43 @@ def test_connection_context_closes_on_success_and_failure(tmp_path) -> None:
             raise RuntimeError("模拟事务失败")
     with pytest.raises(sqlite3.ProgrammingError):
         failed_connection.execute("SELECT 1")
+
+
+def test_agent_queue_timing_across_handoff_retry_and_cancel(tmp_path, monkeypatch) -> None:
+    """热更新延续同一段排队，准备后不再累加；重试和排队取消各自计时。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    now = 100
+    monkeypatch.setattr("teamwork_review_agents.state.time.time", lambda: now)
+
+    def reserve():
+        """用同一个幂等键移交和重试。"""
+
+        return store.begin_agent_run(
+            proposed_run_id="run", root_run_id=None, parent_run_id=None, idempotency_key="key",
+            event_id=None, rule_name=None, agent_name="reviewer", resource_key="demo",
+            prompt="", max_attempts=2,
+        )
+
+    assert reserve().attempts == 1
+    assert store.list_runs()[0]["queue_started_at"] == 100
+    assert store.defer_queued_run("run")
+    now = 109
+    assert reserve().attempts == 1
+    assert store.mark_agent_run_preparing("run")
+    now = 122
+    assert store.mark_agent_run_running("run")
+    store.finish_agent_run(AgentResult(run_id="run", root_run_id="run", agent_name="reviewer", status="failed"))
+    run = store.list_runs()[0]
+    assert (run["started_at"], run["queue_only_seconds"], run["queue_started_at"]) == (100, 9, None)
+
+    now = 130
+    assert reserve().attempts == 2
+    now = 134
+    assert store.request_cancel_run("run") == ["run"]
+    run = store.list_runs()[0]
+    assert (run["started_at"], run["queue_only_seconds"], run["queue_started_at"], run["finished_at"]) == (130, 0, 130, 134)
 
 
 def test_agent_run_capacity_combines_global_and_per_agent_limits(tmp_path) -> None:
@@ -689,6 +726,77 @@ def test_overview_lists_support_configurable_sorting(
         store.list_events(sort_direction="sideways")
 
 
+def test_event_page_upgrade_and_stable_order(tmp_path) -> None:
+    """旧事件补索引后仍按绝对时间、仓库和编号稳定翻页，空时间始终排最后。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    with store.connect() as connection:
+        # 模拟索引上线前同一时刻写入的事件，最后一条缺少历史时间。
+        connection.execute("DROP INDEX idx_event_inbox_timeline")
+        connection.execute("DROP INDEX idx_event_inbox_status_repository")
+        connection.executemany(
+            """INSERT INTO event_inbox
+               (event_id, event_type, repository_id, number, payload, created_at, updated_at)
+               VALUES (?, 'change_request.updated', ?, ?, json_object('occurred_at', ?), ?, 1)""",
+            [
+                ("a", "demo", 2, "2026-08-01T08:00:00Z", 1),
+                ("b", "demo", 2, "2026-08-01T16:00:00+08:00", 1),
+                ("c", "demo", 2, "2026-08-01T08:00:00Z", 2),
+                ("d", "demo", 3, "2026-08-01T08:00:00Z", 1),
+                ("e", "other", 4, "2026-08-01T08:00:00Z", 1),
+                ("f", "demo", 1, "2026-08-01T09:00:00Z", 1),
+                ("g", "demo", 5, None, 1),
+            ],
+        )
+    store.initialize()
+    store.initialize()
+    for direction, expected in [("desc", "fdcbaeg"), ("asc", "dcbaefg")]:
+        ids = [
+            row["event_id"]
+            for offset in range(0, 8, 2)
+            for row in store.list_events(2, offset=offset, sort_direction=direction)
+        ]
+        assert ids == list(expected)
+    assert store.count_events(repository_id="demo", status=["pending", "failed"]) == 6
+    assert store.count_events(number=2, status=["pending", "failed"]) == 3
+    assert [row["event_id"] for row in store.list_events(2, number=2, status="pending")] == ["c", "b"]
+    assert store.list_events(1, offset=6, repository_id="demo") == []
+
+
+def test_event_page_filters_before_aggregating_dispatch_and_ci(tmp_path, snapshot_factory) -> None:
+    """跨页只汇总本页的调度记录、最新 CI，过滤和排序先于分页。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    for number in (1, 2, 3, 4):
+        snapshot = snapshot_factory(number=number)
+        event = detect_events(None, snapshot, emit_initial=True)[0]
+        store.save_snapshot_and_events(snapshot, [event])
+        # 3 号不匹配，其他事件都有不同数量的待执行任务。
+        store.record_event_dispatches(
+            [event.id],
+            [] if number == 3 else [
+                (event.id, f"key-{number}-{i}", "review", "reviewer") for i in range(number)
+            ],
+        )
+        for attempt in (1, 2):
+            run_id = f"ci-{number}-{attempt}"
+            store.begin_preflight_run(
+                proposed_run_id=run_id, idempotency_key=run_id, event_id=event.id,
+                repository_id=snapshot.repository_id, number=number, head_sha=snapshot.head_sha,
+                config_revision="test", max_attempts=1,
+            )
+    filters = {"repository_id": snapshot.repository_id, "status": ["pending", "triggered"]}
+    assert store.count_events(**filters) == 3
+    page = store.list_events(1, offset=1, sort_by="number", **filters)
+    assert len(page) == 1
+    assert page[0]["number"] == 2
+    assert page[0]["trigger_count"] == page[0]["agent_queued_count"] == 2
+    assert page[0]["preflight_run_id"] == "ci-2-2"
+    assert page == store.list_events(None, event_id=page[0]["event_id"])
+
+
 def test_event_claim_respects_attempt_limit(tmp_path, snapshot_factory) -> None:
     store = StateStore(tmp_path / "state.db")
     store.initialize()
@@ -1006,6 +1114,11 @@ def test_event_dispatch_and_agent_progress_are_tracked_separately(
     event_detail = store.get_event_detail(closed.id)
     assert event_detail is not None
     assert len(event_detail["dispatches"]) == 1
+    # 根任务、直接运行的子任务及列表使用相同的准入时间。
+    waits = {row["run_id"]: row["queue_only_seconds"] for row in filtered_runs}
+    for row in event_detail["dispatches"] + event_detail["agent_runs"]:
+        assert row["queue_started_at"] is None
+        assert row["queue_only_seconds"] == waits[row["run_id"]] >= 0
     assert {
         run["run_id"]: run["parent_run_id"]
         for run in event_detail["agent_runs"]
@@ -1754,6 +1867,12 @@ def test_event_list_exposes_linked_preflight_summary(
     assert running["preflight_run_id"] == reservation.run_id
     assert running["preflight_reused"] == 0
     assert running["preflight_failed_step"] is None
+    # 老数据和首次有效采样之前均没有峰值。仅接受本轮递增的读数。
+    assert store.list_preflight_runs()[0]["peak_rss_bytes"] is None
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 2048)
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 1024)
+    store.update_preflight_peak(reservation.run_id, reservation.attempts + 1, 8192)
+    assert store.get_preflight_run(reservation.run_id)["performance"]["peak_rss_bytes"] == 2048
 
     store.initialize_preflight_steps(
         reservation.run_id,
@@ -1768,7 +1887,17 @@ def test_event_list_exposes_linked_preflight_summary(
         0,
         status="running",
         timeout_seconds=30,
+        performance={"peak_rss_bytes": 512, "command_limit": 2, "queue_only_seconds": 99},
     )
+    assert store.get_preflight_run(reservation.run_id)["performance"] == {
+        "peak_rss_bytes": 2048, "command_limit": 2, "queue_only_seconds": 0,
+    }
+    # 排队中只写已结算的部分，页面根据当前起点续算。
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 2.5, 105)
+    waiting = store.get_event_detail(event.id)["preflight"]
+    assert (waiting["queue_only_seconds"], waiting["queue_started_at"]) == (2.5, 105)
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 6, None)
+    assert store.list_preflight_runs()[0]["queue_only_seconds"] == 6
     store.update_preflight_step(
         reservation.run_id,
         0,
@@ -1799,8 +1928,12 @@ def test_event_list_exposes_linked_preflight_summary(
             failed_step="tests",
             exit_code=1,
             output="不应进入事件列表的完整输出",
-        )
+        ),
+        performance={"peak_rss_bytes": 4096, "command_limit": 2, "queue_only_seconds": 6},
     )
+    # 已经结束的命令不可被迟到的采样改写。
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 45, 150)
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 8192)
     failed = store.list_events()[0]
     assert failed["preflight_status"] == "failure"
     assert failed["preflight_exit_code"] == 1
@@ -1815,7 +1948,22 @@ def test_event_list_exposes_linked_preflight_summary(
     assert detail["dispatches"] == []
     assert "output" not in detail["preflight"]
     assert detail["preflight"]["reused"] == 0
+    assert detail["preflight"]["peak_rss_bytes"] == 4096
     assert detail["preflights"][0]["run_id"] == reservation.run_id
+    # 事件卡片需要诊断状态、原因和计时信息，不加载完整报告。
+    assert detail["preflight"]["diagnosis_status"] is None
+    assert detail["preflight"]["diagnosis_error"] is None
+    assert store.begin_preflight_diagnosis(reservation.run_id, "diagnoser")
+    queued = store.get_event_detail(event.id)["preflights"][0]
+    assert queued["diagnosis_status"] == "queued"
+    assert queued["diagnosis_created_at"] >= queued["finished_at"]
+    assert queued["diagnosis_finished_at"] is None
+    store.finish_preflight_diagnosis(reservation.run_id, status="completed", report="不返回诊断正文")
+    diagnosed = store.get_event_detail(event.id)["preflight"]
+    assert diagnosed["diagnosis_status"] == "completed"
+    assert diagnosed["diagnosis_error"] is None
+    assert diagnosed["diagnosis_finished_at"] >= queued["diagnosis_created_at"]
+    assert "不返回诊断正文" not in str(diagnosed)
 
     with store.connect() as connection:
         connection.execute(
@@ -1840,12 +1988,15 @@ def test_event_list_exposes_linked_preflight_summary(
     assert summaries[0]["event_type"] == event.type
     assert summaries[0]["linked_event_count"] == 1
     assert summaries[0]["reused_event_count"] == 0
+    assert summaries[0]["peak_rss_bytes"] == 4096
+    assert "performance" not in summaries[0]
     assert "output" not in summaries[0]
 
     preflight_detail = store.get_preflight_run(reservation.run_id)
     assert preflight_detail is not None
     assert preflight_detail["event_type"] == event.type
     assert preflight_detail["output"] == "不应进入事件列表的完整输出"
+    assert preflight_detail["performance"]["peak_rss_bytes"] == 4096
     assert preflight_detail["linked_events"][0]["event_id"] == event.id
     assert [step["status"] for step in preflight_detail["steps"]] == [
         "success",
@@ -1873,8 +2024,12 @@ def test_event_list_exposes_linked_preflight_summary(
     )
     reused_detail = store.get_event_detail(reused_event.id)
     assert reused_detail is not None
+    assert reused_detail["preflight"]["peak_rss_bytes"] == 4096
+    assert reused_detail["preflight"]["queue_only_seconds"] == 6
+    assert reused_detail["preflight"]["queue_started_at"] is None
     assert reused_detail["preflight"]["run_id"] == reservation.run_id
     assert reused_detail["preflight"]["reused"] == 1
+    assert reused_detail["preflight"]["diagnosis_status"] == "completed"
     assert store.list_preflight_runs(number=event.number)[0][
         "linked_event_count"
     ] == 2
@@ -1919,6 +2074,7 @@ def test_recovery_marks_running_preflight_as_retryable_error(tmp_path) -> None:
         status="running",
         timeout_seconds=120,
     )
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 8192)
 
     store.recover_interrupted_work()
 
@@ -1943,6 +2099,13 @@ def test_recovery_marks_running_preflight_as_retryable_error(tmp_path) -> None:
     assert retried is not None
     assert retried.run_id == "preflight-1"
     assert retried.attempts == 2
+    # 复用运行 ID 时清空上一轮峰值，旧采样迟到时也不得污染新一轮。
+    store.update_preflight_queue(reservation.run_id, reservation.attempts, 300, 105)
+    assert store.list_preflight_runs()[0]["queue_only_seconds"] == 0
+    store.update_preflight_peak(reservation.run_id, reservation.attempts, 16384)
+    assert store.list_preflight_runs()[0]["peak_rss_bytes"] is None
+    store.update_preflight_peak(retried.run_id, retried.attempts, 1024)
+    assert store.list_preflight_runs()[0]["peak_rss_bytes"] == 1024
 
 
 def test_initialize_backfills_legacy_event_preflight_links(
@@ -1976,3 +2139,53 @@ def test_initialize_backfills_legacy_event_preflight_links(
     assert detail is not None
     assert detail["preflight"]["run_id"] == reservation.run_id
     assert detail["preflight"]["reused"] == 0
+
+
+def test_run_detail_keeps_attempt_timing_and_context_separate(tmp_path):
+    """输入比例按单轮窗口计算，排除前次尝试、压缩用量和结束后清理，等待时长只计算一次。"""
+
+    import json
+
+    store = StateStore(tmp_path / "performance.db")
+    store.initialize()
+    store.begin_agent_run(
+        proposed_run_id="timed", root_run_id=None, parent_run_id=None, idempotency_key="timed",
+        event_id=None, rule_name="review", agent_name="reviewer", resource_key="demo",
+        repository_id="demo", prompt="验证运行阶段", max_attempts=2,
+    )
+    assert store.get_run("timed")["performance"] is None
+    events = [
+        (90, "model.request_completed", {"input_tokens": 100, "context_window_tokens": 100}),
+        (102, "run.runtime_ready", {}),
+        (105, "workspace.snapshot.lookup", {}),
+        (107, "workspace.prepared", {"snapshot_status": "restored"}),
+        (108, "run.started", {}),
+        (108, "model.request_stage", {"stage": "provider_queue"}),
+        (110, "model.request_stage", {"stage": "client_preparation"}),
+        (116, "model.request_completed", {"input_tokens": 50, "context_window_tokens": 100}),
+        (116, "item.started", {}),
+        (117, "item.started", {}),
+        (118, "item.completed", {}),
+        (120, "item.completed", {}),
+        (120, "model.request_stage", {"stage": "client_preparation", "phase": "compaction"}),
+        (124, "model.request_completed", {"input_tokens": 95, "context_window_tokens": 100, "phase": "compaction"}),
+        (124, "model.request_stage", {"stage": "client_preparation"}),
+        (129, "item.completed", {}),
+        (130, "model.request_completed", {"input_tokens": 70, "context_window_tokens": 200}),
+        (135, "item.started", {}),
+    ]
+    with store.connect() as connection:
+        connection.execute("UPDATE agent_runs SET started_at=100, finished_at=131 WHERE run_id='timed'")
+        connection.executemany(
+            "INSERT INTO run_logs (run_id, created_at, stream, event_type, payload) VALUES ('timed', ?, 'system', ?, ?)",
+            [(at, kind, json.dumps(data)) for at, kind, data in events],
+        )
+    report = store.get_run("timed")["performance"]
+    assert report["seconds"] == {
+        "startup": 2, "workspace": 3, "dependencies": 2, "provider_queue": 2,
+        "inference": 12, "compaction": 4, "tools": 4, "other": 2,
+    }
+    assert report["requests"] == {"inference": 2, "compaction": 1}
+    assert report["tool_calls"] == 2 and report["snapshot_status"] == "restored"
+    assert report["latest_context"] == {"input_tokens": 70, "window_tokens": 200}
+    assert report["peak_utilization"] == 0.5

@@ -13,6 +13,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
+from .agent_reads import ordered_tools, repository_reader
 from .agent_home import TemporaryAgentHome, cleanup_stale_agent_homes_once
 from .codex_executable import CodexRuntimeError
 from .codex_model_client import (
@@ -33,7 +34,6 @@ from .environment import SecretRedactor
 from .context_compaction import (
     ContextCompactionError,
     ConversationContext,
-    estimate_tokens,
     summary_payload,
 )
 from .model_provider_client import ExternalModelClient, ModelProviderRequestError
@@ -71,6 +71,7 @@ LogCallback = Callable[[str, str, str | dict[str, Any]], Awaitable[None]]
 ModelSnapshotCallback = Callable[[dict[str, Any]], Awaitable[None]]
 CancelSourceCheck = Callable[[], Awaitable[str | None]]
 _TOOL_ROUND_WARNING_REMAINING = 32
+_DIAGNOSIS_REPEAT_LIMIT = 3
 _BASE_ENVIRONMENT_NAMES = {
     "PATH",
     "HOME",
@@ -902,7 +903,8 @@ class CodexModelRunner:
             allow_publish_comment=agent.managed_comment,
             allow_ci_wait=context.allow_ci_wait if context is not None else True,
         )
-        if context is not None and context.preflight_run_id is not None:
+        diagnosis = context is not None and context.preflight_run_id is not None
+        if diagnosis:
             from .ci_diagnosis_tools import ci_diagnosis_tools
 
             tools = ci_diagnosis_tools()
@@ -918,7 +920,18 @@ class CodexModelRunner:
             invoke_agent_callback=self.invoke_agent_callback,
             codex_runtime_directory=codex_runtime_directory,
         )
-        tool_results = ToolResultStore(codex_runtime_directory, redactor)
+        if context is not None and context.preflight_run_id is None:
+            tools = [*tools, repository_reader()]
+            if tool_executor.can_read_platform():
+                tools.append({
+                    "type": "function", "name": "read_review_status",
+                    "description": "实时查询本轮 PR/MR 的源提交、目标分支真实 ref、合并状态、描述和 CI。缺失字段和其余门禁须补查。",
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                })
+        tool_results = ToolResultStore(
+            codex_runtime_directory, redactor,
+            diagnosis=diagnosis,
+        )
         if managed_sandbox and current_sandbox_git() is not None:
             await emit("system", "run.git_https_started", {"ssl_backend": "openssl"})
             diagnostic = await tool_executor.check_git_https()
@@ -1020,6 +1033,7 @@ class CodexModelRunner:
                     **details, "request_round": request_round, "request_attempt": request_attempt,
                     "provider_id": current_selection.provider_id if current_selection else self.provider_id,
                     "model": model, "phase": phase,
+                    "context_window_tokens": current_selection.context_window_tokens if current_selection else None,
                     "idle_timeout_seconds": idle_seconds, "request_timeout_seconds": total_seconds,
                 })
 
@@ -1077,6 +1091,10 @@ class CodexModelRunner:
                 "request_round": request_round,
             }))
 
+        # 不支持并行参数的候选只在本次运行中降级，不影响其他候选。
+        serial_candidates: set[tuple[str, str]] = set()
+        previous_diagnosis_error: tuple[str, str, str] | None = None
+        repeated_error_rounds = 0
         for round_index in range(max_tool_rounds):
             check_stop()
             request_round = round_index + 1
@@ -1106,6 +1124,22 @@ class CodexModelRunner:
                         "tool_round_limit_source": tool_round_limit_source,
                         "message": round_budget_hint,
                     })
+            # 在诊断预算内留出一次作答机会。同一轮的重试和模型回退也必须禁用工具。
+            repeated_failure = repeated_error_rounds >= _DIAGNOSIS_REPEAT_LIMIT
+            report_only = diagnosis and (repeated_failure or remaining_rounds == 1)
+            if report_only:
+                reason = (
+                    f"连续 {_DIAGNOSIS_REPEAT_LIMIT} 轮工具调用均因相同错误失败"
+                    if repeated_failure else "本次诊断仅剩最后一轮"
+                )
+                round_budget_hint = (
+                    f"{reason}。本轮已停止调用工具，请直接根据已有日志和源码输出完整的 Markdown 诊断报告。"
+                    "明确区分已确认事实、推测和未验证项，说明缺失证据，不能虚构原因。"
+                )
+                await emit("system", "run.ci_diagnosis_report_only", {
+                    "request_round": request_round, "repeated_error_rounds": repeated_error_rounds,
+                    "message": round_budget_hint,
+                })
             await emit("system", "model.request_started", {
                 "request_round": request_round,
                 "provider_id": current_selection.provider_id if current_selection else self.provider_id,
@@ -1126,8 +1160,12 @@ class CodexModelRunner:
                     "instructions": instructions + ("\n\n" + round_budget_hint if round_budget_hint else ""),
                     "input": conversation.history(),
                     "tools": tools,
-                    "tool_choice": "auto",
-                    "parallel_tool_calls": False,
+                    "tool_choice": "none" if report_only else "auto",
+                    "parallel_tool_calls": bool(
+                        not report_only and current_selection
+                        and current_selection.provider.driver in {"openai_responses", "codex_cli"}
+                        and (current_selection.provider_id, model) not in serial_candidates
+                    ),
                     "stream": True,
                     "store": False,
                 }
@@ -1155,7 +1193,7 @@ class CodexModelRunner:
                     window = current_selection.context_window_tokens
                     window_source = current_selection.context_window_source
                     compacted = await conversation.ensure_budget(
-                        model=model,
+                        model=model, provider_id=current_selection.provider_id,
                         request_fields={key: value for key, value in payload.items() if key != "input"},
                         window=window, summarize=summarize, force=force_compaction,
                         diagnostic_callback=report_summary_rewrite,
@@ -1209,6 +1247,12 @@ class CodexModelRunner:
                         failure_payload.update({**exc.details, "error_code": exc.error_code})
                     attempts.append(failure_payload)
                     await emit("system", "model.attempt_failed", failure_payload)
+                    if (request_phase == "inference" and failed_selection and payload["parallel_tool_calls"]
+                            and isinstance(exc, (ModelProviderRequestError, CodexUpstreamError))
+                            and exc.status_code in {400, 422} and "parallel_tool_calls" in str(exc).lower()
+                            and not quota_exhausted and not exc.context_length_exceeded):
+                        serial_candidates.add((failed_selection.provider_id, model))
+                        continue
                     if quota_exhausted and failed_selection is not None:
                         exhausted_models.add((failed_selection.provider_id, failed_selection.model))
                         await emit("system", "model.quota_exhausted", {
@@ -1310,6 +1354,8 @@ class CodexModelRunner:
                 break
             response_id = str(response.get("id") or response_id or "") or None
             response_usage = response.get("usage")
+            # 先记录单轮实测值，再合并计费用量；摘要和失败请求不进入预算校准。
+            conversation.observe_input(payload["input"], response_usage)
             if isinstance(response_usage, dict):
                 usage = _merge_usage(usage, response_usage)
             output = response.get("output")
@@ -1348,13 +1394,29 @@ class CodexModelRunner:
                     events=events,
                 )
 
-            for call_index, call in enumerate(calls):
+            if report_only:
+                # 上游忽略禁用工具的要求时，不执行调用或把中间消息当成报告。
+                return AgentResult(
+                    run_id=run_id, root_run_id=root_run_id, parent_run_id=parent_run_id,
+                    agent_name=agent_name, status="failed", thread_id=response_id,
+                    error="CI 诊断报告阶段已禁用工具，模型仍请求调用工具，未生成报告",
+                    error_code="ci_diagnosis_report_missing", retryable=False, usage=usage, events=events,
+                )
+
+            # 先校验全部调用标识和参数，避免已执行写操作后才发现配对无效。
+            call_ids = [str(call.get("call_id") or call.get("id") or "") for call in calls]
+            if not all(call_ids) or len(set(call_ids)) != len(calls) or any(not call.get("name") for call in calls):
+                raise RuntimeError("工具调用缺少名称、调用编号或编号重复")
+            parsed = {key: _function_arguments(call.get("arguments")) for key, call in zip(call_ids, calls)}
+            diagnosis_errors: list[tuple[str, str, str]] = []
+
+            async def execute_one(call: dict[str, Any]) -> tuple[str, str]:
+                """每个并发任务拥有独立调用上下文，结束日志按实际完成时刻记录。"""
+
                 check_stop()
                 name = str(call.get("name") or "")
                 call_id = str(call.get("call_id") or call.get("id") or "")
-                if not name or not call_id:
-                    raise RuntimeError("Codex 函数调用缺少 name 或 call_id")
-                arguments = _function_arguments(call.get("arguments"))
+                arguments = parsed[call_id]
                 started_item = _tool_log_item(
                     name,
                     arguments,
@@ -1413,6 +1475,8 @@ class CodexModelRunner:
                 except Exception as exc:
                     check_stop()
                     error = redactor.text(str(exc))
+                    if diagnosis:
+                        diagnosis_errors.append((name, type(exc).__name__, error))
                     output_text = json.dumps(
                         {
                             "error": error, "error_type": type(exc).__name__,
@@ -1434,6 +1498,10 @@ class CodexModelRunner:
                         redactor.data({"type": "item.completed", **completed_event})
                     )
                 await emit("stdout", "item.completed", completed_event)
+                return call_id, output_text
+
+            async for call_index, call_id, output_text in ordered_tools(calls, execute_one):
+                check_stop()
                 # 工具结果也要为完整对话 fork 留出位置；大结果继续保存在可补读文件中。
                 result_shell = {"type": "function_call_output", "call_id": call_id, "output": ""}
                 result_request = {
@@ -1441,14 +1509,14 @@ class CodexModelRunner:
                     "input": conversation.history() + round_items + [result_shell],
                 }
                 settings = self.config.runtime.context_compaction
-                request_cost = estimate_tokens(result_request)
+                request_cost = conversation.request_cost(result_request)
                 if settings.enabled:
                     fork = summary_payload(
                         model, result_request["input"],
                         {key: value for key, value in result_request.items() if key != "input"},
                         settings.summary_target_bytes, shortening=True,
                     )
-                    request_cost = max(request_cost, estimate_tokens(fork))
+                    request_cost = max(request_cost, conversation.request_cost(fork))
                 # 另留少量余量，避免文件引用的结构开销立即占满下一次摘要请求。
                 available = window - settings.reserved_output_tokens - request_cost - 512
                 # 同回合多工具给后续结果留出位置，不能让首个正文挤掉后续文件引用。
@@ -1472,6 +1540,15 @@ class CodexModelRunner:
                     }
                 )
             conversation.append_round(round_items)
+            if diagnosis:
+                # 按完整模型轮次计数，任一调用成功或出现多种错误都打断连续失败。
+                if len(diagnosis_errors) == len(calls) and len(set(diagnosis_errors)) == 1:
+                    current_error = diagnosis_errors[0]
+                    repeated_error_rounds = repeated_error_rounds + 1 if current_error == previous_diagnosis_error else 1
+                    previous_diagnosis_error = current_error
+                else:
+                    repeated_error_rounds = 0
+                    previous_diagnosis_error = None
 
         # 预算耗尽是确定性未完成，不应丢失用量或自动从头重复执行工具。
         check_stop()
@@ -1686,6 +1763,8 @@ def _instructions(
             "execute_command 用于检查和运行命令；apply_patch 只接受标准 unified diff；"
             "invoke_agent 只能调用配置白名单中的 sub-agent。"
         ),
+        "互不依赖的只读取证应在同一轮发起，最多四个并行。优先使用可用的结构化只读工具；"
+        "依赖前一步结果的操作须等得到证据再决定，写入与发布逐步执行。",
         "完成前应验证实际改动，并在最终消息中明确结果、验证和阻断项。",
     ]
     if personality and personality != "none":

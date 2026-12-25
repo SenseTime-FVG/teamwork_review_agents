@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from .config import ProviderConfig, RepositoryConfig
 from .filesystem import remove_tree, temporary_directory
+from .git_acceleration import GitAcceleration
 from .git_auth import current_git_environment, safe_git_error_detail
 from .git_progress import GitOutputReader, GitProgressTracker, with_git_progress
 from .models import ChangeRequestSnapshot
@@ -780,6 +781,8 @@ def ensure_isolated_clone(
     cancel_check: GitCancelCheck | None = None,
     progress_callback: GitProgressCallback | None = None,
     publish_callback: WorkspacePublishCallback | None = None,
+    acceleration: GitAcceleration | None = None,
+    on_independent: Callable[[], None] | None = None,
 ) -> Path:
     """从基础仓库快速创建拥有独立 `.git` 的运行 clone。"""
 
@@ -834,32 +837,53 @@ def ensure_isolated_clone(
             cancel_check=cancel_check,
             progress_callback=progress_callback,
         )
-        _run_git(
-            ["-C", str(staged), "update-ref", change_ref, revision_head],
-            timeout_seconds=timeout_seconds,
-            operation="写入变更请求引用",
-            cancel_check=cancel_check,
-            progress_callback=progress_callback,
-        )
-        # 共享克隆完成后复制全部可达对象，再移除 alternates，避免运行仓库
-        # 在基础仓库清理对象后损坏，也避免外层沙盒必须读取基础对象库。
-        _run_git(
-            ["-C", str(staged), "repack", "-a", "-d"],
-            timeout_seconds=timeout_seconds,
-            operation="解除基础仓库对象依赖",
-            cancel_check=cancel_check,
-            progress_callback=progress_callback,
-        )
-        alternates = staged / ".git" / "objects" / "info" / "alternates"
-        try:
-            alternates.unlink(missing_ok=True)
-        except OSError as exc:
-            raise WorkspaceError("无法解除运行 clone 的基础对象库依赖") from exc
+        objects = staged / ".git/objects"
+        alternates = objects / "info/alternates"
+
+        def local(args: list[str], operation: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
+            """所有本地打包和补齐对象操作仍受原有超时、取消和进度保护。"""
+
+            return _run_git(["-C", str(staged), *args], operation=operation, check=check,
+                            timeout_seconds=timeout_seconds, cancel_check=cancel_check, progress_callback=progress_callback)
+
+        def detach() -> None:
+            """独立后绝不能继续通过 alternates 读取基础仓库。"""
+
+            try:
+                alternates.unlink(missing_ok=True)
+            except OSError as exc:
+                raise WorkspaceError("无法解除运行 clone 的基础对象库依赖") from exc
+
+        independent = False
+        if (acceleration and change_ref.startswith("refs/teamwork/change-requests/")
+                and revision == change_ref and acceleration.supported(staged)):
+            # 在写入本次 PR 引用之前打包，避免不同 PR 之间暴露仅在其他分支可达的对象。
+            key = local(["for-each-ref", "--format=%(refname) %(objectname)"], "核对基础引用").stdout
+            if not acceleration.restore(key, objects):
+                local(["repack", "-a", "-d"], "打包基础仓库对象")
+                acceleration.remember(key, objects)
+            original = alternates.read_bytes()
+            detach()
+            # origin 此时仍是本地基础仓库。只补齐固定 PR 所需增量，不访问托管平台。
+            fetched = local(["fetch", "--no-tags", "--no-auto-gc", "origin", f"+{change_ref}:{change_ref}"],
+                            "补齐变更请求增量对象", check=False)
+            independent = fetched.returncode == 0 and local(
+                ["rev-parse", "--verify", change_ref], "复核增量提交", check=False,
+            ).stdout.strip() == revision_head
+            if not independent:
+                alternates.write_bytes(original)
+        if not independent:
+            local(["update-ref", change_ref, revision_head], "写入变更请求引用")
+            local(["repack", "-a", "-d"], "解除基础仓库对象依赖")
+            detach()
         _run_git(
             ["-C", str(staged), "remote", "set-url", "origin", origin_url],
             timeout_seconds=timeout_seconds,
             cancel_check=cancel_check,
         )
+        if on_independent:
+            # 检出、发布与后续依赖准备只写私有目录，无需继续排斥其他 PR。
+            on_independent()
         _run_git(
             ["-C", str(staged), "checkout", "--detach", revision_head],
             timeout_seconds=timeout_seconds,
@@ -1036,11 +1060,15 @@ def _remove_run_workspace(
     workspace: Path,
     *,
     timeout_seconds: int = 600,
+    clone_only: bool = False,
 ) -> None:
     """按工作区类型删除已验证的 linked worktree 或独立 clone。"""
 
     kind = run_workspace_kind(workspace)
     if kind == "worktree":
+        # 只持有目录租约时，即使 .git 被替换也不能操作基础仓库的登记。
+        if clone_only:
+            raise WorkspaceError("工作区类型已变化，等待持有仓库锁后清理")
         _remove_worktree(
             source_workspace,
             workspace,
@@ -1056,7 +1084,9 @@ def _remove_run_workspace(
     clear_retained_marker(target)
 
 
-def remove_expired_run_workspace(source_workspace: Path | None, workspace: Path) -> None:
+def remove_expired_run_workspace(
+    source_workspace: Path | None, workspace: Path, *, clone_only: bool = False,
+) -> None:
     """删除已由管理层核验归属的过期目录，旧 clone 的 alternates 不阻止回收。"""
 
     target = workspace.resolve()
@@ -1067,6 +1097,9 @@ def remove_expired_run_workspace(source_workspace: Path | None, workspace: Path)
         if target == source or source in target.parents or target in source.parents:
             raise WorkspaceError("运行工作区与基础仓库重叠，拒绝清理")
     if run_workspace_kind(target) == "worktree":
+        # 未申请仓库锁的检查不能在遍历期间被改成共享工作树操作。
+        if clone_only:
+            raise WorkspaceError("工作区类型已变化，等待持有仓库锁后清理")
         if source_workspace is None:
             raise WorkspaceError("无法确认 linked worktree 的基础仓库，保留目录")
         _remove_worktree(source_workspace, target, timeout_seconds=30)
@@ -1087,6 +1120,7 @@ def cleanup_run_worktree(
     starting_head: str,
     retention_days: int,
     git_timeout_seconds: int = 600,
+    clone_only: bool = False,
 ) -> WorkspaceCleanupResult:
     """终态统一删除临时目录；活动任务与使用租约由调用方核验。"""
 
@@ -1116,6 +1150,7 @@ def cleanup_run_worktree(
             source_workspace,
             target,
             timeout_seconds=git_timeout_seconds,
+            clone_only=clone_only,
         )
     except Exception as exc:
         return _retain_worktree(
@@ -1177,6 +1212,8 @@ def prepare_change_request_workspace(
     initialization_timeout_seconds: int = 1800,
     cancel_check: GitCancelCheck | None = None,
     progress_callback: GitProgressCallback | None = None,
+    acceleration: GitAcceleration | None = None,
+    queued_at: float | None = None,
 ) -> str:
     """更新远端引用并准备 MR/PR head，但不切换用户当前分支。"""
 
@@ -1188,28 +1225,42 @@ def prepare_change_request_workspace(
         cancel_check=cancel_check,
         progress_callback=progress_callback,
     )
-    _run_git(
-        ["-C", str(workspace), "fetch", "--prune", "origin"],
-        timeout_seconds=timeout_seconds,
-        operation="更新远端引用",
-        cancel_check=cancel_check,
-        progress_callback=progress_callback,
-    )
     source_ref, destination_ref = change_request_ref(provider, snapshot.number)
-    fetch_result = _run_git(
-        [
-            "-C",
-            str(workspace),
-            "fetch",
-            "origin",
-            f"+{source_ref}:{destination_ref}",
-        ],
-        check=False,
-        timeout_seconds=timeout_seconds,
-        operation="获取变更请求引用",
-        cancel_check=cancel_check,
-        progress_callback=progress_callback,
-    )
+    remote = f"+{source_ref}:{destination_ref}"
+    target = f"refs/remotes/origin/{snapshot.target_branch}"
+
+    def git(args: list[str], label: str, *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        """普通配置一次抓取分支和变更引用，定制 refspec 或平台拒绝时回退原有流程。"""
+
+        return _run_git(["-C", str(workspace), *args], check=check, operation=label,
+                        timeout_seconds=timeout_seconds, cancel_check=cancel_check, progress_callback=progress_callback)
+
+    def target_version() -> str:
+        """只复用同时在等待的任务已经刷新的同一目标，不按固定时间窗口跳过新事件。"""
+
+        return git(["rev-parse", "--verify", "--end-of-options", target], "核对目标分支版本").stdout.strip()
+
+    heads = "+refs/heads/*:refs/remotes/origin/*"
+    standard = git(["config", "--get-all", "remote.origin.fetch"], "核对远端获取规则").stdout.strip() == heads
+    reuse = False
+    # 即使长时间排队，也不沿用超过一分钟的远端分支视图。
+    if (standard and acceleration and queued_at is not None
+            and acceleration.refreshed_at >= max(queued_at, time.monotonic() - 60)
+            and acceleration.refreshed_target and acceleration.refreshed_target[0] == target):
+        version = target_version()
+        reuse = bool(version and acceleration.refreshed_target[1] == version
+                     and (not snapshot.target_head_sha or snapshot.target_head_sha == version))
+    started = time.monotonic()
+    fetch_result = None
+    if standard and not reuse:
+        fetch_result = git(["fetch", "--prune", "origin", heads, remote], "更新远端与变更请求引用")
+    if fetch_result is None or fetch_result.returncode:
+        if not reuse:
+            git(["fetch", "--prune", "origin"], "更新远端引用", check=True)
+        fetch_result = git(["fetch", "origin", remote], "获取变更请求引用")
+    if standard and acceleration and not reuse:
+        acceleration.refreshed_at = started
+        acceleration.refreshed_target = (target, target_version())
     current_head = ""
     if fetch_result.returncode == 0:
         current_ref = _run_git(

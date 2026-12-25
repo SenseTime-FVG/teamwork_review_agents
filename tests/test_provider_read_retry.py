@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
-from teamwork_review_agents.config import ProviderConfig, ScannerConfig
+from teamwork_review_agents.config import ProviderConfig, RepositoryConfig, ScannerConfig
 from teamwork_review_agents.providers.base import ProviderError
 from teamwork_review_agents.providers.github import GitHubProvider
 from teamwork_review_agents.providers.gitlab import GitLabProvider
@@ -264,3 +264,102 @@ async def test_writes_are_not_retried(provider, delays, method):
             await getattr(provider, method)("/items/1", {"body": "测试"})
     assert len(calls) == 1
     assert delays == []
+
+
+@pytest.fixture
+async def github_pulls(tmp_path, monkeypatch, snapshot_factory):
+    """使用真实 GitHub 分页与退避逻辑，仅替换传输层和详情请求。"""
+
+    client = GitHubProvider(
+        "github-test", ProviderConfig(kind="github", base_url="https://platform.test", token_env="TEST_TOKEN"),
+        ScannerConfig(max_items_per_repository=75), token="private-test-token",
+    )
+    await client.client.aclose()
+    repository = RepositoryConfig(id="demo", provider="github-test", project="owner/demo", workspace=tmp_path)
+
+    async def build_snapshot(repo, item):
+        """按真实列表编号生成快照，检查重叠区间是否多次构建。"""
+
+        return snapshot_factory(repository_id=repo.id, number=item["number"])
+
+    monkeypatch.setattr(client, "_build_snapshot", build_snapshot)
+    yield client, repository
+    await client.close()
+
+
+@pytest.mark.parametrize("failed_page", [1, 2])
+async def test_github_shrinks_page_after_two_disconnects(github_pulls, delays, failed_page, caplog):
+    """按实际页码和每页条数切片，包含 50 切换到 20 的非整除偏移。"""
+
+    client, repository = github_pulls
+    calls = []
+    items = [{"number": n, "updated_at": "2026-08-17T12:00:00Z"} for n in range(1, 101)]
+
+    def handle(request):
+        """第一次扫描中同一大页连续断流，后续请求按偏移返回正确内容。"""
+
+        params = request.url.params
+        size, page = int(params["per_page"]), int(params["page"])
+        calls.append((page, size))
+        if len(calls) <= failed_page + 1 and page == failed_page:
+            raise httpx.RemoteProtocolError("peer closed connection", request=request)
+        return httpx.Response(200, json=items[(page - 1) * size:page * size])
+
+    install_transport(client, handle)
+    result = await client.list_change_requests(repository)
+    assert [item.number for item in result] == list(range(1, 76))
+    assert calls == ([(1, 50), (1, 50), (1, 20), (2, 20), (3, 20), (4, 20)] if failed_page == 1
+                     else [(1, 50), (2, 50), (2, 50), (3, 20), (4, 20)])
+    assert delays == [1, 2] and "连续断流" in caplog.text
+    assert "private-test-token" not in caplog.text
+    # 下一轮从原始大小开始，并在遇到水位前的记录时停止。
+    result = await client.list_change_requests(repository, updated_since=datetime(2026, 8, 18, tzinfo=UTC))
+    assert not result and calls[-1] == (1, 50)
+
+
+@pytest.mark.parametrize(("failures", "page_sizes"), [
+    ([httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadError], [50, 50, 20]),
+    ([httpx.RemoteProtocolError, 503, 503], [50, 50, 50]),
+    ([429, httpx.RemoteProtocolError, httpx.ReadTimeout], [50, 50, 50]),
+    ([httpx.ReadTimeout, httpx.ReadTimeout, httpx.ReadTimeout], [50, 50, 50]),
+    ([403], [50]),
+])
+async def test_github_shrinking_does_not_extend_get_budget(github_pulls, delays, failures, page_sizes):
+    """读取错误耗尽后仍然上报，认证、限流和超时不触发缩页。"""
+
+    client, repository = github_pulls
+    sizes = []
+
+    def handle(request):
+        """严格按指定错误顺序响应，任何额外请求都会令测试失败。"""
+
+        failure = failures[len(sizes)]
+        sizes.append(int(request.url.params["per_page"]))
+        if isinstance(failure, int):
+            return httpx.Response(failure)
+        raise failure("模拟故障", request=request)
+
+    install_transport(client, handle)
+    with pytest.raises(ProviderError):
+        await client.list_change_requests(repository)
+    assert sizes == page_sizes and delays == [1, 2][:len(sizes) - 1]
+
+
+async def test_github_small_pages_stay_small(github_pulls, delays):
+    """已配置更小分页时不能增大响应体。"""
+
+    client, repository = github_pulls
+    client.scanner.api_page_size = 10
+    sizes = []
+
+    def handle(request):
+        """第三次才返回完整的列表。"""
+
+        sizes.append(int(request.url.params["per_page"]))
+        if len(sizes) < 3:
+            raise httpx.ReadError("读取中断", request=request)
+        return httpx.Response(200, json=[])
+
+    install_transport(client, handle)
+    assert await client.list_change_requests(repository) == []
+    assert sizes == [10, 10, 10]

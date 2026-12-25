@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from .agent_workspace_manager import AgentWorkspaceWarmupManager
+from .ci_diagnosis import DiagnosisRetryManager
 from .codex_account import (
     CodexAccountError,
     CodexLoginManager,
@@ -60,6 +61,7 @@ from .preflight_manager import ManualPreflightManager
 from .providers.base import provider_class
 from .repository_initialization import RepositoryInitializationManager
 from .runtime import BackgroundRuntime
+from .workspace_cleanup import CleanupSkipped
 from .skill_files import (
     MAX_SKILL_FILE_BYTES,
     MAX_SKILL_FILES,
@@ -116,6 +118,12 @@ def _expand_execution_status_groups(
             for status in mappings[status_group]
         )
     )
+
+
+class DiagnosisRetryRequest(BaseModel):
+    """客户端最后看到的诊断序号，用于防止重复提交。"""
+
+    attempt: int = Field(ge=1, strict=True)
 
 
 class ConfigDocumentRequest(BaseModel):
@@ -332,6 +340,7 @@ def create_app(
     login_manager = CodexLoginManager()
     repository_initialization_manager = RepositoryInitializationManager(manager)
     manual_preflight_manager = ManualPreflightManager(manager)
+    diagnosis_retries = DiagnosisRetryManager()
     agent_workspace_warmup_manager = AgentWorkspaceWarmupManager(manager)
     model_provider_credentials = ModelProviderCredentialStore(
         manager.config.database.path.parent / "model-provider-credentials"
@@ -344,6 +353,7 @@ def create_app(
         try:
             yield
         finally:
+            await diagnosis_retries.close()
             if not start_scheduler:
                 await runtime.curl_runtime.close()
             await manual_preflight_manager.close()
@@ -373,7 +383,7 @@ def create_app(
         return runtime.pending_operations(active_runs) + active_api_writes + sum(
             owner.has_active_operations() for owner in (
                 repository_initialization_manager, agent_workspace_warmup_manager,
-                manual_preflight_manager, login_manager,
+                manual_preflight_manager, diagnosis_retries, login_manager,
             )
         )
 
@@ -403,7 +413,7 @@ def create_app(
                 return JSONResponse(status_code=503, content={"detail": "后台正在自动重启，请稍后重试"})
             if runtime.draining and request.url.path.endswith((
                 "/workspace/initialize", "/workspace/warmup/start", "/preflight/start",
-                "/codex/login", "/runtime/curl/prepare",
+                "/codex/login", "/runtime/curl/prepare", "/diagnosis/retry",
             )):
                 return JSONResponse(status_code=409, content={"detail": "后台正在等待更新，请稍后启动新任务"})
             active_api_writes += 1
@@ -1187,6 +1197,7 @@ def create_app(
                         repository_initialization_manager.has_active_operations()
                         or agent_workspace_warmup_manager.has_active_operations()
                         or manual_preflight_manager.has_active_operations()
+                        or diagnosis_retries.has_active_operations()
                     ):
                         raise ValueError(
                             "工作区或本地 CI 正在运行，请等待完成后再迁移仓库"
@@ -1386,6 +1397,16 @@ def create_app(
     async def workspace_cleanup_status() -> dict[str, Any]:
         """只查询已保存清理计划和结果，读取接口绝不触发删除。"""
 
+        return runtime.workspace_cleanup.snapshot()
+
+    @app.post("/api/runtime/storage/{action}", status_code=202)
+    async def storage_task(action: Literal["scan", "cleanup"]) -> dict[str, Any]:
+        """只接受固定操作，不能通过管理请求指定待删目录或绕过使用租约。"""
+
+        try:
+            runtime.workspace_cleanup.start_storage_task(action)
+        except CleanupSkipped as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return runtime.workspace_cleanup.snapshot()
 
     @app.get("/api/runtime/curl")
@@ -1720,10 +1741,27 @@ def create_app(
     async def preflight_run_detail(run_id: str):
         """按需返回本地 Preflight / CI 完整结果。"""
 
-        run = await asyncio.to_thread(manager.store.get_preflight_run, run_id)
+        run = await asyncio.to_thread(manager.store.get_preflight_run, run_id, include_history=True)
         if run is None:
             raise HTTPException(status_code=404, detail="本地 CI 运行记录不存在")
         return run
+
+    @app.post("/api/preflight-runs/{run_id}/diagnosis/retry", status_code=202)
+    async def retry_preflight_diagnosis(run_id: str, request: DiagnosisRetryRequest) -> dict[str, object]:
+        """仅重新启动失败诊断，客户端无法指定日志、仓库或源码版本。"""
+
+        # 领取记录与注册后台任务之间不能因浏览器断开而丢失调度。
+        start = asyncio.create_task(diagnosis_retries.start(manager.config, manager.store, run_id, request.attempt))
+        try:
+            attempt = await asyncio.shield(start)
+        except asyncio.CancelledError:
+            await start
+            raise
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"accepted": True, "run_id": run_id, "attempt": attempt}
 
     @app.post("/api/preflight-runs/{run_id}/cancel")
     async def cancel_preflight_run(run_id: str) -> dict[str, object]:
@@ -1983,6 +2021,12 @@ def create_app(
         detail = await asyncio.to_thread(manager.store.get_event_detail, event_id)
         if detail is None:
             raise HTTPException(status_code=404, detail="事件不存在")
+        # 失败后可能仍在退避。与调度器共用「首次执行 + 允许重试次数」的上限。
+        detail["retry_pending"] = (
+            detail["status"] == "failed"
+            and bool(detail["retryable"])
+            and detail["attempts"] < manager.config.runtime.event_retry_count + 1
+        )
         return detail
 
     async def create_manual_event_replay(event_id: str, *, batch_id: str | None = None):

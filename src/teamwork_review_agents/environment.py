@@ -389,3 +389,36 @@ class SecretRedactor:
         """脱敏后编码为 JSON。"""
 
         return json.dumps(self.data(value), ensure_ascii=False)
+
+
+class StreamingRedactor:
+    """日志按块处理时，保留可能横跨下一块的 Secret 前缀。"""
+
+    def __init__(self, redactor: SecretRedactor) -> None:
+        secrets = redactor.secret_values
+        self.single_line = all("\n" not in secret for secret in secrets)
+        self.pattern = re.compile("|".join(re.escape(s) for s in secrets)) if secrets else None
+        self.overlap = max((len(s) for s in secrets), default=1) - 1
+        self.pending = ""
+
+    def feed(self, text: str, *, final: bool = False) -> str:
+        """完整匹配可以跨过分界点，但不能把一部分明文提前写出。"""
+
+        if not self.pattern:
+            return text
+        pending = self.pending + text
+        cutoff = len(pending) if final else max(0, len(pending) - self.overlap)
+        if self.single_line:
+            # 单行凭据不会跨越换行符，低频的进度行也能及时发送。
+            cutoff = max(cutoff, pending.rfind("\n") + 1)
+        start = 0
+        result = []
+        for match in self.pattern.finditer(pending):
+            if match.start() >= cutoff:
+                break
+            result.extend((pending[start:match.start()], MASK))
+            start = match.end()
+            cutoff = max(cutoff, start)
+        result.append(pending[start:cutoff])
+        self.pending = pending[cutoff:]
+        return "".join(result)
