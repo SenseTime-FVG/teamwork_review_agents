@@ -28,6 +28,38 @@ SUMMARY_PREFIX = (
 )
 SummaryCallback = Callable[[dict[str, Any]], Awaitable[str]]
 DiagnosticCallback = Callable[[dict[str, Any]], Awaitable[None]]
+ArchiveOutput = Callable[[str, str], Awaitable[str]]
+
+
+async def _archive_tool_outputs(
+    rounds: list[list[dict[str, Any]]], excess: int, archive: ArchiveOutput,
+) -> list[list[dict[str, Any]]]:
+    """只在副本上转存大正文，优先节省最多空间。相同大小时按历史顺序处理。"""
+
+    staged = copy.deepcopy(rounds)
+    candidates = []
+    for turn in staged:
+        for item in turn:
+            text = item.get("output")
+            if item.get("type") != "function_call_output" or not isinstance(text, str):
+                continue
+            if len(text.encode("utf-8")) < 8 * 1024:
+                continue
+            # 只转存运行器生成的 JSON 工具结果，已有文件引用和其他协议内容保持原样。
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and "output_file" not in data:
+                candidates.append((estimate_tokens(text), item))
+    for size, item in sorted(candidates, key=lambda pair: pair[0], reverse=True):
+        output = await archive(item["call_id"], item["output"])
+        # 只替换字符串值，差额需包含它嵌入外层 JSON 后的转义开销。
+        item["output"] = output
+        excess -= size - estimate_tokens(output)
+        if excess <= 0:
+            break
+    return staged
 
 
 class ContextCompactionError(RuntimeError):
@@ -163,6 +195,7 @@ class ConversationContext:
         self, *, model: str, request_fields: dict[str, Any], window: int,
         summarize: SummaryCallback, force: bool = False,
         diagnostic_callback: DiagnosticCallback | None = None,
+        archive_output: ArchiveOutput | None = None,
         provider_id: str = "",
     ) -> dict[str, Any] | None:
         """先生成完整候选摘要再原子替换；异常或取消时不丢弃原历史。"""
@@ -175,6 +208,7 @@ class ConversationContext:
             self._clear_measurement()
         settings = self.settings
         hard_limit = window - settings.reserved_output_tokens
+        rounds = self.rounds
         source_history = self.history()
         source_fields = copy.deepcopy(request_fields)
 
@@ -201,27 +235,44 @@ class ConversationContext:
 
         # 除输出预留外，还为末尾交接及可能的收短提示留出空间。
         summary_headroom = max(0, self.request_cost(make_payload(shortening=True)) + 256 - before)
+        if archive_output and before + summary_headroom > hard_limit:
+            # 回退后旧 Provider 的实测值不可用。转存会改变前缀，按未抵扣的完整请求计算缺口。
+            excess = cost(source_history) + summary_headroom - hard_limit
+            rounds = await _archive_tool_outputs(rounds, excess, archive_output)
+            source_history = self._history(self.summary, rounds)
+            before = self.request_cost({**source_fields, "input": source_history}) + 256
+
+        def keep_history() -> None:
+            """无需摘要时也要提交已验算的文件引用，异常和取消路径不替换原历史。"""
+
+            if rounds is not self.rounds and before <= hard_limit:
+                self.rounds = rounds
+                self._clear_measurement()
+
         trigger_threshold = min(int(window * settings.trigger_ratio), max(0, hard_limit - summary_headroom))
         if not force and before < trigger_threshold:
+            keep_history()
             return None
-        if not self.rounds and not self.summary:
+        if not rounds and not self.summary:
             if force:
                 raise ContextCompactionError("没有可压缩历史；原始任务和系统指令不会被删改", error_code="context_length_exceeded")
             return None
         target = max(int(hard_limit * settings.target_ratio), fixed_cost + summary_target + 256)
         if force:
             target = min(target, max(fixed_cost + summary_target + 256, int(before * 0.6)))
-        keep = min(settings.keep_recent_rounds, len(self.rounds))
-        while keep and cost(self._history("x" * summary_target, self.rounds[-keep:])) > target:
+        keep = min(settings.keep_recent_rounds, len(rounds))
+        while keep and cost(self._history("x" * summary_target, rounds[-keep:])) > target:
             keep -= 1
-        prefix = self.rounds[:len(self.rounds) - keep] if keep else self.rounds[:]
-        tail = copy.deepcopy(self.rounds[-keep:]) if keep else []
-        if force and not prefix and self.rounds:
-            prefix, tail = self.rounds[:1], copy.deepcopy(self.rounds[1:])
+        prefix = rounds[:len(rounds) - keep] if keep else rounds[:]
+        tail = copy.deepcopy(rounds[-keep:]) if keep else []
+        if force and not prefix and rounds:
+            prefix, tail = rounds[:1], copy.deepcopy(rounds[1:])
         if not prefix and not self.summary:
+            keep_history()
             return None
         if not force and before <= hard_limit and cost(self._history("x", tail)) >= before:
             # 极短历史连交接前缀的开销都省不下来，无需为了主动压缩产生额外请求。
+            keep_history()
             return None
         draft = ""
         requests = 0
@@ -305,6 +356,7 @@ class ConversationContext:
                 break
             if before <= hard_limit and not force:
                 # 主动摘要没有产生可用替代时，仍安全的原请求可以继续，不提交失败草稿。
+                keep_history()
                 return None
             await shorten("context_summary_context_overflow" if after > hard_limit else "context_summary_not_reduced")
         detail = diagnostics(draft)

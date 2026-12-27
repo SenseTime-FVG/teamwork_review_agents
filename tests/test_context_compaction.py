@@ -348,7 +348,8 @@ async def test_builtin_prompts_remain_complete_summary_reference(configured_app_
 def run_context(configured_app_factory, monkeypatch):
     """通过真实 HTTP 协议适配器验证运行器，禁止网络和真实工具执行。"""
 
-    async def run(handler, *, settings=None, output_size=2400, fallback=False, window=None, windows=None, idle=None):
+    async def run(handler, *, settings=None, output_size=2400, fallback=False, window=None, windows=None, idle=None,
+                  task_padding=0):
         config = configured_app_factory()
         config.runtime.context_compaction = settings or _settings()
         # 窗口归属 Provider，与压缩算法参数独立；默认测试使用小窗口。
@@ -367,8 +368,11 @@ def run_context(configured_app_factory, monkeypatch):
         calls, logs, snapshots = [], [], []
 
         async def execute(self, name, arguments, **kwargs):
+            """可按调用编号模拟不同大小的结果，避免误触重复结果去重。"""
+
             calls.append(arguments["index"])
-            return {"exit_code": 0, "stdout": "结果" + "x" * output_size}
+            size = output_size[arguments["index"]] if isinstance(output_size, list) else output_size
+            return {"exit_code": 0, "stdout": "结果" + "x" * size}
 
         async def log(stream, event_type, payload):
             logs.append((event_type, payload))
@@ -383,7 +387,8 @@ def run_context(configured_app_factory, monkeypatch):
         result = await CodexModelRunner(config, provider_id="a").run(
             run_id="context-run", root_run_id="context-run", parent_run_id=None,
             agent_name="code-reviewer", agent=agent, repository=config.repositories[0], context=None,
-            prompt="TASK-ORIGINAL：审核完成之前不得合并", process_environment={}, redactor=SecretRedactor(()),
+            prompt="TASK-ORIGINAL：审核完成之前不得合并" + "p" * task_padding,
+            process_environment={}, redactor=SecretRedactor(()),
             model_plan=resolve_model_plan(config, agent).selections, log_callback=log,
             model_snapshot_callback=snapshot,
         )
@@ -597,6 +602,149 @@ async def test_switch_to_smaller_model_rechecks_budget_and_keeps_plain_summary(r
     assert outcome.snapshots[-1]["context_window_tokens"] == 32000
     assert all(item["window_source"] == "provider:b" for item in outcome.snapshots[-1]["context_compactions"])
     assert SUMMARY_PREFIX.splitlines()[0] in json.dumps(normal[-1], ensure_ascii=False)
+
+
+async def test_provider_fallback_archives_large_history_before_full_fork(run_context):
+    """模拟四轮成功、第五轮主服务 500，备用服务以同一窗口重新估算后继续审核。"""
+
+    sizes = [3100, 22000, 15000, 220, 150, 210, 40500, 44800, 56400, 34500, 31700, 233805, 54300]
+    groups = [range(1), range(1, 5), range(5, 9), range(9, 13)]
+    measured = [16748, 17522, 27352, 60674]
+    primary, backup, files = [], [], []
+
+    async def handler(request):
+        """验证同一批证据可完整补读，已转存的结果不再封装，工具调用不重放。"""
+
+        body = json.loads(request.content)
+        if request.url.host == "a.example.test":
+            assert not _is_summary(body)
+            index = len(primary)
+            primary.append(body)
+            if index == 4:
+                assert estimate_tokens(body) > 345904
+                return httpx.Response(500, json={"error": {"code": "server_error"}})
+            return httpx.Response(200, json={
+                "output": [_turn(i)[0] for i in groups[index]], "usage": {"input_tokens": measured[index]},
+            })
+        backup.append(body)
+        assert estimate_tokens(body) + 256 <= 345904
+        if not _is_summary(body):
+            return _response("审核完成")
+        source = primary[-1]["input"]
+        restored = copy.deepcopy(body["input"][:-1])
+        for item in restored:
+            if item.get("type") != "function_call_output":
+                continue
+            result = json.loads(item["output"])
+            if "output_file" not in result:
+                continue
+            path = Path(result["output_file"]["path"])
+            files.append(path)
+            index = int(item["call_id"].split("-")[1])
+            assert "已重新执行" not in result["note"]
+            assert json.loads(path.read_text())["stdout"] == "结果" + "x" * sizes[index]
+            if index != 11:
+                item["output"] = path.read_text()
+        assert restored == source
+        return _response("已完成取证，继续审核。")
+
+    outcome = await run_context(handler, settings=ContextCompactionConfig(), output_size=sizes, task_padding=66000,
+                                fallback=True, window=350000)
+    assert outcome.result.status == "completed", outcome.result.error
+    assert outcome.calls == list(range(13)) and len(primary) == 5
+    assert [_is_summary(item) for item in backup] == [True, False]
+    assert len(files) == 2 and all(not path.exists() for path in files)
+    stored = [data for name, data in outcome.logs if name == "context.tool_output_stored"]
+    assert [data["call_id"] for data in stored] == ["call-11", "call-8"]
+    assert stored[-1]["reason"] == "context_budget" and stored[-1]["provider_id"] == "b"
+    detail = next(data for name, data in outcome.logs if name == "context.compacted")
+    assert detail["estimator"] == "utf8_bytes_conservative" and detail["summary_requests"] == 1
+    assert detail["before_estimated_tokens"] + detail["summary_prompt_headroom"] <= 345904
+
+
+async def test_archive_uses_escaped_size_and_leaves_existing_files_alone(tmp_path):
+    """需要转存多项时优先旧结果，保留较新的证据和已有文件引用。"""
+
+    context = _context()
+    store = ToolResultStore(tmp_path, SecretRedactor(()), diagnosis=True)
+    for index in range(4):
+        turn = _turn(index)
+        # 相同长度的转义正文按进入请求后的大小计算，已有引用即使很大也不能嵌套。
+        data = {"output_file": {"path": "x" * 30000}} if index == 0 else {"stdout": str(index) + "\n" * 6000}
+        turn[1]["output"] = json.dumps(data)
+        context.append_round(turn)
+    original = context.history()
+    archived = []
+
+    async def archive(call_id, text):
+        """只读诊断也必须能通过专用工具补读。"""
+
+        archived.append(call_id)
+        value, _ = store.prepare(text, inline_bytes=0, available_bytes=4096, historical=True)
+        assert "read_ci_tool_result" in json.loads(value)["read_hint"]
+        return value
+
+    # 转存一项后仍超限，转存两项后普通请求和交接请求都有余量。
+    async def summarize(payload):
+        """检查交接请求中的顺序、未转存的内容以及完整预算。"""
+
+        assert payload["input"][:3] == original[:3] and payload["input"][-3:-1] == original[-2:]
+        assert estimate_tokens(payload) + 256 <= 68000 - 512
+        return "已有文件可补读"
+
+    detail = await context.ensure_budget(model="m", request_fields={}, window=68000,
+                                         summarize=summarize, archive_output=archive)
+    assert archived == ["call-1", "call-2"] and detail["summary_requests"] == 1
+
+
+@pytest.mark.parametrize("mode", ["no_summary", "cancel", "empty", "storage", "too_large"])
+async def test_archived_history_commits_only_after_budget_validation(mode, tmp_path):
+    """同名模型切换 Provider 后隔离用量。转存、生成摘要或验收失败均不改动原历史。"""
+
+    context = _context()
+    store = ToolResultStore(tmp_path, SecretRedactor(()))
+    options = dict(model="same", request_fields={}, window=20000)
+    await context.ensure_budget(**options, provider_id="a", summarize=None)
+    turn = _turn(0)
+    turn[1]["output"] = json.dumps({"stdout": "中" * 8000}, ensure_ascii=False)
+    context.append_round(turn)
+    if mode != "no_summary":
+        # 不能转存的消息将触发摘要，或让请求在转存之后依然超限。
+        context.append_round([{"role": "assistant", "content": "a" * (21000 if mode == "too_large" else 13000)}])
+    original = context.history()
+    context.observe_input(original, {"input_tokens": 4000})
+    archived = []
+
+    async def archive(call_id, text):
+        """只允许转存这一个完整的结果。"""
+
+        archived.append(call_id)
+        if mode == "storage":
+            raise ToolResultError("存储失败")
+        return store.prepare(text, inline_bytes=0, available_bytes=4096, historical=True)[0]
+
+    async def summarize(payload):
+        """生成摘要时原历史仍完整可用。"""
+
+        assert context.history() == original and mode in {"cancel", "empty"}
+        assert estimate_tokens(payload) + 256 <= 19488
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        return ""
+
+    options.update(provider_id="b", archive_output=archive, summarize=summarize)
+    if mode == "no_summary":
+        assert await context.ensure_budget(**options) is None
+        reference = json.loads(context.history()[-1]["output"])["output_file"]
+        assert Path(reference["path"]).read_text() == turn[1]["output"]
+    else:
+        error = {"cancel": asyncio.CancelledError, "storage": ToolResultError}.get(mode, ContextCompactionError)
+        with pytest.raises(error) as caught:
+            await context.ensure_budget(**options)
+        if mode == "too_large":
+            assert caught.value.error_code == "context_summary_request_too_large"
+        assert context.history() == original
+    assert archived == ["call-0"] and context.compaction_count == 0
 
 
 async def test_accumulated_history_leaves_room_for_full_fork_and_result_files(run_context):

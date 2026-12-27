@@ -14,6 +14,18 @@ PARALLEL_READS = frozenset({
     "read_repository", "read_review_status", "read_ci_log", "read_ci_source", "read_ci_tool_result",
 })
 READ_LIMIT = 4
+_READ_FIELDS = {"action", "path", "query", "offset", "limit"}
+
+
+def batch_requests(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    """部分模型会自动补齐顶层单项字段。批量模式只读子项，不把占位值当成默认参数。"""
+
+    items = arguments.get("requests")
+    if (arguments.keys() - (_READ_FIELDS | {"requests"}) or not isinstance(items, list)
+            or not 1 <= len(items) <= READ_LIMIT
+            or any(not isinstance(item, dict) or item.keys() - _READ_FIELDS for item in items)):
+        raise ValueError("批量读取需要一至四个独立的 file、search 或 diff 请求")
+    return items
 
 
 async def ordered_tools(
@@ -63,7 +75,7 @@ def repository_reader() -> dict[str, Any]:
         "description": (
             "只读固定源提交，不含工作区改动。file 按路径读文件，search 按字面搜索，"
             "diff 查看相对固定目标的三点差异。offset 为零基行号。"
-            "优先用 action=batch，在 requests 里一次传入至多四个独立读取，结果按原顺序返回。"
+            "优先用 action=batch，仅使用 requests 里的参数，一次至多四个独立读取，结果按原顺序返回。"
         ),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": [*actions, "batch"]}, **fields,
