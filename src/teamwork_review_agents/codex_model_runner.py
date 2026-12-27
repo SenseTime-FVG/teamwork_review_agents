@@ -1091,6 +1091,19 @@ class CodexModelRunner:
                 "request_round": request_round,
             }))
 
+        async def archive_output(call_id: str, text: str) -> str:
+            """候选预算不足时只转存本次运行已有的脱敏结果，保留工具身份及补读方式。"""
+
+            check_stop()
+            output, reference = tool_results.prepare(text, inline_bytes=0, available_bytes=4096, historical=True)
+            await emit("system", "context.tool_output_stored", {
+                "call_id": call_id, "original_bytes": len(text.encode("utf-8")), "output_file": reference,
+                "reason": "context_budget", "request_round": request_round,
+                "provider_id": current_selection.provider_id if current_selection else self.provider_id,
+                "message": "为完整交接请求预留空间，已将历史工具结果转存为本轮可补读文件，未重新执行工具。",
+            })
+            return output
+
         # 不支持并行参数的候选只在本次运行中降级，不影响其他候选。
         serial_candidates: set[tuple[str, str]] = set()
         previous_diagnosis_error: tuple[str, str, str] | None = None
@@ -1196,7 +1209,7 @@ class CodexModelRunner:
                         model=model, provider_id=current_selection.provider_id,
                         request_fields={key: value for key, value in payload.items() if key != "input"},
                         window=window, summarize=summarize, force=force_compaction,
-                        diagnostic_callback=report_summary_rewrite,
+                        diagnostic_callback=report_summary_rewrite, archive_output=archive_output,
                     )
                     force_compaction = False
                     if compacted is not None:
@@ -1503,10 +1516,14 @@ class CodexModelRunner:
             async for call_index, call_id, output_text in ordered_tools(calls, execute_one):
                 check_stop()
                 # 工具结果也要为完整对话 fork 留出位置；大结果继续保存在可补读文件中。
-                result_shell = {"type": "function_call_output", "call_id": call_id, "output": ""}
+                # 提前计入本轮所有待返回结果的结构和调用编号，避免最后一项无处放置。
+                result_shells = [
+                    {"type": "function_call_output", "call_id": key, "output": ""}
+                    for key in call_ids[call_index:]
+                ]
                 result_request = {
                     **{key: value for key, value in payload.items() if key != "input"},
-                    "input": conversation.history() + round_items + [result_shell],
+                    "input": conversation.history() + round_items + result_shells,
                 }
                 settings = self.config.runtime.context_compaction
                 request_cost = conversation.request_cost(result_request)

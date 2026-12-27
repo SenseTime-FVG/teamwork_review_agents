@@ -42,14 +42,15 @@ class ToolResultStore:
         self._results: dict[str, Path | None] = {}
 
     def prepare(
-        self, text: str, *, inline_bytes: int, available_bytes: int,
+        self, text: str, *, inline_bytes: int, available_bytes: int, historical: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
         """能装下的普通结果完整返回，大结果返回完整文件引用与可选预览。"""
 
         text = self.redactor.text(text)
         raw = text.encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
-        repeated = len(raw) >= _REPEAT_THRESHOLD and digest in self._results
+        # 回退时转存已有正文没有重新执行工具，不能把转存提示成重复执行。
+        repeated = not historical and len(raw) >= _REPEAT_THRESHOLD and digest in self._results
         inline = len(raw) <= inline_bytes and estimate_tokens(text) <= available_bytes
         if inline and not repeated:
             if len(raw) >= _REPEAT_THRESHOLD:

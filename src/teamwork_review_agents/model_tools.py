@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent_reads import READ_LIMIT, read_command
+from .agent_reads import READ_LIMIT, batch_requests, read_command
 from .config import AgentConfig, AppConfig, RepositoryConfig
 from .managed_comments import ManagedCommentService
 from .managed_sandbox import wrap_managed_sandbox_command
@@ -224,12 +224,7 @@ class ModelToolExecutor:
         if name == "read_repository" and self.context:
             if arguments.get("action") != "batch":
                 return await self._read_repository(arguments, read_command(self.context, arguments))
-            items = arguments.get("requests")
-            if (set(arguments) != {"action", "requests"} or not isinstance(items, list)
-                    or not 1 <= len(items) <= READ_LIMIT
-                    or any(not isinstance(item, dict) or set(item) - {"action", "path", "query", "offset", "limit"}
-                           for item in items)):
-                raise ValueError("批量读取需要一至四个独立的 file、search 或 diff 请求")
+            items = batch_requests(arguments)
             # 先校验全部参数再启动进程。普通缺失文件单独报错，沙盒、输出保护或取消则收回整批。
             plans = [read_command(self.context, item) for item in items]
 

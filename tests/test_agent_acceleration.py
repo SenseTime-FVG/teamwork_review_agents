@@ -322,17 +322,23 @@ async def test_batched_repository_reads_share_slots(configured_app_factory, snap
     items = [{"action": "file", "path": "feature"}, {"action": "search", "query": "feature"},
              {"action": "diff", "limit": 1}, {"action": "file", "path": "missing"}]
 
-    async def batch(requests):
+    async def batch(requests, **fields):
         """通过公开的模型工具入口调用。"""
 
-        return await executor.execute("read_repository", {"action": "batch", "requests": requests})
+        return await executor.execute("read_repository", {"action": "batch", "requests": requests, **fields})
 
     for bad in [[], items * 2, items[:1] + [{"action": "file", "path": "../escape"}],
-                [{"action": "batch", "requests": items}]]:
+                [{"action": "batch", "requests": items}], [{"action": "diff", "ref": "other"}]]:
         with pytest.raises(ValueError):
             await batch(bad)
+    with pytest.raises(ValueError):
+        await batch(items, ref="other")
     assert not started
-    first, second = await asyncio.gather(batch(items), batch(items))
+    # 模型自动补全顶层字段时，仍只按子项独立读取和分页。
+    first, second = await asyncio.gather(
+        batch(items, path="", query="", offset=0, limit=1),
+        batch(items, path="missing", query="ignored", offset=100, limit=100),
+    )
     assert first == second and started == 8 and peak == 4 and active == 0
     file, search, diff, missing = first["results"]
     assert file["lines"] == ["feature 7"] and "feature 7" in search["lines"][0]
