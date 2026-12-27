@@ -204,7 +204,8 @@ async def test_non_effort_errors_do_not_retry_effort(run_effort, status, param):
         return httpx.Response(status, json={"error": {"param": param, "code": "unsupported_value"}})
 
     outcome = await run_effort(handler)
-    assert calls == ["max"]
+    # 临时 500 只在原服务按原档位重试一次，其他错误仍只发送一次。
+    assert calls == (["max", "max"] if status == 500 else ["max"])
     assert outcome.result.status == "failed"
     assert outcome.snapshots[-1]["reasoning_downgrades"] == []
 

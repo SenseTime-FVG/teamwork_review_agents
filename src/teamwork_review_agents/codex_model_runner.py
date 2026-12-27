@@ -1016,8 +1016,8 @@ class CodexModelRunner:
         async def request_model(payload: dict[str, Any], callback: Any, *, phase: str = "inference") -> dict[str, Any]:
             """请求超时先交回退链处理，避免被运行级 idle 看门狗抢先取消。"""
 
-            nonlocal request_attempt
-            request_attempt += 1
+            received_event = False
+            summary_limit = self.config.runtime.context_compaction.max_compaction_requests
             provider = current_selection.provider if current_selection else self.provider
             semaphore = self._semaphore_for(
                 current_selection.provider_id if current_selection else self.provider_id,
@@ -1029,6 +1029,9 @@ class CodexModelRunner:
             async def diagnostic(kind: str, details: dict[str, Any]) -> None:
                 """请求阶段只记录安全元数据，不把日志写入算作模型进展。"""
 
+                nonlocal received_event
+                if kind == "model.request_first_event":
+                    received_event = True
                 await emit("system", kind, {
                     **details, "request_round": request_round, "request_attempt": request_attempt,
                     "provider_id": current_selection.provider_id if current_selection else self.provider_id,
@@ -1037,11 +1040,48 @@ class CodexModelRunner:
                     "idle_timeout_seconds": idle_seconds, "request_timeout_seconds": total_seconds,
                 })
 
-            return await run_model_request(
-                lambda receive: client.create_response(payload, event_callback=receive),
-                callback=callback, emit=diagnostic, idle_seconds=idle_seconds,
-                total_seconds=total_seconds, semaphore=semaphore,
-            )
+            async def send() -> dict[str, Any]:
+                """每次发送独立申请并发名额，摘要重试也受配置的请求上限约束。"""
+
+                nonlocal request_attempt, summary_attempts
+                check_stop()
+                if phase == "compaction":
+                    if summary_attempts >= summary_limit:
+                        raise ContextCompactionError(
+                            "压缩请求已达到本次上限，原历史保留", error_code="context_compaction_request_limit",
+                        )
+                    summary_attempts += 1
+                request_attempt += 1
+                return await run_model_request(
+                    lambda receive: client.create_response(payload, event_callback=receive),
+                    callback=callback, emit=diagnostic, idle_seconds=idle_seconds,
+                    total_seconds=total_seconds, semaphore=semaphore,
+                )
+
+            try:
+                return await send()
+            except (ModelProviderRequestError, CodexUpstreamError) as exc:
+                # 仅本轮首选服务在未开始返回内容时原样重发一次。第二次异常交回既有回退链。
+                if (current_index != primary_index or exc.status_code != 500 or received_event
+                        or exc.fallbackable is False or exc.quota_exhausted or exc.context_length_exceeded
+                        or exc.reasoning_effort_rejected
+                        or (phase == "compaction" and summary_attempts >= summary_limit)):
+                    raise
+                check_stop()
+                failure = {
+                    "provider_id": current_selection.provider_id if current_selection else self.provider_id,
+                    "model": model, "reasoning_effort": reasoning_effort, "request_round": request_round,
+                    "request_attempt": request_attempt, "phase": phase, "http_status": 500,
+                    "status": "failed", "quota_exhausted": False, "reason": redactor.text(str(exc)),
+                }
+                attempts.append(failure)
+                await emit("system", "model.attempt_failed", failure)
+                await diagnostic("model.request_retry", {
+                    "http_status": 500, "message": "主服务返回 HTTP 500，稍后在原服务重试当前请求一次。",
+                })
+            # 退避时不占用模型名额，取消后不会发送第二次请求。
+            await asyncio.sleep(min(0.5, idle_seconds / 4))
+            return await send()
 
         async def summarize(payload: dict[str, Any]) -> str:
             """摘要只产生交接文本，不能执行工具或冒充正常 Agent 回复。"""
@@ -1119,6 +1159,7 @@ class CodexModelRunner:
             if round_index and not await activate(0):
                 await save_snapshot()
                 raise RuntimeError("本次运行的模型候选均已耗尽额度或不可用")
+            primary_index = current_index
             remaining_rounds = max_tool_rounds - round_index
             round_budget_hint = ""
             if remaining_rounds <= _TOOL_ROUND_WARNING_REMAINING:
@@ -1171,7 +1212,6 @@ class CodexModelRunner:
                     "model": model,
                     # 提醒仅作用于当前请求，不伪造用户消息或改写持久对话。
                     "instructions": instructions + ("\n\n" + round_budget_hint if round_budget_hint else ""),
-                    "input": conversation.history(),
                     "tools": tools,
                     "tool_choice": "none" if report_only else "auto",
                     "parallel_tool_calls": bool(
@@ -1200,6 +1240,7 @@ class CodexModelRunner:
                 round_message_keys.clear()
                 round_message_parts.clear()
                 request_phase = "compaction"
+                summary_attempts = 0
                 try:
                     # 当前候选已由统一解析器展开；回退时立即使用新候选自己的预算。
                     assert current_selection is not None
@@ -1207,7 +1248,7 @@ class CodexModelRunner:
                     window_source = current_selection.context_window_source
                     compacted = await conversation.ensure_budget(
                         model=model, provider_id=current_selection.provider_id,
-                        request_fields={key: value for key, value in payload.items() if key != "input"},
+                        request_fields=payload,
                         window=window, summarize=summarize, force=force_compaction,
                         diagnostic_callback=report_summary_rewrite, archive_output=archive_output,
                     )

@@ -620,7 +620,7 @@ async def test_provider_fallback_archives_large_history_before_full_fork(run_con
             assert not _is_summary(body)
             index = len(primary)
             primary.append(body)
-            if index == 4:
+            if index in (4, 5):
                 assert estimate_tokens(body) > 345904
                 return httpx.Response(500, json={"error": {"code": "server_error"}})
             return httpx.Response(200, json={
@@ -645,13 +645,19 @@ async def test_provider_fallback_archives_large_history_before_full_fork(run_con
             assert json.loads(path.read_text())["stdout"] == "结果" + "x" * sizes[index]
             if index != 11:
                 item["output"] = path.read_text()
+            else:
+                # 预算紧张时已有引用的预览可以缩减，原路径、校验值及补读方式必须不变。
+                old = next(entry for entry in source if entry.get("type") == "function_call_output"
+                           and entry["call_id"] == item["call_id"])
+                assert result == {k: v for k, v in json.loads(old["output"]).items() if not k.startswith("preview_")}
+                item["output"] = old["output"]
         assert restored == source
         return _response("已完成取证，继续审核。")
 
     outcome = await run_context(handler, settings=ContextCompactionConfig(), output_size=sizes, task_padding=66000,
                                 fallback=True, window=350000)
     assert outcome.result.status == "completed", outcome.result.error
-    assert outcome.calls == list(range(13)) and len(primary) == 5
+    assert outcome.calls == list(range(13)) and len(primary) == 6 and primary[-1] == primary[-2]
     assert [_is_summary(item) for item in backup] == [True, False]
     assert len(files) == 2 and all(not path.exists() for path in files)
     stored = [data for name, data in outcome.logs if name == "context.tool_output_stored"]
@@ -695,6 +701,84 @@ async def test_archive_uses_escaped_size_and_leaves_existing_files_alone(tmp_pat
     detail = await context.ensure_budget(model="m", request_fields={}, window=68000,
                                          summarize=summarize, archive_output=archive)
     assert archived == ["call-1", "call-2"] and detail["summary_requests"] == 1
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("mode", ["shorten", "remove", "cancel"])
+async def test_reference_previews_fit_fork_without_losing_evidence(tmp_path, existing, mode):
+    """模拟差 73 字节和只够放引用的窗口，保留文件内容、校验值、补读入口和失败原子性。"""
+
+    context = _context(_settings(keep_recent_rounds=0))
+    store = ToolResultStore(tmp_path, SecretRedactor(()))
+    text = json.dumps({"stdout": '测"试\n' * 3000, "exit_code": 0}, ensure_ascii=False)
+    output, ref = store.prepare(text, inline_bytes=0, available_bytes=4096, historical=True)
+    full = json.loads(output)
+    metadata = {k: v for k, v in full.items() if not k.startswith("preview_")}
+    turn = _turn(0)
+    turn[-1]["output"] = output if existing else text
+    context.append_round(turn)
+    original = context.history()
+    sample = copy.deepcopy(original)
+    sample[-1]["output"] = output if mode == "shorten" else json.dumps(metadata, ensure_ascii=False)
+    size = estimate_tokens(summary_payload("m", sample, {}, 512, shortening=True)) + 256
+    window = size + 512 - (73 if mode == "shorten" else 0)
+
+    async def archive(call_id, body):
+        """新转存文件也应支持二次缩减预览。"""
+
+        assert not existing and call_id == "call-0" and body == text
+        return output
+
+    async def summarize(payload):
+        """交接只看到能装下的预览，原始证据仍可逐字读取。"""
+
+        assert context.history() == original
+        result = json.loads(payload["input"][-2]["output"])
+        assert {k: v for k, v in result.items() if not k.startswith("preview_")} == metadata
+        assert Path(ref["path"]).read_text(encoding="utf-8") == text
+        if mode == "shorten":
+            assert full["preview_head"].startswith(result["preview_head"])
+            assert full["preview_tail"].endswith(result["preview_tail"])
+            assert 0 < len(result["preview_head"].encode()) <= 128
+        else:
+            assert result == metadata
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        return "已保留文件引用。"
+
+    options = dict(model="m", window=window, request_fields={}, summarize=summarize, archive_output=archive,
+                   force=True)
+    if mode == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await context.ensure_budget(**options)
+        assert context.history() == original
+    else:
+        detail = await context.ensure_budget(**options)
+        assert detail["summary_request_estimated_tokens"] <= window - 512
+
+
+async def test_foreign_reasoning_filtered_before_budget_and_after_compaction():
+    """隔离发生在估算之前。交接保留的近期回合在切回后仍归属原 Provider。"""
+
+    context = _context()
+    options = dict(model="same", window=16000, request_fields={})
+    await context.ensure_budget(provider_id="a", summarize=None, **options)
+    private = {"type": "reasoning", "id": "rs_original", "encrypted_content": "x" * 20000}
+    context.append_round(_turn(0))
+    context.append_round([private, *_turn(1, 300)])
+
+    async def summarize(payload):
+        """备用服务只能接收可移植的消息，超大推理项不触发转存或拒绝。"""
+
+        assert payload["input"][:-1] == [*context.fixed_messages, *_turn(0), *_turn(1, 300)]
+        return "旧回合已完成"
+
+    result = await context.ensure_budget(provider_id="b", summarize=summarize, force=True, **options)
+    assert result["retained_rounds"] == 1 and private not in context.history()
+    context.append_round([{"type": "reasoning", "id": "rs_b"}, *_turn(2, 200)])
+    await context.ensure_budget(provider_id="a", model="same", window=80000, request_fields={}, summarize=None)
+    assert [i for i in context.history() if i.get("type") == "reasoning"] == [private]
+    assert context.history()[-4:] == [*_turn(1, 300), *_turn(2, 200)]
 
 
 @pytest.mark.parametrize("mode", ["no_summary", "cancel", "empty", "storage", "too_large"])
@@ -773,6 +857,30 @@ async def test_accumulated_history_leaves_room_for_full_fork_and_result_files(ru
     assert outcome.calls == [0, 1] and len(summaries) == 1
     assert paths and all(not path.exists() for path in paths)
     assert any(event == "context.tool_output_stored" for event, _ in outcome.logs)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_summary_500_retry_obeys_request_limit(run_context, limit):
+    """普通摘要的 500 可原样重发，配置限制为一次时直接转交备用。"""
+
+    normal, summaries = [], []
+
+    async def handler(request):
+        """第一次交接失败，下一次成功。"""
+
+        body = json.loads(request.content)
+        if _is_summary(body):
+            summaries.append(body)
+            if len(summaries) == 1:
+                return httpx.Response(500, json={"error": {"code": "server_error"}})
+            return _response("交接完成")
+        normal.append(body)
+        return _tool(len(normal)) if len(normal) <= 2 else _response("完成")
+
+    outcome = await run_context(handler, fallback=True, settings=_settings(max_compaction_requests=limit))
+    assert outcome.result.status == "completed" and outcome.calls == [1, 2]
+    assert [body["model"] for body in summaries] == ["gpt-a", "gpt-b" if limit == 1 else "gpt-a"]
+    assert summaries[0]["input"] == summaries[1]["input"]
 
 
 @pytest.mark.parametrize("quota", [True, False])
