@@ -1262,6 +1262,13 @@ class CodexModelRunner:
                         await emit("system", "context.compacted", redactor.data(compacted))
                         await save_snapshot()
                     payload["input"] = conversation.history()
+                    if conversation.inherited_estimate is not None:
+                        await emit("system", "context.input_estimate_reused", {
+                            "provider_id": current_selection.provider_id, "model": model,
+                            "request_round": request_round, "context_window_tokens": window,
+                            "estimated_input_tokens": conversation.inherited_estimate,
+                            "message": "切换后首次推理参考上轮实测输入，新增内容单独估算。",
+                        })
                     request_phase = "inference"
                     check_stop()
                     response = await request_model(payload, receive_event)
@@ -1409,6 +1416,7 @@ class CodexModelRunner:
             response_id = str(response.get("id") or response_id or "") or None
             response_usage = response.get("usage")
             # 先记录单轮实测值，再合并计费用量；摘要和失败请求不进入预算校准。
+            used_previous_input = conversation.inherited_estimate is not None
             conversation.observe_input(payload["input"], response_usage)
             if isinstance(response_usage, dict):
                 usage = _merge_usage(usage, response_usage)
@@ -1579,6 +1587,10 @@ class CodexModelRunner:
                 available = window - settings.reserved_output_tokens - request_cost - 512
                 # 同回合多工具给后续结果留出位置，不能让首个正文挤掉后续文件引用。
                 available //= len(calls) - call_index
+                if used_previous_input:
+                    # 新服务可能未返回用量，按字节重算时连引用都放不下。先在本地保留结果，
+                    # 下一次请求仍须通过完整预算检查，不能继续借用上一服务的估算。
+                    available = max(available, 4096)
                 model_output, reference = tool_results.prepare(
                     output_text,
                     inline_bytes=self.config.runtime.context_compaction.tool_output_inline_bytes,

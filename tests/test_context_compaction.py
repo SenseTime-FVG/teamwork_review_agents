@@ -604,8 +604,9 @@ async def test_switch_to_smaller_model_rechecks_budget_and_keeps_plain_summary(r
     assert SUMMARY_PREFIX.splitlines()[0] in json.dumps(normal[-1], ensure_ascii=False)
 
 
-async def test_provider_fallback_archives_large_history_before_full_fork(run_context):
-    """模拟四轮成功、第五轮主服务 500，备用服务以同一窗口重新估算后继续审核。"""
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_provider_fallback_reuses_usage_then_recovers_if_rejected(run_context, overflow):
+    """第五轮主服务失败，异名备用模型先参考实测值；明确超限才转存历史并进行交接。"""
 
     sizes = [3100, 22000, 15000, 220, 150, 210, 40500, 44800, 56400, 34500, 31700, 233805, 54300]
     groups = [range(1), range(1, 5), range(5, 9), range(9, 13)]
@@ -627,6 +628,10 @@ async def test_provider_fallback_archives_large_history_before_full_fork(run_con
                 "output": [_turn(i)[0] for i in groups[index]], "usage": {"input_tokens": measured[index]},
             })
         backup.append(body)
+        if len(backup) == 1:
+            assert not _is_summary(body) and body["input"] == primary[-1]["input"]
+            assert estimate_tokens(body) > 345904
+            return _overflow() if overflow else _response("审核完成")
         assert estimate_tokens(body) + 256 <= 345904
         if not _is_summary(body):
             return _response("审核完成")
@@ -658,9 +663,16 @@ async def test_provider_fallback_archives_large_history_before_full_fork(run_con
                                 fallback=True, window=350000)
     assert outcome.result.status == "completed", outcome.result.error
     assert outcome.calls == list(range(13)) and len(primary) == 6 and primary[-1] == primary[-2]
-    assert [_is_summary(item) for item in backup] == [True, False]
-    assert len(files) == 2 and all(not path.exists() for path in files)
+    reused = [data for name, data in outcome.logs if name == "context.input_estimate_reused"]
+    assert len(reused) == 1 and reused[0]["provider_id"] == "b"
+    assert measured[-1] < reused[0]["estimated_input_tokens"] < 315000
     stored = [data for name, data in outcome.logs if name == "context.tool_output_stored"]
+    if not overflow:
+        assert len(backup) == 1 and [data["call_id"] for data in stored] == ["call-11"]
+        assert not any(name == "context.compacted" for name, _ in outcome.logs)
+        return
+    assert [_is_summary(item) for item in backup] == [False, True, False]
+    assert len(files) == 2 and all(not path.exists() for path in files)
     assert [data["call_id"] for data in stored] == ["call-11", "call-8"]
     assert stored[-1]["reason"] == "context_budget" and stored[-1]["provider_id"] == "b"
     detail = next(data for name, data in outcome.logs if name == "context.compacted")
@@ -783,7 +795,7 @@ async def test_foreign_reasoning_filtered_before_budget_and_after_compaction():
 
 @pytest.mark.parametrize("mode", ["no_summary", "cancel", "empty", "storage", "too_large"])
 async def test_archived_history_commits_only_after_budget_validation(mode, tmp_path):
-    """同名模型切换 Provider 后隔离用量。转存、生成摘要或验收失败均不改动原历史。"""
+    """同名模型的首请求可借用实测值。后续缺少用量则保守转存，失败时保留历史。"""
 
     context = _context()
     store = ToolResultStore(tmp_path, SecretRedactor(()))
@@ -817,6 +829,9 @@ async def test_archived_history_commits_only_after_budget_validation(mode, tmp_p
         return ""
 
     options.update(provider_id="b", archive_output=archive, summarize=summarize)
+    assert await context.ensure_budget(**options) is None
+    assert context.inherited_estimate is not None and not archived and context.history() == original
+    context.observe_input(original, None)
     if mode == "no_summary":
         assert await context.ensure_budget(**options) is None
         reference = json.loads(context.history()[-1]["output"])["output_file"]
@@ -1147,7 +1162,7 @@ async def test_measured_prefix_saves_compaction_and_resets_after_summary():
 
 @pytest.mark.parametrize("invalid", [None, {}, {"input_tokens": True}, {"input_tokens": 1}, {"input_tokens": -1}, {"input_tokens": 40000}])
 async def test_usage_calibration_isolated_and_conservative(invalid):
-    """异常用量、前缀变更和同名模型更换供应商都不能沿用历史折扣。"""
+    """异常用量或前缀变更不抵扣，跨服务的首次估算不会变成实测样本。"""
 
     context = _context()
     options = dict(model="m", request_fields={}, window=24000, summarize=None)
@@ -1161,9 +1176,114 @@ async def test_usage_calibration_isolated_and_conservative(invalid):
     assert context.request_cost(changed) == estimate_tokens(changed)
     context.observe_input(history, invalid)
     assert context.request_cost(payload) == estimate_tokens(payload)
-    context.observe_input(history, {"input_tokens": 2200})
     await context.ensure_budget(provider_id="b", **options)
+    assert context.inherited_estimate is None
+    context.observe_input(history, {"input_tokens": 2200})
+    await context.ensure_budget(provider_id="a", **options)
+    assert context.inherited_estimate is not None
     assert context.request_cost(payload) == estimate_tokens(payload)
+
+
+@pytest.mark.parametrize("provider,model", [("b", "m1"), ("a", "m2"), ("b", "m2")])
+async def test_switched_input_uses_only_the_last_real_sample(provider, model):
+    """同名或异名模型第一次共用历史，后续校准只认当前模型实测值，不能连续转借。"""
+
+    context = _context()
+    options = dict(request_fields={"instructions": "新服务指令" * 20}, window=60000, summarize=None)
+    await context.ensure_budget(model="m1", provider_id="a", **options)
+    context.append_round(_turn(0, 16000))
+    shared = context.history()
+    context.observe_input(shared, {"input_tokens": 5000})
+    context.append_round(_turn(1, 3000))
+    await context.ensure_budget(model=model, provider_id=provider, **options)
+    request = {**options["request_fields"], "input": context.history()}
+    # 前缀按实测量加 10% 估算，后续回合、固定字段和额外安全余量全额计入。
+    assert context.inherited_estimate == estimate_tokens(request) - estimate_tokens(shared) + 5500 + 256
+    await context.ensure_budget(model="m3", provider_id="c", **options)
+    assert context.inherited_estimate is None
+    assert context.request_cost(request) == estimate_tokens(request)
+    context.observe_input(request["input"], {"input_tokens": 10000})
+    await context.ensure_budget(model="m3", provider_id="c", **options)
+    assert context.inherited_estimate is None
+    assert context.request_cost(request) == estimate_tokens(request) - estimate_tokens(request["input"]) + 11000
+
+
+async def test_switch_charges_restored_private_items_and_rejects_changed_history():
+    """跨服务校准排除专属记录，切回时对重现的记录全额估算；正文变化则不再校准。"""
+
+    context = _context()
+    options = dict(model="m", request_fields={}, window=90000, summarize=None)
+    await context.ensure_budget(provider_id="a", **options)
+    private = {"type": "reasoning", "id": "rs_a", "encrypted_content": "x" * 8000}
+    context.append_round([private, *_turn(0, 16000)])
+    context.observe_input(context.history(), {"input_tokens": 5000})
+    await context.ensure_budget(provider_id="b", **options)
+    public = context.history()
+    assert private not in public
+    assert context.inherited_estimate == estimate_tokens({"input": public}) - estimate_tokens(public) + 5500 + 256
+    context.observe_input(public, {"input_tokens": 6000})
+    context.append_round(_turn(1, 1000))
+    await context.ensure_budget(provider_id="a", **options)
+    restored = context.history()
+    assert private in restored
+    assert context.inherited_estimate == estimate_tokens({"input": restored}) - estimate_tokens(public) + 6600 + 256
+    context.observe_input(restored, {"input_tokens": 6000})
+    context.rounds[0][-1]["output"] += "新证据"
+    await context.ensure_budget(provider_id="b", **options)
+    assert context.inherited_estimate is None
+
+
+async def test_switched_input_respects_smaller_window_and_output_reserve():
+    """新模型的窗口不够时先交接，不能用原模型的大窗口放行。"""
+
+    context = _context()
+    options = dict(request_fields={}, provider_id="a", summarize=None)
+    await context.ensure_budget(model="large", window=80000, **options)
+    context.append_round(_turn(0, 24000))
+    context.observe_input(context.history(), {"input_tokens": 8000})
+    with pytest.raises(ContextCompactionError) as caught:
+        await context.ensure_budget(model="small", window=8000, **options)
+    assert caught.value.error_code == "context_summary_request_too_large"
+    assert caught.value.diagnostics["input_budget"] == 8000 - 512
+    assert context.inherited_estimate is None
+
+
+@pytest.mark.parametrize("usage", [{"input_tokens": 10100}, None])
+async def test_backup_second_request_uses_own_usage_or_archives(run_context, usage):
+    """主服务耗尽后留在备用模型。首轮未报用量时先保留新工具结果，再按字节重新验算。"""
+
+    primary, backup = [], []
+
+    async def handler(request):
+        """前三轮产生大量不同的可复查结果，第四轮切换服务。"""
+
+        body = json.loads(request.content)
+        if body["model"] == "gpt-a":
+            primary.append(body)
+            if len(primary) == 4:
+                return httpx.Response(429, json={"error": {"code": "insufficient_quota"}})
+            return httpx.Response(200, json={
+                "output": [_turn(len(primary) - 1)[0]], "usage": {"input_tokens": estimate_tokens(body) // 4},
+            })
+        if _is_summary(body):
+            assert usage is None and estimate_tokens(body) + 256 <= 32000 - 512
+            return _response("已读取四项结果。")
+        backup.append(body)
+        if len(backup) == 1:
+            assert estimate_tokens(body) > 32000
+            return httpx.Response(200, json={"output": [_turn(3)[0]], "usage": usage})
+        if usage is None:
+            assert estimate_tokens(body) + 256 <= 32000 - 512
+        else:
+            assert estimate_tokens(body) > 32000 and len(body["input"]) == len(backup[0]["input"]) + 2
+        return _response("审核完成")
+
+    outcome = await run_context(handler, fallback=True, window=32000, settings=_settings(trigger_ratio=0.9),
+                                output_size=[12500, 12000, 11800, 650])
+    assert outcome.result.status == "completed", outcome.result.error
+    assert outcome.calls == [0, 1, 2, 3] and len(backup) == 2
+    assert sum(kind == "context.input_estimate_reused" for kind, _ in outcome.logs) == 1
+    assert any(kind == "context.tool_output_stored" for kind, _ in outcome.logs) == (usage is None)
 
 
 async def test_runner_measures_input_per_request_without_skipping_duplicate_commands(run_context):
