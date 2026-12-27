@@ -31,34 +31,76 @@ DiagnosticCallback = Callable[[dict[str, Any]], Awaitable[None]]
 ArchiveOutput = Callable[[str, str], Awaitable[str]]
 
 
+def _reduce_previews(items: list[dict[str, Any]], excess: int) -> int:
+    """只处理运行器的完整文件引用。先缩短首尾预览，仍放不下再去掉预览。"""
+
+    for limit in (128, 0):
+        for item in items:
+            if excess <= 0:
+                return excess
+            text = item["output"]
+            data = json.loads(text)
+            ref = data.get("output_file") if isinstance(data, dict) else None
+            if not (isinstance(ref, dict) and {"path", "sha256", "bytes"} <= ref.keys() and "read_hint" in data):
+                continue
+            for key in ("preview_head", "preview_tail"):
+                if not limit:
+                    data.pop(key, None)
+                elif isinstance(data.get(key), str):
+                    raw = data[key].encode("utf-8")
+                    part = raw[:limit] if key == "preview_head" else raw[-limit:]
+                    data[key] = part.decode("utf-8", errors="ignore")
+            # 外层请求还会转义工具 JSON，按最终请求的差额判断是否可以停止。
+            output = json.dumps(data, ensure_ascii=False)
+            saved = estimate_tokens(text) - estimate_tokens(output)
+            if saved > 0:
+                item["output"] = output
+                excess -= saved
+    return excess
+
+
 async def _archive_tool_outputs(
-    rounds: list[list[dict[str, Any]]], excess: int, archive: ArchiveOutput,
+    rounds: list[list[dict[str, Any]]], excess: int, archive: ArchiveOutput | None,
 ) -> list[list[dict[str, Any]]]:
     """只在副本上转存大正文，优先节省最多空间。相同大小时按历史顺序处理。"""
 
     staged = copy.deepcopy(rounds)
     candidates = []
+    references = []
     for turn in staged:
         for item in turn:
             text = item.get("output")
             if item.get("type") != "function_call_output" or not isinstance(text, str):
                 continue
-            if len(text.encode("utf-8")) < 8 * 1024:
+            large = len(text.encode("utf-8")) >= 8 * 1024
+            if not large and '"output_file"' not in text:
                 continue
             # 只转存运行器生成的 JSON 工具结果，已有文件引用和其他协议内容保持原样。
             try:
                 data = json.loads(text)
             except ValueError:
                 continue
-            if isinstance(data, dict) and "output_file" not in data:
+            if not isinstance(data, dict):
+                continue
+            if "output_file" in data:
+                references.append(item)
+            elif large:
                 candidates.append((estimate_tokens(text), item))
+    # 优先让已有引用变短，尽量不把更多完整证据移出模型输入。
+    excess = _reduce_previews(references, excess)
+    if excess <= 0 or archive is None:
+        return staged
+    new_references = []
     for size, item in sorted(candidates, key=lambda pair: pair[0], reverse=True):
         output = await archive(item["call_id"], item["output"])
         # 只替换字符串值，差额需包含它嵌入外层 JSON 后的转义开销。
         item["output"] = output
+        new_references.append(item)
         excess -= size - estimate_tokens(output)
         if excess <= 0:
             break
+    if excess > 0:
+        _reduce_previews(new_references, excess)
     return staged
 
 
@@ -132,6 +174,8 @@ class ConversationContext:
         self.fixed_messages = copy.deepcopy(fixed_messages)
         self.settings = settings
         self.rounds: list[list[dict[str, Any]]] = []
+        # 来源只存于运行内，绝不向模型消息添加私有字段。
+        self._round_providers: list[str] = []
         self.summary = ""
         self.compaction_count = 0
         # 同一对话只追加完整回合。仅抵扣上次实测的输入前缀，新增内容一律按原字节预算计算。
@@ -176,11 +220,20 @@ class ConversationContext:
         return self._history(self.summary, self.rounds)
 
     def _history(self, summary: str, rounds: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-        """摘要替换旧回合，不影响固定消息和近期回合的角色结构。"""
+        """完整历史和近期尾部共用来源映射。切换服务只过滤请求副本，保留原服务自己的推理项。"""
 
-        return copy.deepcopy(self.fixed_messages + (
-            [_summary_item(summary)] if summary else []
-        ) + [item for turn in rounds for item in turn])
+        provider = self._candidate[0] if self._candidate else ""
+        owners = self._round_providers[len(self.rounds) - len(rounds):]
+        history = self.fixed_messages + ([_summary_item(summary)] if summary else [])
+        for owner, turn in zip(owners, rounds, strict=True):
+            for item in turn:
+                if owner != provider and (
+                    item.get("type") in {"reasoning", "compaction"}
+                    or (item.get("type") == "item_reference" and str(item.get("id")).startswith("rs_"))
+                ):
+                    continue
+                history.append(item)
+        return copy.deepcopy(history)
 
     def append_round(self, items: list[dict[str, Any]]) -> None:
         """只接受调用及结果完整配对的已完成回合。"""
@@ -190,6 +243,7 @@ class ConversationContext:
         if sorted(calls) != sorted(outputs) or len(set(calls)) != len(calls):
             raise ContextCompactionError("模型历史中的工具调用与结果未完整配对，不能压缩")
         self.rounds.append(copy.deepcopy(items))
+        self._round_providers.append(self._candidate[0] if self._candidate else "")
 
     async def ensure_budget(
         self, *, model: str, request_fields: dict[str, Any], window: int,
@@ -200,12 +254,13 @@ class ConversationContext:
     ) -> dict[str, Any] | None:
         """先生成完整候选摘要再原子替换；异常或取消时不丢弃原历史。"""
 
-        if not self.settings.enabled:
-            return None
+        # 即使用户关闭摘要，也必须隔离不同服务返回的推理记录。
         candidate_key = (provider_id, model, window)
         if self._candidate != candidate_key:
             self._candidate = candidate_key
             self._clear_measurement()
+        if not self.settings.enabled:
+            return None
         settings = self.settings
         hard_limit = window - settings.reserved_output_tokens
         rounds = self.rounds
@@ -235,7 +290,7 @@ class ConversationContext:
 
         # 除输出预留外，还为末尾交接及可能的收短提示留出空间。
         summary_headroom = max(0, self.request_cost(make_payload(shortening=True)) + 256 - before)
-        if archive_output and before + summary_headroom > hard_limit:
+        if before + summary_headroom > hard_limit:
             # 回退后旧 Provider 的实测值不可用。转存会改变前缀，按未抵扣的完整请求计算缺口。
             excess = cost(source_history) + summary_headroom - hard_limit
             rounds = await _archive_tool_outputs(rounds, excess, archive_output)
@@ -362,6 +417,7 @@ class ConversationContext:
         detail = diagnostics(draft)
         self.summary = draft
         self.rounds = tail
+        self._round_providers = self._round_providers[len(prefix):]
         self.compaction_count += 1
         self._clear_measurement()
         return {

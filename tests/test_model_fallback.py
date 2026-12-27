@@ -181,6 +181,7 @@ def fallback_harness(configured_app_factory, monkeypatch):
             partial(ExternalModelClient, transport=httpx.MockTransport(handler)),
         )
         tool_calls = []
+        retry_started = asyncio.Event()
 
         async def execute(self, name, arguments, **kwargs):
             tool_calls.append(arguments["index"])
@@ -201,6 +202,8 @@ def fallback_harness(configured_app_factory, monkeypatch):
 
             async def log_callback(stream, event_type, payload):
                 logs.append((event_type, payload))
+                if event_type == "model.request_retry":
+                    retry_started.set()
 
             result = await runner.run(
                 run_id=run_id, root_run_id=run_id, parent_run_id=None,
@@ -210,9 +213,131 @@ def fallback_harness(configured_app_factory, monkeypatch):
             )
             return SimpleNamespace(result=result, snapshots=snapshots, logs=logs)
 
-        return SimpleNamespace(run=run, config=config, tool_calls=tool_calls)
+        return SimpleNamespace(run=run, config=config, tool_calls=tool_calls, retry_started=retry_started)
 
     return create
+
+
+async def test_primary_500_retries_only_current_request(fallback_harness):
+    """原服务恢复时不切换候选，也不重新执行已完成工具。"""
+
+    calls = []
+
+    async def handler(request):
+        """第二轮短暂失败一次。"""
+
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return _tool_response(0)
+        if len(calls) == 2:
+            return httpx.Response(500, json={"error": {"code": "do_request_failed"}})
+        return _completed()
+
+    h = fallback_harness(handler)
+    outcome = await h.run()
+    assert outcome.result.status == "completed" and h.tool_calls == [0]
+    assert len(calls) == 3 and calls[1] == calls[2] and calls[2]["model"] == "gpt-a"
+    assert not any(kind == "model.fallback" for kind, _ in outcome.logs)
+    retries = [data for kind, data in outcome.logs if kind == "model.request_retry"]
+    assert len(retries) == 1 and retries[0]["request_round"] == 2 and retries[0]["http_status"] == 500
+    assert outcome.snapshots[-1]["fallback_used"] is False
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_provider_round_trip_isolates_reasoning_but_keeps_evidence(fallback_harness, enabled):
+    """同名模型跨服务往返，推理记录只返回原服务，消息、调用与结果始终配对。"""
+
+    calls = []
+
+    async def handler(request):
+        """主服务第二轮连续失败，备用服务完成一次工具调用后切回主服务。"""
+
+        provider = request.url.host[0]
+        body = json.loads(request.content)
+        calls.append((provider, body))
+        if len(calls) in (2, 3):
+            return httpx.Response(500, json={"error": {"code": "server_error"}})
+        if len(calls) in (1, 4):
+            index = len(_outputs(body))
+            return httpx.Response(200, json={"output": [
+                {"type": "reasoning", "id": f"rs_{provider}", "encrypted_content": f"opaque-{provider}"},
+                {"type": "item_reference", "id": f"rs_{provider}"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": provider}]},
+                *_tool_response(index).json()["output"],
+            ]})
+        return _completed()
+
+    h = fallback_harness(handler, chain=(("a", "gpt-same"), ("b", "gpt-same")))
+    h.config.runtime.context_compaction.enabled = enabled
+    outcome = await h.run()
+    assert outcome.result.status == "completed" and h.tool_calls == [0, 1]
+    assert [provider for provider, _ in calls] == ["a", "a", "a", "b", "a"]
+    assert calls[1] == calls[2]
+    assert not [i for i in calls[3][1]["input"] if i.get("type") in ("reasoning", "item_reference")]
+    final = calls[-1][1]["input"]
+    assert [i["id"] for i in final if i.get("type") in ("reasoning", "item_reference")] == ["rs_a", "rs_a"]
+    assert [i["content"][0]["text"] for i in final if i.get("role") == "assistant"] == ["a", "b"]
+    for kind in ("function_call", "function_call_output"):
+        assert [i["call_id"] for i in final if i.get("type") == kind] == ["call-0", "call-1"]
+    assert "opaque-" not in json.dumps(outcome.logs)
+
+
+async def test_500_quota_and_backup_failure_do_not_retry_in_place(fallback_harness):
+    """即使额度错误包装为 500 也要跳过，备用服务失败沿用原回退链。"""
+
+    seen = []
+
+    async def handler(request):
+        """主服务明确耗尽，首个备用服务 500，第二个备用服务正常。"""
+
+        seen.append(request.url.host[0])
+        if len(seen) <= 2:
+            code = "insufficient_quota" if len(seen) == 1 else "server_error"
+            return httpx.Response(500, json={"error": {"code": code}})
+        return _completed()
+
+    outcome = await fallback_harness(handler).run()
+    assert outcome.result.status == "completed" and seen == ["a", "b", "c"]
+    assert not any(kind == "model.request_retry" for kind, _ in outcome.logs)
+
+
+async def test_cancel_during_500_backoff_does_not_send_again(fallback_harness):
+    """以重试日志作为同步点，验证取消期间不会再发送请求。"""
+
+    seen = []
+
+    async def handler(request):
+        """记录真实请求次数。"""
+
+        seen.append(request.url.host)
+        return httpx.Response(500, json={"error": {"code": "server_error"}})
+
+    h = fallback_harness(handler)
+    task = asyncio.create_task(h.run())
+    await asyncio.wait_for(h.retry_started.wait(), timeout=5)
+    task.cancel()
+    outcome = await task
+    assert outcome.result.status == "cancelled"
+    assert seen == ["a.example.test"]
+
+
+async def test_500_after_first_event_is_not_resent(fallback_harness, monkeypatch):
+    """收到上游流式片段后不在原服务重复请求。"""
+
+    calls = []
+
+    async def respond(self, payload, *, event_callback):
+        """模拟上游在首个事件之后才报错。"""
+
+        calls.append(payload["model"])
+        await event_callback({"type": "response.created", "response": {"id": "response-1"}})
+        raise ModelProviderRequestError("上游中断", status_code=500, fallbackable=True)
+
+    h = fallback_harness(None, chain=(("a", "gpt-a"),))
+    monkeypatch.setattr(ExternalModelClient, "create_response", respond)
+    outcome = await h.run()
+    assert outcome.result.status == "failed" and calls == ["gpt-a"]
+    assert not h.retry_started.is_set()
 
 
 async def test_silent_model_falls_back_with_completed_tool_history(fallback_harness):
