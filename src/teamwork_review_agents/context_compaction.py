@@ -132,6 +132,20 @@ def estimate_tokens(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _provider_only(item: dict[str, Any]) -> bool:
+    """服务专属项不能跨服务发送，也不能用于抵扣另一家服务的输入。"""
+
+    return item.get("type") in {"reasoning", "compaction"} or (
+        item.get("type") == "item_reference" and str(item.get("id")).startswith("rs_")
+    )
+
+
+def _prefix_credit(size: int, tokens: int) -> int:
+    """实测值留出 10% 余量，折算后至少保留原序列化大小的四分之一。"""
+
+    return max(0, min(size * 3 // 4, size - (tokens * 11 + 9) // 10))
+
+
 def _summary_item(text: str) -> dict[str, Any]:
     """摘要只作为 assistant 历史材料，不能升级为系统指令。"""
 
@@ -181,13 +195,18 @@ class ConversationContext:
         # 同一对话只追加完整回合。仅抵扣上次实测的输入前缀，新增内容一律按原字节预算计算。
         self._candidate: tuple[str, str, int] | None = None
         self._measured_prefix: list[dict[str, Any]] = []
+        self._measured_tokens = 0
         self._credit = 0
+        # 仅用于当前请求的日志，不能作为后续校准样本。
+        self.inherited_estimate: int | None = None
 
     def _clear_measurement(self) -> None:
         """切换模型、提交摘要或缺失用量时释放历史样本。"""
 
         self._credit = 0
         self._measured_prefix = []
+        self._measured_tokens = 0
+        self.inherited_estimate = None
 
     def observe_input(self, history: list[dict[str, Any]], usage: Any) -> None:
         """只接收成功推理的单轮总输入，累计用量、摘要和缺失用量都不能充当样本。"""
@@ -199,12 +218,27 @@ class ConversationContext:
         if type(tokens) is not int or not 0 < tokens < self._candidate[2]:
             return
         size = estimate_tokens(history)
-        # 极端偏小的用量可能仅统计未缓存增量。实测另留 10% 余量，最多折算到原字节的四分之一。
+        # 极端偏小的用量可能仅统计未缓存增量。
         if tokens * 16 < size:
             return
-        self._credit = max(0, min(size * 3 // 4, size - (tokens * 11 + 9) // 10))
+        self._credit = _prefix_credit(size, tokens)
         if self._credit:
             self._measured_prefix = copy.deepcopy(history)
+            self._measured_tokens = tokens
+
+    def _switch_credit(self, history: list[dict[str, Any]], *, cross_provider: bool) -> int:
+        """只抵扣上次真实输入中未变化的前缀，切回时重新出现的专属项按全额计算。"""
+
+        if not self._credit:
+            return 0
+        prefix = self._measured_prefix
+        if cross_provider:
+            prefix = [item for item in prefix if not _provider_only(item)]
+            history = [item for item in history if not _provider_only(item)]
+        if not prefix or history[:len(prefix)] != prefix:
+            return 0
+        # 排除私有项后重新计算抵扣量，沿用实测总量，不猜测这些项各自的 Token 数。
+        return _prefix_credit(estimate_tokens(prefix), self._measured_tokens)
 
     def request_cost(self, payload: dict[str, Any]) -> int:
         """普通请求、交接副本与工具预算共用同一前缀校验。系统指令和工具定义始终全额计入。"""
@@ -227,10 +261,7 @@ class ConversationContext:
         history = self.fixed_messages + ([_summary_item(summary)] if summary else [])
         for owner, turn in zip(owners, rounds, strict=True):
             for item in turn:
-                if owner != provider and (
-                    item.get("type") in {"reasoning", "compaction"}
-                    or (item.get("type") == "item_reference" and str(item.get("id")).startswith("rs_"))
-                ):
+                if owner != provider and _provider_only(item):
                     continue
                 history.append(item)
         return copy.deepcopy(history)
@@ -255,16 +286,22 @@ class ConversationContext:
         """先生成完整候选摘要再原子替换；异常或取消时不丢弃原历史。"""
 
         # 即使用户关闭摘要，也必须隔离不同服务返回的推理记录。
-        candidate_key = (provider_id, model, window)
-        if self._candidate != candidate_key:
-            self._candidate = candidate_key
-            self._clear_measurement()
+        previous = self._candidate
+        self._candidate = (provider_id, model, window)
+        self.inherited_estimate = None
         if not self.settings.enabled:
+            self._clear_measurement()
             return None
         settings = self.settings
         hard_limit = window - settings.reserved_output_tokens
         rounds = self.rounds
         source_history = self.history()
+        switch_credit = 0
+        if previous != self._candidate:
+            if previous and previous[:2] != (provider_id, model) and not force:
+                switch_credit = self._switch_credit(source_history, cross_provider=previous[0] != provider_id)
+            # 参考值只在本次检查中有效。失败、再次切换和超限恢复都不能继续传递。
+            self._clear_measurement()
         source_fields = copy.deepcopy(request_fields)
 
         def cost(history: list[dict[str, Any]]) -> int:
@@ -290,8 +327,12 @@ class ConversationContext:
 
         # 除输出预留外，还为末尾交接及可能的收短提示留出空间。
         summary_headroom = max(0, self.request_cost(make_payload(shortening=True)) + 256 - before)
+        trigger_threshold = min(int(window * settings.trigger_ratio), max(0, hard_limit - summary_headroom))
+        if switch_credit and before - switch_credit < trigger_threshold:
+            self.inherited_estimate = before - switch_credit
+            return None
         if before + summary_headroom > hard_limit:
-            # 回退后旧 Provider 的实测值不可用。转存会改变前缀，按未抵扣的完整请求计算缺口。
+            # 若已需交接或转存，改用保守预算验算完整请求，不把临时估算带进摘要。
             excess = cost(source_history) + summary_headroom - hard_limit
             rounds = await _archive_tool_outputs(rounds, excess, archive_output)
             source_history = self._history(self.summary, rounds)
@@ -304,7 +345,6 @@ class ConversationContext:
                 self.rounds = rounds
                 self._clear_measurement()
 
-        trigger_threshold = min(int(window * settings.trigger_ratio), max(0, hard_limit - summary_headroom))
         if not force and before < trigger_threshold:
             keep_history()
             return None
