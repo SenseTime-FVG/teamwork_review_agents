@@ -1,11 +1,15 @@
 """运行按最后引用清理，独立任务按结束时间和数量清理。"""
 
+import json
 import sqlite3
+import sys
+import time
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
+from teamwork_review_agents.cli import main
 from teamwork_review_agents.config import WebConfig
 from teamwork_review_agents.events import detect_events
 from teamwork_review_agents.models import CommitStatusTarget
@@ -60,6 +64,54 @@ def test_run_retention_config():
             for value in (False, -1, 0, 1.5):
                 with pytest.raises(ValidationError):
                     WebConfig(**{field: value})
+
+
+def test_retention_preview_uses_only_copy(configured_app_factory, snapshot_factory, monkeypatch, capsys):
+    """旧库迁移、事件级联和独立日志过期只在副本生效，活动记录和原库保留。"""
+
+    config = configured_app_factory()
+    store = StateStore(config.database.path)
+    store.initialize()
+    snap = snapshot_factory(number=1, head_sha="head")
+    event = detect_events(None, snap, emit_initial=True)[0]
+    store.save_snapshot_and_events(snap, [event])
+    with store.connect() as db:
+        db.execute("UPDATE event_inbox SET status='completed', updated_at=1")
+        ci(db, "linked", event=event.id, end=time.time())
+        agent(db, "parent", event=event.id, end=time.time())
+        agent(db, "child", root="parent", end=time.time())
+        ci(db, "active", status="running", end=None)
+        agent(db, "recent", end=time.time() - 40 * 86400)
+        db.execute("ALTER TABLE preflight_receipts DROP COLUMN remote_status_target")
+    store.append_run_log("child", stream="test", event_type="output", payload="消息")
+    store.append_preflight_log("linked", stream="test", event_type="output", payload="日志")
+    original = store.path.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["tra", "retention-preview", "-c", str(config.config_path)])
+    main()
+    output = json.loads(capsys.readouterr().out)
+    assert output["preview"] is True
+    counts = output["counts"]
+    assert counts["events"] == {"before": 1, "would_remove": 1, "remaining": 0}
+    assert counts["ci_runs"] == {"before": 2, "would_remove": 1, "remaining": 1}
+    assert counts["agent_runs"] == {"before": 3, "would_remove": 2, "remaining": 1}
+    assert counts["agent_logs"]["would_remove"] == counts["ci_logs"]["would_remove"] == 1
+    assert counts["ci_outputs"]["would_remove"] == 1
+    assert counts["agent_messages"]["would_remove"] == 3
+    assert store.path.read_bytes() == original
+    with store.connect() as db:
+        assert "remote_status_target" not in {row[1] for row in db.execute("PRAGMA table_info(preflight_receipts)")}
+        assert db.execute("SELECT COUNT(*) FROM event_inbox").fetchone()[0] == 1
+
+
+def test_retention_preview_missing_database(configured_app_factory, monkeypatch, capsys):
+    """配置指向不存在的文件时必须报错，不能创建空库并给出零清理量。"""
+
+    config = configured_app_factory()
+    monkeypatch.setattr(sys, "argv", ["tra", "retention-preview", "-c", str(config.config_path)])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1 and "预览失败" in capsys.readouterr().err
+    assert not config.database.path.exists()
 
 
 def test_last_reference_and_cached_conclusion(store, snapshot_factory):

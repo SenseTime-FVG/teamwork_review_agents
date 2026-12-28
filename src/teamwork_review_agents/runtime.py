@@ -14,6 +14,7 @@ from .config import ScheduledRuleConfig
 from .executor import AgentExecutor, RunDeferredForUpdate
 from .models import ScheduledRunContext
 from .curl_runtime import CurlRuntimeManager
+from .history_retention import prune_history
 from .repository_migration import has_pending_repository_migration
 from .config_manager import ConfigManager
 from .orchestrator import CycleSummary, Orchestrator
@@ -555,29 +556,15 @@ class BackgroundRuntime:
 
         async with self._event_cleanup_lock:
             config = self.manager.config
-            now = time.time()
-            removed = await asyncio.to_thread(
-                self.store.prune_events,
-                older_than=now - config.web.event_retention_days * 86400,
-                unmatched_older_than=now - config.web.unmatched_event_retention_days * 86400,
-                max_events=config.web.event_retention_limit,
-                max_attempts=config.runtime.event_retry_count + 1,
-            )
-            # 即使本轮没有过期事件，也要接续处理旧数据、独立任务和已解除保护的记录。
-            ci, agents = await asyncio.to_thread(
-                self.store.prune_run_history,
-                ci_cutoff=now - config.web.standalone_ci_retention_days * 86400,
-                ci_limit=config.web.standalone_ci_retention_limit,
-                agent_cutoff=now - config.web.standalone_agent_retention_days * 86400,
-                agent_limit=config.web.standalone_agent_retention_limit,
-                max_attempts=config.runtime.event_retry_count + 1,
+            days = config.web.log_retention_days
+            last = self._last_log_cleanup
+            include_logs = last is None or last[0] != days or time.monotonic() - last[1] >= 3600
+            removed, ci, agents = await asyncio.to_thread(
+                prune_history, self.store, config, time.time(), include_logs=include_logs,
             )
             if ci or agents:
                 LOGGER.info("本轮已清理 %d 条 CI 和 %d 条 Agent 运行记录", ci, agents)
-            days = config.web.log_retention_days
-            last = self._last_log_cleanup
-            if last is None or last[0] != days or time.monotonic() - last[1] >= 3600:
-                await asyncio.to_thread(self.store.prune_run_logs, now - days * 86400)
+            if include_logs:
                 self._last_log_cleanup = (days, time.monotonic())
         if removed:
             LOGGER.info("本轮已清理 %d 条到期或超出总数上限的终态事件", removed)

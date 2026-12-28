@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -17,6 +18,7 @@ import uvicorn
 
 from .backend_update import BackendUpdater, PACKAGE, fresh_python, source_version
 from .config import load_config, validate_runtime_files
+from .history_retention import preview_retention
 from .orchestrator import Orchestrator
 from .process_manager import (
     ProcessActionResult,
@@ -100,6 +102,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate = subparsers.add_parser("validate", help="校验配置和本地文件")
     add_config_argument(validate)
+
+    preview = subparsers.add_parser("retention-preview", help="只读预览事件、运行及日志的清理数量")
+    add_config_argument(preview)
 
     scan_once = subparsers.add_parser("scan-once", help="执行一次扫描与事件处理")
     add_config_argument(scan_once)
@@ -354,6 +359,16 @@ def main() -> None:
                 print(f"配置错误：{error}")
             raise SystemExit(2)
         print("配置校验通过")
+        return
+    if args.command == "retention-preview":
+        # 预览不启动服务、扫描仓库或执行远端操作。
+        config = load_config(args.config)
+        try:
+            counts = preview_retention(config)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            print(f"历史清理预览失败：{exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(json.dumps({"preview": True, "counts": counts}, ensure_ascii=False, indent=2))
         return
     if args.command == "scan-once":
         raise SystemExit(asyncio.run(_scan_once(args.config, args.dry_run)))
