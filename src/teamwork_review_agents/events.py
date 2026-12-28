@@ -132,6 +132,7 @@ def create_manual_replay_event(
         source_event_id=source.id,
         source_event_occurred_at=source.occurred_at,
         deduplication_occurred_at=source.deduplication_time,
+        deduplication_project=source.deduplication_project,
         source_generation=source.source_generation,
     )
 

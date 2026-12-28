@@ -1147,13 +1147,7 @@ class StateStore:
         inserted = 0
         for event in events:
             if event.type == TARGET_COMMITS_CHANGED_EVENT:
-                payload = event.model_dump_json(
-                    exclude={
-                        "old": {"raw"},
-                        "new": {"raw"},
-                        "current": {"raw"},
-                    }
-                )
+                payload = event.compact_payload()
             else:
                 payload = event.model_dump_json()
             cursor = connection.execute(
