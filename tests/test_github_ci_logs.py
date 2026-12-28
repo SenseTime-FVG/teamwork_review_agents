@@ -105,7 +105,10 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
     remote.update_change_request_comment.side_effect = update
     remote.delete_change_request_comment.side_effect = delete
     remote.change_request_comment_url.side_effect = lambda _r, _n, cid: f"{web_url}#issuecomment-{cid}" if cid in comments else None
-    remote.set_commit_status.return_value = CommitStatusTarget(project=repository.project, sha=result.head_sha)
+    remote.set_commit_status.return_value = CommitStatusTarget(
+        project=repository.project, sha=result.head_sha, github_status_id=101,
+    )
+    remote.owns_commit_status.return_value = True
     for module in ("preflight", "managed_comments"):
         monkeypatch.setattr(f"teamwork_review_agents.{module}.create_provider", lambda *_a, **_kw: remote)
     return SimpleNamespace(
@@ -113,6 +116,92 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
         web_url=web_url, comments=comments, created=created, full_output=full_output,
         artifacts=artifacts, put=put, event=event,
     )
+
+
+@pytest.mark.parametrize("second_state", ["success", "failure"])
+async def test_delayed_github_report_keeps_other_pr_status(github_logs, second_state):
+    """两个 PR 共享同一 SHA。后写入的终态即使同为失败，也不能被旧报告替换。"""
+
+    case = github_logs
+    executor = PreflightExecutor(case.config, case.store)
+    statuses = []
+
+    async def publish(repository, sha, *, state, context, **kwargs):
+        """模拟 GitHub 每次 POST 都追加一条状态，最新记录排在最前。"""
+
+        status_id = len(statuses) + 1
+        statuses.insert(0, {"context": context.upper(), "id": status_id, "state": state})
+        return CommitStatusTarget(project=repository.project, sha=sha, github_status_id=status_id)
+
+    async def read(path, *, params):
+        """共享状态列表的第二页才有同名检查。"""
+
+        assert path == f"repos/{case.repository.project}/commits/{case.result.head_sha}/statuses"
+        return [{"context": "other"}] * 100 if params["page"] == 1 else statuses
+
+    case.remote.set_commit_status.side_effect = publish
+    case.remote.get_json.side_effect = read
+    case.remote.owns_commit_status = GitHubProvider.owns_commit_status.__get__(case.remote)
+    await executor._publish_terminal_result(case.repository, case.result)
+    other = case.event.current_snapshot.model_copy(update={
+        "number": 8, "web_url": "https://github.com/owner/demo/pull/8",
+    })
+    event = detect_events(None, other, emit_initial=True)[0]
+    case.store.save_snapshot_and_events(other, [event])
+    case.store.begin_preflight_run(
+        proposed_run_id="pr8", idempotency_key="pr8", event_id=event.id, repository_id=case.repository.id,
+        number=8, head_sha=other.head_sha, config_revision=case.config.revision, max_attempts=3,
+    )
+    result = case.result.model_copy(update={"run_id": "pr8", "number": 8, "status": second_state})
+    case.store.finish_preflight_run(result)
+    # 仅写入 PR 8 的共享门禁，独立推进 PR 7 的后台投递。
+    await executor._set_remote_status(
+        case.repository, other.head_sha, state=second_state, description="PR 8", run_id=result.run_id, number=8,
+    )
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert [item["state"] for item in reversed(statuses)] == ["failure", second_state]
+    assert case.remote.get_json.await_count == 2
+    assert case.artifacts and "/artifacts/" in case.comments["1"]
+    assert case.store.get_preflight_run(case.result.run_id)["log_delivery"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("status_id", [None, 101])
+async def test_github_link_requires_owned_id_and_saves_replacement(github_logs, status_id):
+    """无 ID 的旧状态只发报告，仍持有的状态补链后保存新 ID。"""
+
+    case = github_logs
+    original = case.remote.set_commit_status.return_value
+    case.remote.set_commit_status.return_value = original.model_copy(update={"github_status_id": status_id})
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    case.remote.set_commit_status.return_value = original.model_copy(update={"github_status_id": 102})
+    await PreflightLogWorker(lambda: case.config, case.store).drain()
+    run = case.store.get_preflight_run(case.result.run_id)
+    assert run["log_delivery"]["status"] == "completed" and case.artifacts
+    if status_id is None:
+        case.remote.owns_commit_status.assert_not_awaited()
+        case.remote.set_commit_status.assert_awaited_once()
+    else:
+        case.remote.owns_commit_status.assert_awaited_once_with(
+            case.repository, case.result.head_sha, case.repository.preflight.status_context, 101, "failure",
+        )
+        assert run["remote_status_target"]["github_status_id"] == 102
+
+
+async def test_github_status_lookup_failure_rechecks_before_retry(github_logs):
+    """查询超时不能盲写。重试发现门禁已易主时只保留当前 PR 的报告。"""
+
+    case = github_logs
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    case.remote.owns_commit_status.side_effect = [TimeoutError("查询超时"), False]
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await worker.drain()
+    case.remote.set_commit_status.assert_awaited_once()
+    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "queued"
+    case.store.update_preflight_log_delivery(case.result.run_id, 1, status="queued", attempts=1)
+    await worker.drain()
+    case.remote.set_commit_status.assert_awaited_once()
+    case.remote.put_ci_artifact.assert_awaited_once()
+    assert case.store.get_preflight_log_delivery(case.result.run_id)["status"] == "completed"
 
 
 @pytest.mark.parametrize("mode", ["comments", "artifacts", "new-head", "diagnosis"])
