@@ -647,9 +647,9 @@ async def test_provider_fallback_reuses_usage_then_recovers_if_rejected(run_cont
             files.append(path)
             index = int(item["call_id"].split("-")[1])
             assert "已重新执行" not in result["note"]
-            assert json.loads(path.read_text())["stdout"] == "结果" + "x" * sizes[index]
+            assert json.loads(path.read_text(encoding="utf-8"))["stdout"] == "结果" + "x" * sizes[index]
             if index != 11:
-                item["output"] = path.read_text()
+                item["output"] = path.read_text(encoding="utf-8")
             else:
                 # 预算紧张时已有引用的预览可以缩减，原路径、校验值及补读方式必须不变。
                 old = next(entry for entry in source if entry.get("type") == "function_call_output"
@@ -835,7 +835,7 @@ async def test_archived_history_commits_only_after_budget_validation(mode, tmp_p
     if mode == "no_summary":
         assert await context.ensure_budget(**options) is None
         reference = json.loads(context.history()[-1]["output"])["output_file"]
-        assert Path(reference["path"]).read_text() == turn[1]["output"]
+        assert Path(reference["path"]).read_text(encoding="utf-8") == turn[1]["output"]
     else:
         error = {"cancel": asyncio.CancelledError, "storage": ToolResultError}.get(mode, ContextCompactionError)
         with pytest.raises(error) as caught:
