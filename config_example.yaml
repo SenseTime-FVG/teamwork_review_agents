@@ -362,6 +362,35 @@ web:
 #           # 可选：单步超时；省略时只受总超时约束。
 #           timeout_seconds: 1500
 
+# 可选的 npm 仓库示例。请用下方整段替换上面的 preflight，避免重复配置同名字段。
+# 确认仓库有对应脚本后再开启 enabled。快照和并行检查可分别开启。
+#     preflight:
+#       enabled: false
+#       environment:
+#         # 仅传给准备和检查命令，测试脚本需自行读取此值。
+#         TEST_WORKERS: {value: "4"}
+#       cache_enabled: true
+#       snapshot_enabled: false
+#       snapshot_paths: [node_modules]
+#       # 常见锁文件已自动识别，额外的安装脚本或版本文件可列在这里。
+#       snapshot_inputs: []
+#       prepare_steps:
+#         - name: 安装依赖
+#           command: [npm, ci]
+#       parallel_enabled: false
+#       max_parallel_steps: 2
+#       fail_fast: true
+#       steps:
+#         - name: 代码检查
+#           command: [npm, run, lint]
+#           depends_on: []
+#         - name: 单元测试
+#           command: [npm, test]
+#           depends_on: []
+#         - name: 汇总
+#           command: [npm, run, report]
+#           depends_on: [代码检查, 单元测试]
+
 # 可选：可由 Agent 独立装载的 Codex Skill。键名是本系统内引用的 Skill ID。
 # skills:
 #   incremental-doc-update:
