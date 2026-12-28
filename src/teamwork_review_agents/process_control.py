@@ -114,8 +114,12 @@ def descendant_process_identities(pid: int) -> tuple[ProcessIdentity, ...]:
     """记录指定进程当前全部后代的 PID 与启动时间。"""
 
     try:
-        root = psutil.Process(pid)
-        descendants = root.children(recursive=True)
+        if os.name == "nt":
+            # 快照按父到子保存，回收时再反转。不能把误连的旧分支写入关闭快照。
+            targets = _windows_process_targets(pid, tree=True)
+            descendants = [process for process in reversed(targets) if process.pid != pid]
+        else:
+            descendants = psutil.Process(pid).children(recursive=True)
     except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
         return ()
     identities: list[ProcessIdentity] = []
@@ -160,12 +164,19 @@ def terminate_process_identities(
 ) -> None:
     """按身份快照终止后代，忽略已经退出或已被 PID 重用的目标。"""
 
+    protected = _windows_protected_pids() if os.name == "nt" and identities else set()
     denied: list[int] = []
     for identity in reversed(identities):
-        if not process_identity_exists(identity):
+        if identity.pid in protected or (os.name != "nt" and not process_identity_exists(identity)):
             continue
         try:
             process = psutil.Process(identity.pid)
+            if os.name == "nt":
+                # 在同一个进程对象上核对身份并发信号，避免用已复用的 PID 重建目标。
+                if f"{process.create_time():.6f}" != identity.started_at:
+                    continue
+                if process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
+                    continue
             if force:
                 process.kill()
             else:
@@ -179,15 +190,50 @@ def terminate_process_identities(
         raise PermissionError(f"无权结束进程 PID {joined}")
 
 
+def _windows_protected_pids() -> set[int]:
+    """保护调用方及祖先，遇到已复用的父 PID 或重复节点时停止向上追溯。"""
+
+    current = os.getpid()
+    protected = {current}
+    with suppress(psutil.Error, OSError):
+        child = psutil.Process(current)
+        while (parent_pid := child.ppid()) and parent_pid not in protected:
+            try:
+                parent = psutil.Process(parent_pid)
+                # 失效的父 PID 可能正好被新建的 CLI 复用，不能把它误认为祖先。
+                if parent.create_time() > child.create_time():
+                    break
+            except (psutil.AccessDenied, PermissionError):
+                # 已知父 PID 但无法验证时保守保护，不能再沿未知身份向上追溯。
+                protected.add(parent_pid)
+                break
+            protected.add(parent_pid)
+            child = parent
+    return protected
+
+
 def _windows_process_targets(pid: int, *, tree: bool) -> list[psutil.Process]:
     """返回 Windows 目标进程，并找回直接父进程已退出的后代。"""
 
+    protected = _windows_protected_pids()
+    if pid in protected:
+        return []
     try:
         root = psutil.Process(pid)
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
         root = None
     if not tree:
         return [root] if root is not None else []
+
+    # 已退出的根进程没有时间可查，仅第一层按原父 PID 找回。读取受限时不放宽筛选。
+    root_started = None
+    if root is not None:
+        try:
+            root_started = root.create_time()
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            root = None
+        except (psutil.AccessDenied, PermissionError):
+            return [root]
 
     children_by_parent: dict[int, list[psutil.Process]] = {}
     for process in psutil.process_iter(["pid", "ppid"]):
@@ -198,16 +244,35 @@ def _windows_process_targets(pid: int, *, tree: bool) -> list[psutil.Process]:
         children_by_parent.setdefault(parent_pid, []).append(process)
 
     descendants: list[psutil.Process] = []
-    pending = [pid]
-    seen = {pid}
+    pending = [(pid, root_started)]
+    seen = protected | {pid}
     while pending:
-        parent_pid = pending.pop()
+        parent_pid, parent_started = pending.pop()
         for child in children_by_parent.get(parent_pid, []):
             if child.pid in seen:
                 continue
+            # Windows 保留的是创建时的父 PID。逐层比较，不能仅用根进程的时间作下界。
+            try:
+                started = child.create_time()
+                if parent_started is not None and started < parent_started:
+                    continue
+                if not child.is_running():
+                    continue
+            except (psutil.Error, OSError):
+                continue
             seen.add(child.pid)
             descendants.append(child)
-            pending.append(child.pid)
+            pending.append((child.pid, started))
+
+    # 枚举期间原 PID 可能重新出现，不能将两代进程树混在一起回收。
+    try:
+        current = psutil.Process(pid)
+        if root_started is None or current.create_time() != root_started:
+            return []
+    except psutil.NoSuchProcess:
+        root = None
+    except (psutil.AccessDenied, PermissionError):
+        return [root] if root is not None else []
 
     targets = list(reversed(descendants))
     if root is not None:
