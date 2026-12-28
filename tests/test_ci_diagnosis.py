@@ -662,6 +662,126 @@ async def test_end_to_end_model_uses_only_diagnosis_tools_and_redacted_evidence(
     assert len(payloads) == 2
 
 
+@pytest.mark.parametrize("mode", ["gap", "no-match", "no-gap", "line-only"])
+async def test_diagnosis_searches_gap_before_first_report(diagnosis_case, monkeypatch, mock_codex_client_version, mode):
+    """模型首轮直接出报告时，省略区间仍须先检索，单行截短和普通日志不增加读取。"""
+
+    from teamwork_review_agents.codex_model_client import CodexResponsesClient
+
+    case = diagnosis_case
+    case.config.runtime.managed_sandbox.enabled = False
+    case.config.agents[CI_DIAGNOSIS_AGENT].max_tool_rounds = 1
+    case.executor = AgentExecutor(case.config, case.store)
+    # 前 40 行已超过普通搜索的页长，唯一的中间报错和凭据都跨输出块。
+    head = "ERROR early\n" * 40
+    tail = "ERROR late\n".rjust(len(head) * 3)
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", len(head) * 4)
+    chunks = {
+        "gap": [head, "AssertionEr", "ror: 中间故障 diagnosis-test-", "secret\n", tail],
+        "no-match": ["ok\n" * 1000],
+        "no-gap": [head, tail],
+        "line-only": ["普通超长行" * 30 + "\n"],
+    }[mode]
+    if mode == "line-only":
+        monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_LINE_CHARS", 20)
+    for chunk in chunks:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=chunk)
+
+    respond = AsyncMock(return_value={"id": "resp", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": "## 失败诊断\n已检查现有证据。"},
+    ]}]})
+    monkeypatch.setattr(CodexResponsesClient, "create_response", respond)
+    assert await diagnose(case)
+    record = case.store.get_preflight_diagnosis(case.result.run_id)
+    assert record["status"] == "completed", record
+    respond.assert_awaited_once()
+    payload = respond.await_args.args[0]
+    assert payload["tool_choice"] == "none"
+    logs = case.store.list_run_logs(record["agent_run_id"])
+    assert "diagnosis-test-secret" not in str([logs, payload])
+    items = (json.loads(log["payload"])["item"] for log in logs if log["event_type"] == "item.completed")
+    calls = [item for item in items if item.get("tool") == "read_ci_log"]
+    if mode in {"no-gap", "line-only"}:
+        assert not calls
+        return
+    call, = calls
+    assert call["tool"] == "read_ci_log" and call["arguments"]["searches"]
+    result = call["result"]
+    assert result["full_scan"] and result["run_id"] == case.result.run_id
+    assert result["scanned_lines"] == "".join(chunks).count("\n")
+    assert result["match_count"] == (42 if mode == "gap" else 0)
+    assert result["gap_match_count"] == (1 if mode == "gap" else 0)
+    assert '"gap_match_count": ' + str(result["gap_match_count"]) in str(payload["input"])
+    if mode == "gap":
+        assert result["lines"] == [{"line": 41, "text": "AssertionError: 中间故障 ********"}]
+        assert "中间故障" in str(payload["input"])
+
+
+def test_full_log_search_counts_long_lines_beyond_preview_and_reads_to_eof(diagnosis_case):
+    """超长行尾跨块命中，换行间不拼接关键词，首尾样例满后仍统计未换行的最后一行。"""
+
+    case = diagnosis_case
+    chunks = ["err\nor\n", "长" * 200_000, "EXCEP", "TION\n", "failed error\n" * 20, "PaNic"]
+    for chunk in chunks:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=chunk)
+    context = diagnosis_context(case).model_copy(update={"ci_log_gap": (1, 24)})
+    result = execute_ci_diagnosis_tool(case.config, context, "read_ci_log", {
+        "searches": ["error", "fail", "exception", "panic"],
+    }, None, full_log_scan=True)
+    assert result["scanned_lines"] == 24
+    assert result["match_count"] == result["gap_match_count"] == 22
+    assert [row["line"] for row in result["lines"]] == [3, 4, 5, 6, 7, 20, 21, 22, 23, 24]
+    assert "超长行命中" in result["lines"][0]["text"]
+    assert len(str(result)) < 1000
+
+
+async def test_required_search_failure_blocks_report_and_retry_searches_again(
+    diagnosis_case, monkeypatch, mock_codex_client_version,
+):
+    """中途读取异常不能以局部证据出报告；手动重新诊断恢复后仍先检索同一 CI。"""
+
+    from teamwork_review_agents.codex_model_client import CodexResponsesClient
+
+    case = diagnosis_case
+    case.config.runtime.managed_sandbox.enabled = False
+    case.config.repositories[0].preflight.enabled = True
+    case.executor = AgentExecutor(case.config, case.store)
+    run_id = case.result.run_id
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", 40)
+    case.store.append_preflight_log(run_id, stream="stdout", event_type="output",
+                                    payload="a\n" * 5 + "fatal: 中间故障\n" + "b\n" * 15)
+
+    def broken_read(_self, _run_id):
+        """模拟读到第一个关键词后日志存储不可用。"""
+
+        yield "ERROR\n"
+        raise OSError("读取中断 diagnosis-test-secret")
+
+    respond = AsyncMock(return_value={"id": "resp", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": "## 重新诊断报告"},
+    ]}]})
+    monkeypatch.setattr(CodexResponsesClient, "create_response", respond)
+    with monkeypatch.context() as patch:
+        patch.setattr(StateStore, "iter_preflight_output", broken_read)
+        assert await diagnose(case)
+    respond.assert_not_awaited()
+    record = case.store.get_preflight_diagnosis(run_id)
+    assert record["status"] == "failed" and not record["report"]
+    assert "完整日志关键词检索" in record["error"] and "diagnosis-test-secret" not in str(record)
+    assert case.store.get_preflight_run(run_id)["status"] == "failure"
+
+    manager = DiagnosisRetryManager()
+    assert await manager.start(case.config, case.store, run_id, 1) == 2
+    async with asyncio.timeout(10):
+        while manager.has_active_operations():
+            await asyncio.sleep(0.01)
+    record = case.store.get_preflight_diagnosis(run_id)
+    assert record["status"] == "completed", record
+    respond.assert_awaited_once()
+    assert "fatal: 中间故障" in str(respond.await_args.args[0]["input"])
+    assert case.store.get_preflight_run(run_id)["status"] == "failure"
+
+
 @pytest.mark.parametrize(("limit", "rounds", "reason"), [
     (64, [[-1, -1, -1], [-1], [-1]], "连续 3 轮"),
     (64, [[-1], [-1], [-1, 0], [-1], [-1], [-1]], "连续 3 轮"),

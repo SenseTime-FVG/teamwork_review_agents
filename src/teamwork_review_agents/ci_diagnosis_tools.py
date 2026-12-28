@@ -13,6 +13,7 @@ from .config import AppConfig
 from .environment import SecretRedactor, StreamingRedactor
 from .models import InvocationContext
 from .process_control import hidden_process_options
+from .run_control import active_run_control
 from .state import PreflightOutputWindow, StateStore
 from .subprocess_utils import WINDOWS_REQUIRED_ENVIRONMENT_NAMES, selected_environment
 
@@ -115,6 +116,9 @@ _ERROR_LINE = re.compile(
 _EXCERPT_LINE_CHARS = 4096
 _EXCERPT_SCAN_CHARS = 4 * 1024 * 1024
 
+# 运行器固定使用字面关键词，模型仍可根据证据补查具体错误或测试名称。
+CI_FAILURE_KEYWORDS = ("error", "fail", "exception", "traceback", "fatal", "panic", "timeout", "失败")
+
 
 def _excerpt_lines(
     window: PreflightOutputWindow, redactor: SecretRedactor, notices: list[dict[str, Any]],
@@ -191,17 +195,87 @@ def _page_options(arguments: dict[str, Any]) -> tuple[int, int, str]:
     return offset, limit, search
 
 
-def _page(lines: Iterable[str], arguments: dict[str, Any]) -> dict[str, Any]:
-    """返回完整原始行及续读位置，大结果交由工具结果存储器分页补读。"""
+def _search_terms(arguments: dict[str, Any], search: str) -> list[str]:
+    """分页查询和全文检索共用字面关键词及大小写规则。"""
 
-    offset, limit, search = _page_options(arguments)
     searches = arguments.get("searches", [])
     if "searches" in arguments and (
         not isinstance(searches, list) or not 1 <= len(searches) <= 8
         or any(not isinstance(term, str) or not 1 <= len(term) <= 500 for term in searches)
     ):
         raise ValueError("searches 需要 1 到 8 个非空字面关键词，每个最多 500 字符")
-    terms = [term.casefold() for term in [search, *searches] if term]
+    return [term.casefold() for term in [search, *searches] if term]
+
+
+def _keyword_lines(chunks: Iterable[str], terms: list[str]) -> Iterable[str | None]:
+    """每行生成一个检索结果，未命中为 None，超长行只标记位置以免泄露截断的凭据。"""
+
+    if not terms:
+        raise ValueError("完整日志检索需要关键词")
+    overlap = max(map(len, terms)) - 1
+    block_size = 64 * 1024
+    suffix = prefix = ""
+    matched = False
+    control = active_run_control.get()
+
+    def line_result() -> str | None:
+        """一行命中多个关键词只统计一次。"""
+
+        if not matched:
+            return None
+        return prefix if len(prefix) <= _EXCERPT_LINE_CHARS else "超长行命中，请按行号补读。"
+
+    for chunk in chunks:
+        # 历史记录可能只有一个很大的输出块。分片后再拆行，跨片仅保留关键词所需的后缀。
+        for start in range(0, len(chunk), block_size):
+            if control is not None:
+                if control.effective_stop() is not None:
+                    raise InterruptedError("完整日志检索已中止")
+                control.progress()
+            for index, part in enumerate(chunk[start:start + block_size].split("\n")):
+                if index:
+                    yield line_result()
+                    suffix = prefix = ""
+                    matched = False
+                if not part:
+                    continue
+                if not matched:
+                    folded = suffix + part.casefold()
+                    matched = any(term in folded for term in terms)
+                    suffix = folded[-overlap:] if overlap else ""
+                prefix += part[:_EXCERPT_LINE_CHARS + 1 - len(prefix)]
+    if prefix:
+        yield line_result()
+
+
+def _full_log_search(
+    chunks: Iterable[str], terms: list[str], gap: tuple[int, int],
+) -> dict[str, Any]:
+    """一直检索到日志末尾。全文统计匹配行，只收集省略区间内的首尾样例。"""
+
+    first: list[dict[str, Any]] = []
+    last: deque[dict[str, Any]] = deque(maxlen=5)
+    scanned = matches = gap_matches = 0
+    for scanned, hit in enumerate(_keyword_lines(chunks, terms), 1):
+        if hit is None:
+            continue
+        matches += 1
+        if gap[0] <= scanned <= gap[1]:
+            gap_matches += 1
+            (first if len(first) < 5 else last).append({"line": scanned, "text": hit})
+    if scanned < gap[1]:
+        raise ValueError("留存日志未覆盖摘要省略区间")
+    return {
+        "full_scan": True, "scanned_lines": scanned, "match_count": matches,
+        "gap_match_count": gap_matches, "lines": [*first, *last],
+    }
+
+
+def _page(lines: Iterable[str], arguments: dict[str, Any]) -> dict[str, Any]:
+    """返回完整原始行及续读位置，大结果交由工具结果存储器分页补读。"""
+
+    offset, limit, search = _page_options(arguments)
+    terms = _search_terms(arguments, search)
     radius = _integer(arguments, "context_lines", 0, 8)
 
     def matches(line: str) -> bool:
@@ -223,7 +297,7 @@ def _page(lines: Iterable[str], arguments: dict[str, Any]) -> dict[str, Any]:
 
 def execute_ci_diagnosis_tool(
     config: AppConfig, context: InvocationContext, name: str, arguments: dict[str, Any],
-    runtime_directory: Path | None,
+    runtime_directory: Path | None, *, full_log_scan: bool = False,
 ) -> dict[str, Any]:
     """所有目标由服务端上下文绑定，模型不能指定其他运行或任意 Git ref。"""
 
@@ -236,6 +310,12 @@ def execute_ci_diagnosis_tool(
     if name == "read_ci_log":
         chunks = store.iter_preflight_output(context.preflight_run_id)
         try:
+            # 只有运行器传入此标志，模型普通分页查询不触发额外的全量扫描。
+            if full_log_scan:
+                if context.ci_log_gap is None or arguments.keys() != {"searches"}:
+                    raise ValueError("全文检索需要摘要省略区间，且只接受 searches")
+                result = _full_log_search(chunks, _search_terms(arguments, ""), context.ci_log_gap)
+                return {"run_id": run["run_id"], **result}
             return {"run_id": run["run_id"], **_page(_lines(chunks), arguments)}
         finally:
             chunks.close()

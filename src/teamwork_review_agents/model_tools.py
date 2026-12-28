@@ -211,6 +211,7 @@ class ModelToolExecutor:
         arguments: dict[str, Any],
         *,
         invoke_agent_started_callback: InvokeAgentStartedCallback | None = None,
+        full_log_scan: bool = False,
     ) -> dict[str, Any]:
         """按工具名分派调用并返回可序列化结果。"""
 
@@ -219,7 +220,7 @@ class ModelToolExecutor:
 
             return await asyncio.to_thread(
                 execute_ci_diagnosis_tool, self.config, self.context, name, arguments,
-                self.codex_runtime_directory,
+                self.codex_runtime_directory, full_log_scan=full_log_scan,
             )
         if name == "read_repository" and self.context:
             if arguments.get("action") != "batch":

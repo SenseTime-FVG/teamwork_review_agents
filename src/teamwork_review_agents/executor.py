@@ -620,6 +620,7 @@ class AgentExecutor:
         parent_workspace: Path | None = None,
         run_started_callback: Callable[[RunReservation], Awaitable[None]] | None = None,
         preflight_run_id: str | None = None,
+        ci_log_gap: tuple[int, int] | None = None,
         local_preflight: LocalPreflightContext | None = None,
         queue_check: Callable[[ChangeEvent], bool] | None = None,
     ) -> AgentResult | None:
@@ -1335,6 +1336,7 @@ class AgentExecutor:
                         event=event,
                         schedule=resolved_schedule,
                         preflight_run_id=preflight_run_id,
+                        ci_log_gap=ci_log_gap,
                         local_preflight=local_preflight,
                     )
                     result = await runner.run(

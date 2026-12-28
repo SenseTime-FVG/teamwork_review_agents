@@ -230,6 +230,8 @@ class InvocationContext(BaseModel):
     review_target_sha: str | None = None
     # 服务端绑定的 CI 运行，仅允许诊断工具读取该次日志及其提交。
     preflight_run_id: str | None = None
+    # 自动摘要省略的原始行范围（从 1 开始，含两端），由服务端决定是否强制检索。
+    ci_log_gap: tuple[int, int] | None = None
     # 普通审核仅继承后台门禁摘要，不因此获得 CI 诊断权限。
     local_preflight: LocalPreflightContext | None = None
     event: ChangeEvent | None = None
