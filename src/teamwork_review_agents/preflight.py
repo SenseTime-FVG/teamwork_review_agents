@@ -254,6 +254,10 @@ async def _read_bounded_stream(
     return latest.decode("utf-8", errors="ignore")
 
 
+# 每个并行步骤只暂存一段未换行的文本，超长行通过明确的续行标记分段显示。
+_PARALLEL_LINE_CHARS = 64 * 1024
+
+
 async def _execute_parallel_checks(
     config: PreflightConfig, *, cwd: Path, environment: dict[str, str],
     on_step_update: StepUpdateCallback | None, on_output: OutputCallback | None,
@@ -289,6 +293,8 @@ async def _execute_parallel_checks(
         single = config.model_copy(update={"steps": [step], "parallel_enabled": False})
         label = redactor.text(name) if redactor else name
         heading = True
+        pending = ""
+        continued = False
 
         async def record(update: PreflightStepUpdate) -> bool | None:
             """恢复正式步骤的原始序号，并标明停止原因。"""
@@ -299,34 +305,61 @@ async def _execute_parallel_checks(
                 update = replace(update, error=f"快速失败，步骤 {first_failure.failed_step} 未通过")
             return await on_step_update(replace(update, step_index=index))
 
-        async def log(text: str) -> None:
-            """按块标明来源，避免多个进程的半行互相拼接。"""
+        async def publish(text: str, *, more: bool = False) -> None:
+            """完整行成批写入，标注步骤来源。只有超长行才显式拆段。"""
 
-            nonlocal heading
-            if heading:
-                heading = False
-                text = "开始执行"
-            tagged = f"[{label}] {text}" + ("" if text.endswith("\n") else "\n")
+            nonlocal continued
+            tagged = f"[{label}] " + ("[续行] " if continued else "") + text
+            if more:
+                tagged += " [长行未完]\n"
+            continued = more
             async with output_lock:
                 tail.extend(tagged.encode())
                 del tail[:-config.max_output_bytes]
                 if on_output:
                     await on_output(tagged)
 
-        outcome = await _execute_serial_steps(
-            single, cwd=cwd, environment=environment, on_step_update=record, on_output=log,
-            cancel_check=cancelled, clock=clock, command_wrapper=command_wrapper,
-            operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
-            script_stages=script_stages, memory=memory,
-        )
+        async def log(text: str) -> None:
+            """读取块可能在任意字符处结束，未完成的行只与本步骤下一块拼接。"""
 
-        # 在通知调度器前就关闭启动入口，避免同时完成的成功分支抢先补位。
-        if outcome.status != "success":
-            if first_failure is None:
-                first_failure = outcome
-            if config.fail_fast or outcome.status == "cancelled":
-                stopping.set()
-        return outcome
+            nonlocal heading, pending
+            if heading:
+                heading = False
+                await publish("开始执行\n")
+                return
+            data, pending = pending + text, ""
+            start = 0
+            while start < len(data):
+                limit = start + _PARALLEL_LINE_CHARS
+                newline = data.rfind("\n", start, limit + 1)
+                if newline >= 0:
+                    await publish(data[start:newline + 1])
+                    start = newline + 1
+                elif len(data) > limit:
+                    await publish(data[start:limit], more=True)
+                    start = limit
+                else:
+                    pending = data[start:]
+                    break
+
+        try:
+            outcome = await _execute_serial_steps(
+                single, cwd=cwd, environment=environment, on_step_update=record, on_output=log,
+                cancel_check=cancelled, clock=clock, command_wrapper=command_wrapper,
+                operation_name=operation_name, cancellation_message=cancellation_message, redactor=redactor,
+                script_stages=script_stages, memory=memory,
+            )
+            # 在通知调度器前就关闭启动入口，避免同时完成的成功分支抢先补位。
+            if outcome.status != "success":
+                if first_failure is None:
+                    first_failure = outcome
+                if config.fail_fast or outcome.status == "cancelled":
+                    stopping.set()
+            return outcome
+        finally:
+            # 正常结束、超时及取消都要交付没有换行符的末行，避免混入其他步骤的文本。
+            if pending:
+                await publish(pending + "\n")
 
     async def skip(name: str, reason: str) -> None:
         """下游被跳过后，其自身也无法再满足其他步骤的前置条件。"""

@@ -326,3 +326,68 @@ async def test_snapshot_hit_keeps_all_parallel_checks_and_offsets(tmp_path):
         assert result.status == "success" and (cwd / "a").exists() and (cwd / "b").exists()
         assert performance["snapshot"] == ("hit" if scope else "miss")
         assert steps == {0: "skipped" if scope else "success", 1: "success", 2: "success"}
+
+
+async def test_parallel_log_joins_interleaved_lines_before_export_and_analysis(tmp_path, monkeypatch):
+    """两个步骤交错分块，错误、计时、末行及导出都保持完整。"""
+
+    import io
+    from teamwork_review_agents.ci_analysis import analyze_test_timings
+    from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
+    from teamwork_review_agents.preflight import StepExecutionOutcome
+    from teamwork_review_agents.preflight_log_uploads import export_ci_log
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    store.create_manual_preflight_run(run_id="test", repository_id="demo", config_revision="v1")
+    started, interleaved = asyncio.Event(), asyncio.Event()
+
+    async def chunks(config, *, on_output, **kwargs):
+        """固定输出块边界，不依赖进程调度或管道刷新时机。"""
+
+        name = config.steps[0].name
+        await on_output(f"\n[{name}]\n")
+        if name == "a":
+            await on_output("FAI")
+            started.set()
+            await interleaved.wait()
+            await on_output("LED 用例\r")
+            await on_output("\nValueEr")
+            await on_output("ror: bad")
+        else:
+            await started.wait()
+            await on_output("1.25s call tests/te")
+            interleaved.set()
+            await on_output("st_demo.py::test_ok\n第二行\n末行")
+        return StepExecutionOutcome(status="success")
+
+    async def save(text):
+        """写入与真实 CI 相同的逐块记录。"""
+
+        store.append_preflight_log("test", stream="stdout", event_type="output", payload=text)
+
+    monkeypatch.setattr("teamwork_review_agents.preflight._execute_serial_steps", chunks)
+    config = pipeline([step("a", requires=[]), step("b", requires=[])])
+    result = await asyncio.wait_for(execute(config, tmp_path, on_output=save), timeout=5)
+    log = "".join(store.iter_preflight_output("test"))
+    assert log == result.output and "[a] FAILED 用例\r\n" in log
+    assert "[a] ValueError: bad\n" in log and "[b] 末行\n" in log
+    timing = analyze_test_timings(store.iter_preflight_output("test"), {"a", "b"})
+    assert timing["slow_files"][0]["step"] == "b" and timing["slow_files"][0]["seconds"] == 1.25
+    excerpt = failure_excerpt(store, "test", SecretRedactor([]))
+    assert any("[a] ValueError: bad" in item["text"] for item in excerpt)
+    exported = io.BytesIO()
+    export_ci_log(store, store.get_preflight_run("test"), exported, SecretRedactor([]))
+    assert log in exported.read().decode()
+
+
+async def test_parallel_log_marks_continuations_without_dropping_text(tmp_path, monkeypatch):
+    """超长行在限制处显式分段，刚好达到上限的行和末行不会多出空白行。"""
+
+    monkeypatch.setattr("teamwork_review_agents.preflight._PARALLEL_LINE_CHARS", 8)
+    config = pipeline([step("a", "print('12345678'); print('abcdefghijklmnop尾', end='')", [])])
+    result = await execute(config, tmp_path)
+    assert result.output.splitlines() == [
+        "[a] 开始执行", "[a] 12345678", "[a] abcdefgh [长行未完]",
+        "[a] [续行] ijklmnop [长行未完]", "[a] [续行] 尾",
+    ]
