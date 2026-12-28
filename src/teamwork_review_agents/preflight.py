@@ -54,6 +54,7 @@ from .state import StateStore
 from .subprocess_utils import (
     ProcessLaunch,
     WINDOWS_REQUIRED_ENVIRONMENT_NAMES,
+    resolve_ci_executable,
     resolve_executable,
     selected_environment,
 )
@@ -604,9 +605,8 @@ async def _execute_serial_steps(
                     f"步骤 {step.name} 的工作目录不存在：{configured_cwd}"
                 )
             program = step.command[0]
-            if isinstance(config, PreflightConfig) and os.path.dirname(program):
-                # 相对路径从本次检出解析。保留虚拟环境解释器的符号链接，避免误用 TRA 自身的环境。
-                program = str(step_cwd / Path(program).expanduser())
+            if isinstance(config, PreflightConfig):
+                program = resolve_ci_executable(program, step_cwd, environment)
             else:
                 program = resolve_executable(program, environment)
             command = [program, *step.command[1:]]
