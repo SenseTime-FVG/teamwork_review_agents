@@ -1085,26 +1085,92 @@ def test_excerpt_limits_long_lines_without_changing_full_log(diagnosis_case, mon
     assert page["lines"] == [{"line": 2, "text": long_line}, {"line": 3, "text": "FAILED 用例一"}]
 
 
-def test_excerpt_stops_at_scan_budget_and_closes_log(monkeypatch):
-    """预算耗尽后即刻关闭迭代器，不拉取剩余日志，也不展示截断的凭据。"""
+@pytest.mark.parametrize("storage", ["chunks", "legacy", "mixed", "fallback"])
+def test_excerpt_keeps_tail_line_numbers_and_redacts_both_cuts(diagnosis_case, monkeypatch, storage):
+    """两个边界都落在凭据中，末段残行不与前段拼接，原始行号可用于完整日志检索。"""
 
     from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
 
-    prefix = "准备\nValueError: first\n第二条消息 sensitive"
-    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", len(prefix))
-    closed = []
+    case = diagnosis_case
+    store, run_id = case.store, case.result.run_id
+    start = "准备\nValueError: first\n第二条消息 sensitive"
+    middle = "-value\nFAILED middle\n" + "中间\x00\n" * 50 + "sensitive"
+    finish = "-value\nFAILED tail\n" + "末尾😀\n" * 8 + "AssertionError: last"
+    finish = finish.replace("FAILED tail", "FAILED tail" + "!" * (3 * len(start) - len(finish)))
+    assert len(finish) == 3 * len(start)
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", 4 * len(start))
+    if storage == "fallback":
+        store.finish_preflight_run(case.result.model_copy(update={"output": start + middle + finish}))
+    else:
+        for chunk in [start[:8], start[8:] + middle[:8], middle[8:], finish[:3], finish[3:-10], finish[-10:]]:
+            store.append_preflight_log(run_id, stream="stdout", event_type="output", payload=chunk)
+        # 系统日志不能改变字符预算、原始行号或计数。
+        store.append_preflight_log(run_id, stream="system", event_type="message", payload="FAILED system\n" * 80)
+        if storage != "chunks":
+            with store.connect() as connection:
+                connection.execute(
+                    """UPDATE preflight_logs SET output_chars=NULL, output_newlines=NULL
+                       WHERE run_id=? AND (?='legacy' OR id % 2=0)""", (run_id, storage),
+                )
 
-    def chunks(run_id):
-        """用预算外的行验证自动摘要会主动停止读取。"""
-
-        try:
-            yield prefix[:8]
-            yield prefix[8:] + "-value\n后续日志"
-            pytest.fail("不应继续查询预算之外的日志")
-        finally:
-            closed.append(run_id)
-
-    excerpt = failure_excerpt(SimpleNamespace(iter_preflight_output=chunks), "run", SecretRedactor(["sensitive-value"]))
-    assert closed == ["run"] and "sensitive" not in str(excerpt)
+    excerpt = failure_excerpt(store, run_id, SecretRedactor(["sensitive-value"]))
+    assert all(term not in str(excerpt) for term in ["sensitive", "-value", "FAILED middle", "FAILED system"])
     assert {"line": 2, "text": "ValueError: first"} in excerpt
-    assert excerpt[-1]["line"] == 3 and excerpt[-1]["truncated"] and "read_ci_log" in excerpt[-1]["text"]
+    end_line = (start + middle).count("\n") + 1
+    assert any(item["line"] == end_line + 1 and item["text"].startswith("FAILED tail") for item in excerpt)
+    assert {"line": end_line + 10, "text": "AssertionError: last"} in excerpt
+    notice, = [item for item in excerpt if item.get("truncated")]
+    assert (notice["line"], notice["end_line"]) == (3, end_line)
+    assert "read_ci_log" in notice["text"]
+    page = execute_ci_diagnosis_tool(case.config, diagnosis_context(case), "read_ci_log", {"search": "FAILED middle"}, None)
+    assert page["lines"] == [{"line": 4, "text": "FAILED middle"}]
+
+
+@pytest.mark.parametrize("extra", [0, 1, 100])
+def test_excerpt_scans_short_log_once_including_exact_budget(diagnosis_case, monkeypatch, extra):
+    """刚好用完预算也要连续匹配跨块错误，不重复、不错报省略。"""
+
+    from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
+
+    case = diagnosis_case
+    data = "准备\nValueError: 中文😀\n结束\n"
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", len(data) + extra)
+    for char in data:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=char)
+    assert failure_excerpt(case.store, case.result.run_id, SecretRedactor([])) == [
+        {"line": i, "text": text} for i, text in enumerate(data.splitlines(), 1)
+    ]
+
+
+def test_excerpt_splits_on_exact_line_boundary_without_cross_gap_context(diagnosis_case, monkeypatch):
+    """首段没有异常，末尾的首行报错不能带上省略区另一侧的无关上下文。"""
+
+    from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
+
+    case = diagnosis_case
+    start = "unrelated\n"
+    end = "FAILED last\n" + "x" * 18
+    assert len(end) == len(start) * 3
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", len(start) * 4)
+    for chunk in [start, "省略\n", "", end[:4], end[4:]]:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=chunk)
+    excerpt = failure_excerpt(case.store, case.result.run_id, SecretRedactor([]))
+    assert excerpt[0] == {"line": 3, "text": "FAILED last"}
+    assert "unrelated" not in str(excerpt)
+    assert (excerpt[-1]["line"], excerpt[-1]["end_line"]) == (2, 2)
+
+
+def test_excerpt_prioritizes_final_failures_and_keeps_first_error(diagnosis_case, monkeypatch):
+    """错误很多时末尾失败汇总优先，超长中间行不会改变行号。"""
+
+    from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
+
+    case = diagnosis_case
+    first = "".join(f"FAILED {index:02}\n" for index in range(10))
+    last = "".join(f"FAILED {index:02}\n" for index in range(10, 40))
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", len(first) + len(last))
+    for chunk in [first, "长" * 100_000, "\n", last]:
+        case.store.append_preflight_log(case.result.run_id, stream="stdout", event_type="output", payload=chunk)
+    excerpt = failure_excerpt(case.store, case.result.run_id, SecretRedactor([]))
+    assert [item["line"] for item in excerpt if not item.get("truncated")] == [*range(1, 6), *range(27, 42)]
+    assert excerpt[-2]["text"] == "FAILED 39"
