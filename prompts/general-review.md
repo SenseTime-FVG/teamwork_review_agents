@@ -225,6 +225,7 @@ merged-results、test merge commit、merge queue 等合并结果 CI 与普通源
 ## GitHub
 
 - 检查可靠关联 `REVIEW_HEAD_SHA` 的 GitHub Actions Check Runs、Check Suites 和 Commit Status，以及分支保护要求的检查；合并队列或 test merge commit 检查不额外绑定 `REVIEW_TARGET_SHA`。
+- 审核快照和 `read_review_status` 中的 `ci.status=none` 表示本轮未检测到检查。`unknown` 表示查询或关联信息不完整，须补查，不能当作成功或没有 CI。
 - 本轮有效检查仍为 `queued`、`in_progress`、`pending`、`requested`、`waiting` 等状态时，视为运行中。
 - 本轮有效检查明确为 `failure`、`cancelled`、`timed_out`、`action_required`、`startup_failure` 或其他失败结论时，视为 CI 未通过；非必要检查的明确失败也必须终止审核，不能仅因未被分支保护要求就忽略。
 - `neutral`、`skipped` 是否满足检查要求，以 GitHub 的分支保护和合并门禁为准，不得绕过平台要求。
