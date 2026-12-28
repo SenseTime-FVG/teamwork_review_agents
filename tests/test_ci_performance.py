@@ -207,7 +207,7 @@ async def test_only_source_head_stops_automatic_ci(tmp_path, monkeypatch, snapsh
     assert detail["performance"]["peak_rss_bytes"] > 0
     assert store.get_event_detail(event.id)["preflight"]["peak_rss_bytes"] == detail["performance"]["peak_rss_bytes"]
     assert detail["steps"][0]["status"] == ("cancelled" if enabled else "success")
-    # GitHub 取消只记本地，不能把其他 PR 仍在使用的同 SHA 状态写成错误。
+    # 没有平台返回的状态 ID，不能把未知归属的同 SHA 状态写成错误。
     assert [call.kwargs["state"] for call in statuses.await_args_list] == (
         ["pending", "running"] if enabled else ["pending", "running", "success"]
     )
@@ -221,9 +221,12 @@ async def test_only_source_head_stops_automatic_ci(tmp_path, monkeypatch, snapsh
         assert preflight_idempotency_key(config, replay) != preflight_idempotency_key(config, event)
 
 
-@pytest.mark.parametrize("order", ["during", "before", "archived", "legacy", "different-context", "changed-head"])
+@pytest.mark.parametrize("order", [
+    "during", "before", "archived", "legacy", "different-context", "changed-head",
+    "changed-steps", "archived-changed-steps", "unrelated-config",
+])
 async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch, snapshot_factory, order):
-    """两个 PR 共用同一提交，A 换 Head 时不能把 B 的成功覆盖成等待或错误。"""
+    """共享提交只保护执行配置仍有效的结论，检查步骤变更后不能沿用旧绿灯。"""
 
     config = configuration(tmp_path, cache_enabled=False)
     store = StateStore(config.database.path)
@@ -234,8 +237,11 @@ async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch,
     a, b = [detect_events(None, snap, emit_initial=True)[0] for snap in (first, second)]
     store.save_snapshot_and_events(first, [a])
     store.save_snapshot_and_events(second, [b])
-    posts = AsyncMock()
+    changed_steps = order.endswith("changed-steps")
+    posts = AsyncMock(side_effect=[{"id": index} for index in range(1, 8)])
     monkeypatch.setattr(GitHubProvider, "post_json", posts)
+    reads = AsyncMock(return_value=[{"head": {"sha": second.head_sha}}])
+    monkeypatch.setattr(GitHubProvider, "get_json", reads)
     monkeypatch.setattr(executor, "_sync_failure_comment_safely", AsyncMock())
     monkeypatch.setattr(executor, "_queue_log_delivery", AsyncMock())
     commands = []
@@ -252,6 +258,10 @@ async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch,
         commands.append(scope[0])
         if scope[0] == b.number:
             return StepExecutionOutcome(status="success")
+        if changed_steps:
+            # 在命令结束前采样，避免只验证最终失败而漏掉中途的绿色窗口。
+            assert posts.await_args.args[1]["state"] == "pending"
+            return StepExecutionOutcome(status="failure", failed_step="新检查", exit_code=1)
         if order == "during":
             assert (await executor.ensure_passed(b)).status_published
         store.save_snapshot_and_events(first.model_copy(update={"head_sha": "b" * 40}), [])
@@ -265,7 +275,7 @@ async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch,
         # 旧库没有远端状态位置摘要，但同一配置的成功结果仍然有效。
         with store.connect() as db:
             db.execute("UPDATE preflight_runs SET github_terminal_key=NULL WHERE number=8")
-    if order == "archived":
+    if order.startswith("archived"):
         # 即使 B 的运行随事件清理，精简凭据也应保护已发布的状态。
         store.finish_event(b.id)
         assert store.prune_events(older_than=10**10, unmatched_older_than=10**10, max_events=10, max_attempts=3) == 1
@@ -278,12 +288,29 @@ async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch,
         config.repositories[0].preflight.status_context = "other-ci"
     if order == "changed-head":
         store.save_snapshot_and_events(second.model_copy(update={"head_sha": "c" * 40}), [])
+        reads.return_value = []
+    if changed_steps or order == "unrelated-config":
+        # 只更改报告设置时，配置版本改变但本地检查的执行指纹不变。
+        options = {"steps": [{"name": "新检查", "command": [sys.executable, "-c", "raise SystemExit(1)"]}]} \
+            if changed_steps else {"publish_failure_comment": False}
+        config = configuration(tmp_path, cache_enabled=False, **options)
+        assert config.revision != executor.config.revision
+        executor = PreflightExecutor(config, store)
+        monkeypatch.setattr(executor, "_sync_failure_comment_safely", AsyncMock())
+        monkeypatch.setattr(executor, "_queue_log_delivery", AsyncMock())
 
     result = await executor.ensure_passed(a)
-    assert result.status == "superseded" and not result.status_published
     assert sorted(commands) == [7, 8]
     writes = [call.args[1] for call in posts.await_args_list]
     assert {call.args[0] for call in posts.await_args_list} == {f"repos/owner/demo/statuses/{first.head_sha}"}
+    if changed_steps:
+        assert result.status == "failure" and result.status_published
+        assert {body["context"] for body in writes} == {config.repositories[0].preflight.status_context}
+        assert [body["state"] for body in writes] == ["pending", "pending", "success", "pending", "pending", "failure"]
+        return
+    assert result.status == "superseded" and not result.status_published
+    if order != "changed-head":
+        reads.assert_not_awaited()
     if order in ("different-context", "changed-head"):
         assert [body["state"] for body in writes] == ["pending", "pending", "success", "pending", "pending"]
         assert writes[-1]["context"] == config.repositories[0].preflight.status_context
@@ -292,6 +319,76 @@ async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch,
         reused = await executor.ensure_passed(b)
         assert reused.status == "success" and reused.reused and reused.status_published
         assert posts.await_count == len(writes) and len(commands) == 2
+
+
+@pytest.mark.parametrize("case", [
+    "exclusive", "shared-page-two", "new-pending", "success", "unknown", "read-error", "force-push",
+])
+async def test_github_cancel_only_own_unused_pending(tmp_path, monkeypatch, snapshot_factory, case):
+    """旧 SHA 无使用者且最近的同名等待记录属于本次运行时，才发布一次取消。"""
+
+    config = configuration(tmp_path, cache_enabled=False)
+    store = StateStore(config.database.path)
+    store.initialize()
+    snap = snapshot_factory(provider="github-main")
+    event = detect_events(None, snap, emit_initial=True)[0]
+    store.save_snapshot_and_events(snap, [event])
+    updated = snap.model_copy(update={"head_sha": "b" * 40})
+    context = config.repositories[0].preflight.status_context.upper()
+    posts = AsyncMock(side_effect=[{"id": 11}, {"id": 12}, {"id": 13}])
+    reads = []
+
+    @contextmanager
+    def checkout(*args, **kwargs):
+        """只替换远端检出，代次推进和结果持久化使用真实数据库。"""
+
+        yield tmp_path
+
+    async def run(*args, **kwargs):
+        """模拟 CI 执行期间扫描器发现同一 PR 的新提交。"""
+
+        store.save_snapshot_and_events(updated, [])
+        return StepExecutionOutcome(status="cancelled")
+
+    async def read(self, path, *, params):
+        """远端列表可与本地快照不同，分页中包含其他检查和未知 PR。"""
+
+        reads.append((path, params["page"]))
+        if path.endswith("/pulls"):
+            assert params["state"] == "open"
+            if case == "read-error":
+                raise TimeoutError("查询超时")
+            if case == "unknown":
+                return [{"head": None}]
+            if case == "shared-page-two":
+                if params["page"] == 1:
+                    return [{"head": {"sha": updated.head_sha}}] * 100
+                return [{"head": {"sha": snap.head_sha}}]
+            return [{"head": {"sha": updated.head_sha}}]
+        assert path.endswith(f"/commits/{snap.head_sha}/statuses")
+        if params["page"] == 1:
+            return [{"context": "other"}] * 100
+        if case == "force-push":
+            store.save_snapshot_and_events(snap, [])
+        latest = {"context": context, "id": 12, "state": "pending"}
+        if case in {"new-pending", "success"}:
+            return [{**latest, "id": 42, "state": "success" if case == "success" else "pending"}, latest]
+        return [latest]
+
+    monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", checkout)
+    monkeypatch.setattr("teamwork_review_agents.preflight.run_ci_pipeline", run)
+    monkeypatch.setattr(GitHubProvider, "get_json", read)
+    monkeypatch.setattr(GitHubProvider, "post_json", posts)
+    result = await PreflightExecutor(config, store).ensure_passed(event)
+    assert result.status == "superseded" and result.remote_status_target.github_status_id == 12
+    writes = [call.args[1] for call in posts.await_args_list]
+    assert [body["state"] for body in writes] == ["pending", "pending"] + (["error"] if case == "exclusive" else [])
+    assert reads[0] == ("repos/owner/demo/pulls", 1)
+    if case == "exclusive":
+        assert posts.await_args.args[0] == f"repos/owner/demo/statuses/{snap.head_sha}"
+        assert "已取消" in writes[-1]["description"]
+    if case == "shared-page-two":
+        assert reads[-1] == ("repos/owner/demo/pulls", 2)
 
 
 @pytest.mark.parametrize("before_checkout", [True, False])

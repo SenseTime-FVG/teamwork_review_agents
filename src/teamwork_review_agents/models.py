@@ -143,6 +143,8 @@ class CommitStatusTarget(BaseModel):
     sha: str = Field(min_length=1)
     ref: str | None = None
     pipeline_id: int | None = Field(default=None, gt=0)
+    # GitHub 每次写入都创建新记录，取消时只允许收尾本次实际发布的等待状态。
+    github_status_id: int | None = Field(default=None, gt=0)
 
 
 class PreflightResult(BaseModel):

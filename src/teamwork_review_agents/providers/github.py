@@ -69,7 +69,7 @@ class GitHubProvider(BaseProvider):
     ) -> CommitStatusTarget:
         """为 PR Head 写入可用于 GitHub Ruleset 的 Commit Status。"""
 
-        await self.post_json(
+        response = await self.post_json(
             f"repos/{repository.project}/statuses/{sha}",
             {
                 # GitHub Commit Status 没有运行中和取消枚举，沿用其原生兼容值。
@@ -80,7 +80,55 @@ class GitHubProvider(BaseProvider):
                 **({"target_url": target_url} if target_url else {}),
             },
         )
-        return CommitStatusTarget(project=repository.project, sha=sha, ref=ref)
+        # 部分兼容服务不返回 ID。仍保留真实写入结果，但不据此推断取消权限。
+        status_id = response.get("id") if isinstance(response, dict) else None
+        return CommitStatusTarget(
+            project=repository.project, sha=sha, ref=ref,
+            github_status_id=status_id if type(status_id) is int and status_id > 0 else None,
+        )
+
+    async def can_cancel_pending_status(
+        self, repository: RepositoryConfig, sha: str, context: str, status_id: int,
+    ) -> bool:
+        """检查所有打开的 PR，再按时间倒序确认同名最新状态仍是本次等待记录。"""
+
+        # 扫描水位和每轮扫描条数都不能用来证明旧提交已无人使用。
+        path = f"repos/{repository.project}"
+        page = 1
+        while True:
+            pulls = await self.get_json(f"{path}/pulls", params={
+                "state": "open", "sort": "created", "direction": "asc", "per_page": 100, "page": page,
+            })
+            if not isinstance(pulls, list):
+                return False
+            for pull in pulls:
+                head = pull.get("head") if isinstance(pull, dict) else None
+                current = head.get("sha") if isinstance(head, dict) else None
+                if not isinstance(current, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", current):
+                    return False
+                if current.lower() == sha.lower():
+                    return False
+            if len(pulls) < 100:
+                break
+            page += 1
+
+        # 同一 SHA 上可以有很多其他检查，不能把本次较早的 pending 当成最新记录。
+        page = 1
+        while True:
+            statuses = await self.get_json(
+                f"{path}/commits/{sha}/statuses", params={"per_page": 100, "page": page},
+            )
+            if not isinstance(statuses, list):
+                return False
+            for status in statuses:
+                if not isinstance(status, dict) or not isinstance(status.get("context"), str):
+                    return False
+                if status["context"].casefold() == context.casefold():
+                    return (status.get("state") == "pending" and type(status.get("id")) is int
+                            and status["id"] == status_id)
+            if len(statuses) < 100:
+                return False
+            page += 1
 
     def _ci_artifact_prefix(self, repository: RepositoryConfig, number: int) -> str:
         """上传和删除使用相同的网页地址规则，不能跨平台、项目或 PR 操作。"""

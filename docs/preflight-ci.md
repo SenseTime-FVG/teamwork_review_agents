@@ -180,9 +180,9 @@ GitLab 沿用项目 `.log` 附件。附件按运行 ID 与执行尝试次数去�
 
 ## 状态映射
 
-GitHub 同一仓库的多个 PR 可能共享提交 SHA 及 `status_context`。TRA 按 PR 分别执行本地 CI，按 GitHub 的共享状态位置串行回写。其他打开的 PR 已为该提交发布终态时，新的本地检查跳过等待和运行中的状态回写，完成后仍发布实际结果。升级前缺少状态位置摘要的记录，仅在仓库、提交和配置版本均相同时使用。
+GitHub 同一仓库的多个 PR 可能共享提交 SHA 及 `status_context`。TRA 按 PR 分别执行本地 CI，按 GitHub 的共享状态位置串行回写。其他打开的 PR 已发布终态时，只有该 PR 当前源代次的结果仍符合本次 CI 执行配置，才保留已有状态。检查命令、准备步骤等变化后，即使检查名称不变，也会在检出后发布 `pending`，完成后发布新结论。升级前缺少状态位置摘要的记录还须匹配完整配置版本。
 
-源提交更新后，旧 CI 在 TRA 内标记为 `superseded`。GitHub 不回写取消，避免把其他 PR 的成功改成错误。旧提交如果只有等待状态，在收到下一次实际回写前可能仍显示等待。GitLab 继续对原流水线回写取消。
+源提交更新后，旧 CI 在 TRA 内标记为 `superseded`。GitHub 上，TRA 会检查本地的打开 PR 和活动 CI，分页核对远端所有打开的 PR，再核对该 SHA 上同名的最新状态。只有无人使用旧提交且最新状态仍是本次写入的 `pending` 时，才回写 `error` 并注明旧 CI 已取消。[GitHub Commit Status](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status) 没有原生取消状态。共享提交、已被覆盖的状态、缺少状态 ID 或查询失败时跳过回写，原等待状态可能保留。升级不追溯改写既有记录。GitLab 继续对原流水线回写取消。
 
 - `success`：写入平台 `success`，继续启动要求 CI 的 Review Agent。
 - `failure`：GitHub 写入 `failure`、GitLab 写入 `failed`，正常结束要求 CI 的规则路径；不影响同批次未要求 CI 的 Agent。
