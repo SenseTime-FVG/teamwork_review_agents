@@ -180,6 +180,10 @@ GitLab 沿用项目 `.log` 附件。附件按运行 ID 与执行尝试次数去�
 
 ## 状态映射
 
+GitHub 同一仓库的多个 PR 可能共享提交 SHA 及 `status_context`。TRA 按 PR 分别执行本地 CI，按 GitHub 的共享状态位置串行回写。其他打开的 PR 已为该提交发布终态时，新的本地检查跳过等待和运行中的状态回写，完成后仍发布实际结果。升级前缺少状态位置摘要的记录，仅在仓库、提交和配置版本均相同时使用。
+
+源提交更新后，旧 CI 在 TRA 内标记为 `superseded`。GitHub 不回写取消，避免把其他 PR 的成功改成错误。旧提交如果只有等待状态，在收到下一次实际回写前可能仍显示等待。GitLab 继续对原流水线回写取消。
+
 - `success`：写入平台 `success`，继续启动要求 CI 的 Review Agent。
 - `failure`：GitHub 写入 `failure`、GitLab 写入 `failed`，正常结束要求 CI 的规则路径；不影响同批次未要求 CI 的 Agent。
 - `timed_out`：按代码失败处理并写入平台失败状态，只阻断要求 CI 的规则。

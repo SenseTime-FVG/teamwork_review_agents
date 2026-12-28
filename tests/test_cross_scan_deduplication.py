@@ -264,6 +264,44 @@ async def test_ci_recheck_per_rule_and_failure(configured_app_factory, snapshot_
         assert diagnosis.await_args.args[1].status == status
 
 
+async def test_post_ci_recheck_preserves_retry_before_first_dispatch(configured_app_factory, snapshot_factory, monkeypatch):
+    """首次在调度登记前失败，重试通过 CI 时即使来了新扫描也要执行原规则。"""
+
+    config = configured_app_factory()
+    config.rules = [review(deduplicate_per_scan="across_scans", run_preflight=True)]
+    config.repositories[0].preflight.enabled = True
+    runner = Orchestrator(config, recover_interrupted=False)
+    store = runner.store
+    current = event(snapshot_factory, 1)
+    newer = event(snapshot_factory, 2, action="target_commits_changed")
+    store.enqueue_events([current])
+    calls = []
+
+    async def gate(item, *, event_ids):
+        """第二次检查期间同一 PR 的目标分支更新。"""
+
+        calls.append(item.id)
+        if len(calls) == 1:
+            raise OSError("模拟基础设施暂时不可用")
+        store.enqueue_events([newer])
+        return PreflightResult(run_id="retry", repository_id="demo", number=7,
+                               head_sha=item.current_snapshot.head_sha, status="success", status_published=True)
+
+    execute = AsyncMock(return_value=None)
+    monkeypatch.setattr(runner.preflight, "ensure_passed", gate)
+    monkeypatch.setattr(runner.executor, "execute", execute)
+    await runner._process_resource_events(CycleSummary(), ("demo", 7))
+    first = store.get_event_detail(current.id)
+    assert first["status"] == "failed" and not first["dispatches"]
+    await runner._process_resource_events(CycleSummary(), ("demo", 7))
+    retried = store.get_event_detail(current.id)
+    assert calls == [current.id, current.id]
+    assert retried["status"] == "completed" and retried["attempts"] == 2
+    assert retried["post_ci_skipped_rules"] == [] and retried["trigger_count"] == 1
+    assert store.get_event_detail(newer.id)["status"] == "pending"
+    execute.assert_awaited_once()
+
+
 def queued_review(store, item, *, name="code-reviewer", run_id=None):
     """复现编排器已登记、执行器尚未创建工作区的状态。"""
 

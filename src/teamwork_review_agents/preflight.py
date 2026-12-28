@@ -1203,11 +1203,27 @@ class PreflightExecutor:
         """状态回写不执行上传，补链接与正常回写共用锁并核对运行版本。"""
 
         provider_config = self.config.providers[repository.provider]
+        context = repository.preflight.status_context
+        lock_key = f"preflight-status:{repository.id}:{number}:{context}"
+        github_key = None
+        if provider_config.kind == "github":
+            # GitHub 按项目、提交和不区分大小写的上下文共享状态，PR 编号不参与定位。
+            github_key = stable_hash(
+                provider_config.base_url.rstrip("/").casefold(), repository.project.casefold(),
+                sha.lower(), context.casefold(),
+            )
+            lock_key = f"preflight-status:github:{github_key}"
         async with ResourceLease(
-            self.store, [f"preflight-status:{repository.id}:{number}:{repository.preflight.status_context}"],
+            self.store, [lock_key],
             f"preflight-status:{uuid.uuid4()}", ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
+            if github_key and number is not None and state in {"pending", "running"}:
+                if await asyncio.to_thread(
+                    self.store.other_pr_has_github_terminal, github_key, number, sha, repository.id, self.config.revision,
+                ):
+                    # 后启动的 PR 仍独立执行本地 CI，只省略会覆盖其他 PR 结论的中间状态。
+                    return CommitStatusTarget(project=repository.project, sha=sha, ref=ref)
             if attachment_attempt is not None:
                 current = await asyncio.to_thread(self.store.get_preflight_run, run_id)
                 latest = await asyncio.to_thread(self.store.latest_preflight_run_id, repository.id, number)
@@ -1237,11 +1253,14 @@ class PreflightExecutor:
                             repository, number, str(records[-1]["remote_comment_id"]),
                         )
                         target_url = report_url or target_url
-                return await remote.set_commit_status(
-                    repository, sha, state=state, context=repository.preflight.status_context,
+                published = await remote.set_commit_status(
+                    repository, sha, state=state, context=context,
                     description=description, target_url=target_url, ref=ref,
                     source_project=source_project, number=number, target=target,
                 )
+                if github_key and run_id and state in {"success", "failure"}:
+                    await asyncio.to_thread(self.store.remember_github_terminal, run_id, github_key)
+                return published
 
     async def _queue_log_delivery(self, repository, result: PreflightResult) -> None:
         """只做本地入队，附件传输由独立后台任务处理。"""
@@ -1531,18 +1550,20 @@ class PreflightExecutor:
         key = preflight_idempotency_key(self.config, event)
         watch_head = repository.preflight.cancel_superseded and event.origin == "scanner"
         superseded = asyncio.Event()
+        newer_head: str | None = None
 
-        async def check_head() -> str | None:
+        async def check_head() -> None:
             """使用扫描器已入库的代次，不向平台轮询。"""
 
+            nonlocal newer_head
             if not watch_head:
-                return None
+                return
             head = await asyncio.to_thread(
                 self.store.newer_source_head, repository.id, event.number, event.source_generation,
             )
             if head:
+                newer_head = head
                 superseded.set()
-            return head
 
         async def monitor_head() -> None:
             """缓存锁、Git、归档和子进程只检查内存标记，避免高频访问 SQLite。"""
@@ -1659,8 +1680,8 @@ class PreflightExecutor:
         performance: dict[str, Any] = {"queue_only_seconds": 0.0}
         monitor = asyncio.create_task(monitor_head()) if watch_head else None
         try:
-            if superseded.is_set():
-                raise WorkspaceSnapshotSuperseded("已有新提交，跳过旧版 CI")
+            if newer_head:
+                raise WorkspaceSnapshotSuperseded(snapshot.head_sha, newer_head)
             await asyncio.to_thread(
                 self.store.set_preflight_phase,
                 reservation.run_id,
@@ -1764,8 +1785,10 @@ class PreflightExecutor:
             try:
                 await cache_usage.__aenter__()
                 checkout = await asyncio.to_thread(manager.__enter__)
-                if superseded.is_set():
-                    raise WorkspaceSnapshotSuperseded("已有新提交，跳过旧版 CI")
+                # 检出可能在监视器两次检查之间完成，发布等待状态前再核对一次。
+                await check_head()
+                if newer_head:
+                    raise WorkspaceSnapshotSuperseded(snapshot.head_sha, newer_head)
                 remote_status_target = await self._set_remote_status(
                     repository,
                     snapshot.head_sha,
@@ -1899,8 +1922,8 @@ class PreflightExecutor:
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
 
-        newer_head = await check_head()
-        if superseded.is_set():
+        await check_head()
+        if superseded.is_set() and result.status != "superseded":
             result = result.model_copy(update={
                 "status": "superseded", "error": "已有新提交，旧版 CI 已停止",
             })
@@ -1949,8 +1972,10 @@ class PreflightExecutor:
                     LOGGER.exception("CI %s 磁盘等待状态回写失败，保留本地等待", reservation.run_id)
             return result
         if result.status == "superseded":
-            # 强推回旧 SHA 时不要覆盖新代次的同名状态。旧运行不发布评论和诊断。
-            if remote_status_started and newer_head and newer_head != snapshot.head_sha:
+            # GitHub 的旧提交可能仍被其他 PR 使用，不能将单个 PR 的取消写成共享状态错误。
+            # GitLab 仍收尾原流水线，强推回原 SHA 时不覆盖新代次。
+            if (provider_config.kind == "gitlab" and remote_status_started
+                    and newer_head and newer_head != snapshot.head_sha):
                 try:
                     await self._set_remote_status(
                         repository, snapshot.head_sha, state="cancelled", description="已有新提交，旧版 CI 已停止",
