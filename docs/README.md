@@ -48,6 +48,47 @@
 | [`design-context-fork-compaction.md`](design-context-fork-compaction.md) | 原对话副本摘要与 90% 默认阈值设计 | 上下文管理、模型运行器与协议适配 | 压缩请求结构、预算或隔离语义变化 |
 | [`design-review-comment-isolation.md`](design-review-comment-isolation.md) | 通用审核的评论读取隔离设计 | 通用审核 Prompt | 描述、评论正文和平台门禁的读取边界变化 |
 
+### 仓库扫描与事件历史
+
+| 文档 | 用途 | 关联代码/模块 | 更新触发条件 |
+| --- | --- | --- | --- |
+| [平台读取与扫描水位](design-provider-read-retry.md) · [实施](implementation-plan-provider-read-retry.md) | 恢复中断的 GitHub / GitLab 读取 | Provider、扫描器 | 重试条件、分页策略或增量时间窗口变化 |
+| [跨轮扫描去重](design-cross-scan-deduplication.md) · [实施](implementation-plan-cross-scan-deduplication.md) | 决定哪些事件可替代旧审核 | 编排器、事件收件箱、Agent 准入 | 扫描完成边界、分支身份、复查规则或旧 CI 取消条件变化 |
+| [手动批次去重](design-manual-batch-deduplication.md) · [实施](implementation-plan-manual-batch-deduplication.md) | 限制同一次批量触发的调用次数 | 手动重放接口、规则调度 | 批次范围、重放来源或选取顺序变化 |
+| [事件历史保留](design-event-retention.md) · [实施](implementation-plan-event-retention.md) | 清理到期事件并保留重放依据 | `event_retention.py`、SQLite、Web 配置 | 期限、数量上限、活动保护或归档字段变化 |
+| [CI 和 Agent 运行历史](design-run-retention.md) · [实施](implementation-plan-run-retention.md) | 回收失去事件引用的运行和独立运行 | `run_retention.py`、运行凭据、日志 | 引用关系、保留上限、重试额度或补发凭据变化 |
+| [概览仓库范围](design-overview-repository-scope.md) · [实施](implementation-plan-overview-repository-scope.md) | 统一概览统计与列表的仓库范围 | 运行概览、统计接口 | 仓库切换、筛选联动或持久化范围变化 |
+| [多状态筛选](design-overview-change-request-multi-status-filter.md) · [实施](implementation-plan-overview-change-request-multi-status-filter.md) | 组合查询事件和运行状态 | 概览、运行与日志、列表查询 | 状态组合、排除条件或筛选记忆变化 |
+
+### 本地 CI 与报告
+
+| 文档 | 用途 | 关联代码/模块 | 更新触发条件 |
+| --- | --- | --- | --- |
+| [步骤并行与依赖](design-ci-parallel.md) · [实施](implementation-plan-ci-parallel.md) | 调度相互独立的检查 | `preflight.py`、全局名额、进程管理 | 步骤依赖、并发上限、快速失败或退出确认变化 |
+| [排队与执行超时](design-ci-execution-timeout.md) · [实施](implementation-plan-ci-execution-timeout.md) | 区分等待与实际执行耗时 | CI 时钟、运行详情 | 超时预算、排队计时或取消语义变化 |
+| [磁盘空间等待](design-ci-disk-space-wait.md) · [实施](implementation-plan-ci-disk-space-wait.md) | 暂停并恢复空间不足的检查 | 磁盘探测、CI 调度、状态库 | 磁盘错误识别、名额释放或恢复条件变化 |
+| [CI 内存峰值](design-ci-memory-peak.md) · [实施](implementation-plan-ci-memory-peak.md) | 记录并发命令及后代进程的内存峰值 | `ci_performance.py`、运行详情 | 采样范围、汇总方式或展示口径变化 |
+| [自动失败诊断](design-ci-failure-diagnosis.md) · [实施](implementation-plan-ci-failure-diagnosis.md) | 从完整日志取证并发布诊断 | 诊断 Agent、日志工具、评论与事件详情 | 摘要预算、省略区间检索、重新诊断或发布条件变化 |
+| [GitHub 失败报告](design-github-ci-log-comments.md) · [实施](implementation-plan-github-ci-log-comments.md) | 分卷发布脱敏日志并清理历史报告 | `github_ci_logs.py`、GitHub Provider、投递队列 | 上传意图、补链权限、卷归属核验或清理时机变化 |
+| [CI 依赖准备](design-ci-performance.md) · [实施](implementation-plan-ci-performance.md) | 复用准备产物，保留正式检查 | `ci_snapshot.py`、预热与门禁 | 准备命令、快照指纹、隔离范围或冷跑条件变化 |
+| [CI 提速第三期](design-ci-performance-phase3.md) · [实施](implementation-plan-ci-performance-phase3.md) | 控制共享主机负载并复用工具环境 | 运行环境缓存、CI 并发与耗时统计 | 容量估算、工具恢复或阶段计时变化 |
+| [CI 提速第四期](design-ci-performance-phase4.md) · [实施](implementation-plan-ci-performance-phase4.md) | 缩短分仓扫描等待并解释慢测试 | 编排器、`ci_analysis.py`、运行详情 | 仓库并发、事件唤醒、结果解释或慢测试提取变化 |
+| [通用提速第五期](design-performance-phase5.md) · [实施](implementation-plan-performance-phase5.md) | 改进缓存保留、只读取证与排队 | CI 快照、模型工具、Agent 队列 | 缓存容量、分页续读、批量读取或排队优先级变化 |
+
+### Agent、工作区与进程
+
+| 文档 | 用途 | 关联代码/模块 | 更新触发条件 |
+| --- | --- | --- | --- |
+| [Agent 提速第一期](design-agent-performance.md) · [实施](implementation-plan-agent-performance.md) | 减少重复工具结果与依赖准备 | 模型循环、诊断工具、工作区快照 | 历史估算、结果复用或虚拟环境恢复变化 |
+| [Agent 提速第二期](design-agent-performance-phase2.md) · [实施](implementation-plan-agent-performance-phase2.md) | 并行读取并提供审核启动材料 | `model_tools.py`、`review_materials.py`、Git 准备 | 工具并发边界、审核材料或检出方式变化 |
+| [模型请求恢复](design-agent-provider-recovery.md) · [实施](implementation-plan-agent-provider-recovery.md) | 处理短暂故障并隔离服务专属推理记录 | 模型客户端、模型循环 | 同服务重试、回退或历史过滤变化 |
+| [模型回退预算](design-agent-fallback-budget.md) · [实施](implementation-plan-agent-fallback-budget.md) | 按候选窗口调整批量取证结果 | 上下文压缩、工具结果存储 | 批量参数、文件预览或交接预算变化 |
+| [输入用量校准](design-agent-input-calibration.md) · [实施](implementation-plan-agent-input-calibration.md) | 切换模型后估算首次请求用量 | 模型循环、上下文预算 | 历史前缀、用量复用范围或失效条件变化 |
+| [Agent 耗时展示](design-agent-timing.md) · [实施](implementation-plan-agent-timing.md) | 呈现当前尝试的总耗时和阶段占比 | `agent_performance.py`、运行详情 | 计时边界、重试统计或阶段展示变化 |
+| [工作区回收](design-workspace-recovery.md) · [实施](implementation-plan-workspace-recovery.md) | 恢复待清理目录并统计存储占用 | 工作区管理、CI 检出、清理任务 | 使用锁、回收条件、重启恢复或容量统计变化 |
+| [重试时的工作区归属](design-workspace-retry-ownership.md) · [实施](implementation-plan-workspace-retry-ownership.md) | 保留上次尝试创建的目录信息 | 执行器、运行状态、工作区清理 | 创建时间、目录归属、继承或重试清理变化 |
+| [Windows 后台子进程](design-windows-hidden-subprocess.md) · [实施](implementation-plan-windows-hidden-subprocess.md) | 控制命令窗口和进程生命周期 | `process_control.py`、子进程启动工具 | 隐藏窗口、进程树筛选或终止策略变化 |
+
 ## 实施记录
 
 以下文档记录对应阶段的实施方案和验收范围；新增实现不应改写其中已经完成的历史结论。
