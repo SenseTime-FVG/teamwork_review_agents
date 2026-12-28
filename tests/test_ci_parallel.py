@@ -2,7 +2,9 @@
 
 import asyncio
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -181,6 +183,41 @@ async def test_atomic_capacity_and_history(tmp_path):
     assert history["history_count"] == 2 and history["history_average_seconds"] >= 0.1
     init("d", "other")
     assert "history_count" not in store.get_preflight_run("d", include_history=True)["steps"][0]
+
+
+def test_step_start_time_excludes_wait_for_capacity_lock(tmp_path, monkeypatch):
+    """后一步申请名额期间，前一步先结束。两步的执行时间不能重叠。"""
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    for run in ("a", "b"):
+        store.create_manual_preflight_run(run_id=run, repository_id="demo", config_revision="test")
+        store.initialize_preflight_steps(run, [step("检查")])
+
+    # 用可控时钟固定两次申请的先后顺序，避免依赖机器负载或随机延时。
+    now = 10.0
+    monkeypatch.setattr("teamwork_review_agents.state.time", SimpleNamespace(time=lambda: now))
+    assert store.update_preflight_step("a", 0, status="running", concurrency_limit=1)
+    assert not store.update_preflight_step("b", 0, status="running", concurrency_limit=1)
+    assert store.get_preflight_run("b")["steps"][0]["started_at"] is None
+
+    waiter = StateStore(store.path)
+
+    @contextmanager
+    def connect_after_release():
+        """模拟 B 已发起申请，A 在 B 取得写锁前释放唯一名额。"""
+
+        nonlocal now
+        now = 20.0
+        store.update_preflight_step("a", 0, status="success")
+        now = 21.0
+        with store.connect() as connection:
+            yield connection
+
+    monkeypatch.setattr(waiter, "connect", connect_after_release)
+    assert waiter.update_preflight_step("b", 0, status="running", concurrency_limit=1)
+    assert store.get_preflight_run("a")["steps"][0]["finished_at"] == 20.0
+    assert store.get_preflight_run("b")["steps"][0]["started_at"] == 21.0
 
 
 async def test_cancel_while_waiting_for_global_capacity(tmp_path):

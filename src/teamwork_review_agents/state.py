@@ -2714,7 +2714,6 @@ class StateStore:
     ) -> bool:
         """原子申请全局 CI 名额并更新步骤及耗时，容量已满时由执行器稍后重试。"""
 
-        now = time.time()
         terminal = status in {
             "success",
             "failure",
@@ -2731,6 +2730,8 @@ class StateStore:
                 ).fetchone()[0]
                 if active >= concurrency_limit:
                     return False
+            # 等待写锁期间前一步可能刚刚结束，确认有名额后再记录本步的开始时间。
+            now = time.time()
             connection.execute(
                 """
                 UPDATE preflight_step_runs
