@@ -21,6 +21,7 @@ from .preflight import (
     PreflightStepUpdate,
     build_preflight_environment,
     run_ci_pipeline,
+    settle_preflight_run,
 )
 from .preflight_cache import (
     build_repository_cache_environment,
@@ -332,12 +333,6 @@ class ManualPreflightManager:
             )
         except Exception as exc:
             result = result.model_copy(update={"status": "error", "error": str(exc)})
-            await self._append_log(
-                run_id,
-                f"手动 CI 基础设施错误：{exc}\n",
-                stream="stderr",
-                event_type="error",
-            )
         finally:
             cleanup = time.monotonic()
             if checkout is not None and manager is not None:
@@ -345,17 +340,25 @@ class ManualPreflightManager:
                     await asyncio.to_thread(manager.__exit__, None, None, None)
             git_credentials.close()
             performance["cleanup_seconds"] = time.monotonic() - cleanup
-            await asyncio.to_thread(store.finish_preflight_run, result, performance=performance)
-            await self._append_log(
-                run_id,
-                {
-                    "status": result.status,
-                    "failed_step": result.failed_step,
-                    "exit_code": result.exit_code,
-                    "error": result.error,
-                },
-                event_type="completed",
+            # 手动预热与自动 CI 共用全局名额，同样先结算、再尝试追加日志。
+            result = await settle_preflight_run(
+                store, result, performance, config=config, repository=repository,
             )
+            with suppress(Exception):
+                if result.status == "error" and result.error:
+                    await self._append_log(
+                        run_id, f"手动 CI 基础设施错误：{result.error}\n", stream="stderr", event_type="error",
+                    )
+                await self._append_log(
+                    run_id,
+                    {
+                        "status": result.status,
+                        "failed_step": result.failed_step,
+                        "exit_code": result.exit_code,
+                        "error": result.error,
+                    },
+                    event_type="completed",
+                )
 
     async def close(self) -> None:
         """服务退出时取消并等待全部手动 CI 后台任务完成。"""

@@ -62,6 +62,7 @@ class PreflightReservation:
 
     run_id: str
     attempts: int
+    started_at: float
 
 
 class StateStore:
@@ -2438,7 +2439,7 @@ class StateStore:
                     connection, linked_event_ids, proposed_run_id, reused=False, linked_at=now,
                 )
                 connection.commit()
-                return PreflightReservation(proposed_run_id, 1)
+                return PreflightReservation(proposed_run_id, 1, now)
 
             if row["status"] != "error":
                 connection.rollback()
@@ -2483,7 +2484,7 @@ class StateStore:
                     connection, linked_event_ids, proposed_run_id, reused=False, linked_at=now,
                 )
                 connection.commit()
-                return PreflightReservation(proposed_run_id, 1)
+                return PreflightReservation(proposed_run_id, 1, now)
             attempts = int(row["attempts"]) + 1
             connection.execute(
                 """
@@ -2504,7 +2505,7 @@ class StateStore:
                 connection, linked_event_ids, str(row["run_id"]), reused=False, linked_at=now,
             )
             connection.commit()
-            return PreflightReservation(str(row["run_id"]), attempts)
+            return PreflightReservation(str(row["run_id"]), attempts, now)
 
     def create_manual_preflight_run(
         self,
@@ -2754,7 +2755,18 @@ class StateStore:
                     "SELECT COUNT(*) FROM preflight_step_runs WHERE status = 'running'"
                 ).fetchone()[0]
                 if active >= concurrency_limit:
-                    return False
+                    # 排队重查时仅回收父运行已退出的步骤，绝不根据运行时长或最后日志猜测进程失效。
+                    released = connection.execute(
+                        """UPDATE preflight_step_runs SET status = 'error', finished_at = ?,
+                           error = COALESCE(error, 'CI 已结束，回收未结算的步骤名额')
+                           WHERE status = 'running' AND EXISTS (
+                               SELECT 1 FROM preflight_runs AS parent
+                               WHERE parent.run_id = preflight_step_runs.run_id AND parent.status <> 'running'
+                           )""",
+                        (time.time(),),
+                    ).rowcount
+                    if active - released >= concurrency_limit:
+                        return False
             # 等待写锁期间前一步可能刚刚结束，确认有名额后再记录本步的开始时间。
             now = time.time()
             connection.execute(
@@ -2895,20 +2907,22 @@ class StateStore:
 
     def finish_preflight_run(
         self, result: PreflightResult, *, performance: dict[str, Any] | None = None,
-    ) -> None:
-        """保存一次 CI 运行的终态与有界输出。"""
+        expected_started_at: float | None = None,
+    ) -> bool:
+        """原子结算运行和全部未结束的步骤，拒绝补偿事务覆盖后续尝试。"""
 
         finished_at = time.time()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
+            # 磁盘等待会退回尝试次数，恢复后的新执行可能复用原 run_id 和次数。
+            updated = connection.execute(
                 """
                 UPDATE preflight_runs
                 SET status = ?, failed_step = ?, exit_code = ?, output = ?,
                     error = ?, status_published = ?, github_report_only = ?, phase = 'finished',
                     finished_at = ?, performance = COALESCE(?, performance),
                     remote_status_target = COALESCE(?, remote_status_target)
-                WHERE run_id = ?
+                WHERE run_id = ? AND (? IS NULL OR (status = 'running' AND started_at = ?))
                 """,
                 (
                     result.status,
@@ -2922,8 +2936,12 @@ class StateStore:
                     json.dumps(performance) if performance else None,
                     result.remote_status_target.model_dump_json() if result.remote_status_target else None,
                     result.run_id,
+                    expected_started_at,
+                    expected_started_at,
                 ),
             )
+            if not updated.rowcount:
+                return False
             if result.status == "waiting_for_space" and result.disk_wait:
                 self._park_preflight_for_disk(connection, result.run_id, result.disk_wait)
             connection.execute(
@@ -2964,6 +2982,8 @@ class StateStore:
                     result.run_id,
                 ),
             )
+
+        return True
 
     @staticmethod
     def _park_preflight_for_disk(
