@@ -124,11 +124,13 @@ async def _run_diagnosis(
         excerpt = await asyncio.to_thread(failure_excerpt, store, run_id, redactor)
         if excerpt:
             context["failure_excerpt"] = excerpt
+        # 只有首尾窗口之间的省略区间有结束行，单行截短提示不触发全文检索。
+        gap = next(((item["line"], item["end_line"]) for item in excerpt if "end_line" in item), None)
         answer = await executor.execute(
             agent_name=agent_name, event=selected_event,
             idempotency_key=key,
             rule_name="CI 失败诊断", task="根据本次 CI 日志与固定提交源码生成 Markdown 失败报告",
-            extra_context=redactor.data(context), preflight_run_id=run_id,
+            extra_context=redactor.data(context), preflight_run_id=run_id, ci_log_gap=gap,
             run_started_callback=started,
         )
         if answer is None or not answer.final_message.strip():
