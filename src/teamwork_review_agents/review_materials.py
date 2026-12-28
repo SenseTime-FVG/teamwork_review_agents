@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from .config import AppConfig, RepositoryConfig
 from .environment import SecretRedactor
+from .github_review_ci import github_review_ci
 from .models import ChangeEvent
 from .providers import ProviderError, create_provider
 from .remote_ci import ci_snapshot
@@ -41,7 +42,8 @@ async def platform_facts(
     project = quote(repository.project, safe="/" if github else "")
     number = event.number
     path = f"repos/{project}/pulls/{number}" if github else f"projects/{project}/merge_requests/{number}"
-    async with asyncio.timeout(8), create_provider(repository.provider, settings, config.scanner, token=token) as client:
+    deadline = asyncio.get_running_loop().time() + 8
+    async with asyncio.timeout_at(deadline), create_provider(repository.provider, settings, config.scanner, token=token) as client:
         detail = await client.get_json(path)
         if not isinstance(detail, dict) or not isinstance(detail.get("title"), str):
             raise ValueError("平台未返回有效的标题")
@@ -74,15 +76,20 @@ async def platform_facts(
             facts["discussions_resolved"] = detail.get("blocking_discussions_resolved")
         facts = {key: value for key, value in facts.items() if isinstance(value, (str, bool, int)) or value is None}
         # 与 CI 状态并行取真实分支引用。差异基准 base.sha 可能落后，不用于判定目标更新。
+        # 为汇总留出时间，单个慢接口不能抹去其他请求已确认的失败。
+        read_deadline = deadline - 0.1
         branch, ci = await asyncio.gather(
-            client.get_branch_head(repository, target),
-            ci_snapshot(client, repository, number, head, detail=detail),
+            asyncio.wait_for(client.get_branch_head(repository, target), read_deadline - asyncio.get_running_loop().time()),
+            github_review_ci(client, repository, number, head, detail, read_deadline) if github
+            else ci_snapshot(client, repository, number, head, detail=detail),
             return_exceptions=True,
         )
         facts["target_sha"] = branch if isinstance(branch, str) and re.fullmatch(
             r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", branch,
         ) else None
         facts["ci"] = ci if isinstance(ci, dict) else {"status": "unknown"}
+        if facts["ci"]["status"] == "head_changed":
+            facts["baseline_changed"] = True
         return safe.data(facts)
 
 

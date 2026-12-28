@@ -27,3 +27,9 @@
 GitLab 合并结果流水线使用临时合并提交，提交 API 提供 `id` 与 `parent_ids`；GitLab 的合并服务按目标、源顺序解析两个父节点。参考 [合并结果流水线](https://docs.gitlab.com/ci/pipelines/merged_results_pipelines/)、[提交 API](https://docs.gitlab.com/api/commits/#get-a-single-commit) 和 [合并引用服务源码](https://gitlab.com/gitlab-org/gitlab/-/blob/master/app/services/merge_requests/merge_to_ref_service.rb)。无法取得可靠源关联证据时继续按未知状态处理，不放行。
 
 同步现行设计与使用文档，新增模板渲染、真实运行输入和跨平台只读等待回归。不会修改本机配置、历史审核评论、真实仓库 CI 工作流，也不会自动重放任务或重跑远端 CI。
+
+## GitHub 审核快照与等待器
+
+审核启动材料与发布前的只读复核共用审核快照。按当前 PR 编号和源 SHA 核验平台给出的 test merge 和当前合并队列提交，按提交去重后并行读取最新 Check Runs、Check Suites 和汇总 Commit Status。不按分支名猜测关联，不比较目标 SHA。关联依据见 [GitHub PR 详情](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) 和 [合并队列条目](https://docs.github.com/en/graphql/reference/pulls#mergequeueentry)。
+
+有效失败优先。权限、关联、分页或状态信息不完整时返回 `unknown`，完整查询确认没有检查时返回 `none`。审核快照不轮询，不改变仅审核模式的发布策略，也不替代分支保护核验。独立等待工具的源提交轮询和空结果等待行为保持不变。

@@ -46,6 +46,35 @@ class GitHubProvider(BaseProvider):
     # 列表响应体连续断流时降低单次传输量，仅影响当前仓库本轮分页。
     REDUCED_PULL_PAGE_SIZE = 20
 
+    async def review_merge_refs(self, repository: RepositoryConfig, number: int) -> dict:
+        """只读查询同一个 PR 的源、测试合并及队列引用，不枚举其他 PR 或工作流。"""
+
+        owner, name = repository.project.split("/", 1)
+        # GitHub Enterprise 的 REST /api/v3 与 GraphQL /api/graphql 共用配置的服务地址。
+        base = self.config.base_url.rstrip("/")
+        path = base.removesuffix("/v3") + "/graphql" if base.endswith("/api/v3") else "graphql"
+        response = await self.post_json(path, {
+            "query": """
+                query ReviewRefs($owner: String!, $name: String!, $number: Int!) {
+                  repository(owner: $owner, name: $name) {
+                    pullRequest(number: $number) {
+                      number headRefOid potentialMergeCommit { oid }
+                      isInMergeQueue mergeQueueEntry { headCommit { oid } }
+                    }
+                  }
+                }
+            """,
+            "variables": {"owner": owner, "name": name, "number": number},
+        })
+        if not isinstance(response, dict) or response.get("errors"):
+            raise ProviderError("GitHub 未完整返回 PR 的合并引用")
+        data = response.get("data")
+        project = data.get("repository") if isinstance(data, dict) else None
+        pr = project.get("pullRequest") if isinstance(project, dict) else None
+        if not isinstance(pr, dict) or pr.get("number") != number:
+            raise ProviderError("GitHub 未返回当前 PR 的合并引用")
+        return pr
+
     def headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.token}",

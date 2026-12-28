@@ -197,7 +197,7 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
     calls = []
     detail = {
         "head": {"sha": heads[0], "ref": "topic", "repo": {"full_name": "fork/demo"}},
-        "base": {"ref": "main", "sha": "b" * 40}, "title": "功能",
+        "base": {"ref": "main", "sha": "b" * 40}, "title": "功能", "merge_commit_sha": "d" * 40,
         "state": "open", "comments": ["禁止带入"], "body": "说明 secret-test\n" + "长" * 2500,
     }
 
@@ -210,11 +210,24 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
         if path.endswith("/git/ref/heads/main"):
             return {"object": {"sha": target}}
         if path.endswith("/check-runs"):
-            return {"check_runs": []}
+            return {"check_runs": [], "total_count": 0}
+        if path.endswith("/check-suites"):
+            return {"check_suites": [], "total_count": 0}
         assert path.endswith("/status")
         return {"total_count": 0}
 
+    async def post_json(self, path, payload):
+        """查询只读的 PR 合并引用，不读取历史审核内容。"""
+
+        calls.append(path)
+        assert path == "graphql" and payload["variables"]["number"] == 7
+        return {"data": {"repository": {"pullRequest": {
+            "number": 7, "headRefOid": heads[0], "isInMergeQueue": False, "mergeQueueEntry": None,
+            "potentialMergeCommit": {"oid": "d" * 40},
+        }}}}
+
     monkeypatch.setattr("teamwork_review_agents.providers.BaseProvider.get_json", get_json)
+    monkeypatch.setattr("teamwork_review_agents.providers.BaseProvider.post_json", post_json)
     snapshot = snapshot_factory(provider=repo.provider, head_sha=heads[0])
 
     async def brief(value):
@@ -230,10 +243,10 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
     assert "禁止带入" not in result and "secret-test" not in result
     data = json.loads(result.splitlines()[-1])
     assert data["platform"]["description_truncated"]
-    assert data["platform"]["ci"]["status"] == "pending"
+    assert data["platform"]["ci"]["status"] == "none"
     assert data["git"]["merge_base"] == target
     assert "feature" in data["git"]["numstat"] and heads[0] in data["git"]["commits"]
-    assert len(calls) == 4
+    assert len(calls) == 9 and calls.count("graphql") == 1
     assert data["platform"]["target_sha"] == target
     assert data["platform"]["source_branch"] == "topic" and data["platform"]["source_project"] == "fork/demo"
     detail["head"] = {"sha": heads[1]}
@@ -242,7 +255,7 @@ async def test_review_facts_bound_to_event_and_redacted(configured_app_factory, 
     detail["state"] = "closed"
     skipped = json.loads((await brief(snapshot)).splitlines()[-1])
     assert skipped["platform"]["skip"] and "git" not in skipped
-    assert len(calls) == 6
+    assert len(calls) == 11
 
 
 def test_repository_reads_use_fixed_commit_and_literal_paths(snapshot_factory, remote):
