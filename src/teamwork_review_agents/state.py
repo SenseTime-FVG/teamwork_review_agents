@@ -37,6 +37,8 @@ TERMINAL_WORKSPACE_PENDING = "运行已结束，等待父子任务释放工作�
 # 目标分支批量更新时让新提交先取得空位，等待满两分钟后不再让行。
 TARGET_PRIORITY_AGE_SECONDS = 120
 SOURCE_REVIEW_EVENTS = frozenset({"change_request.opened", "change_request.reopened", "change_request.commits_changed"})
+# 复查必须先在有序队列中按规则选胜，再判断胜者能否替代当前事件。
+ScanReplacement = Callable[[list[ChangeEvent], dict[str, set[str]]], ChangeEvent | None]
 LEGACY_CANCELLED_RETRY_ERROR = (
     "幂等任务已经达到重试上限，当前状态：cancelled"
 )
@@ -1632,38 +1634,44 @@ class StateStore:
 
     @staticmethod
     def _pending_scan_rows(
-        connection: sqlite3.Connection, *, after_event: str | None = None,
+        connection: sqlite3.Connection, *, repository_id: str | None = None,
     ) -> list[sqlite3.Row]:
-        """排队合并和门禁后复查共用候选范围，复查只读同仓库后入队的扫描事件。"""
+        """复查使用同仓库的完整队列，较早的待处理事件也可能连接多个去重组。"""
 
         return connection.execute(
             """
-            SELECT event_id, payload,
+            SELECT e.rowid AS position, event_id, payload,
                 (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
                  WHERE s.event_id = e.event_id) AS suppressed
             FROM event_inbox e
             WHERE status = 'pending' AND attempts = 0
-              AND (:after IS NULL OR (
-                  e.rowid > (SELECT rowid FROM event_inbox WHERE event_id = :after)
-                  AND e.repository_id = (SELECT repository_id FROM event_inbox WHERE event_id = :after)
-              ))
+              AND (:repo IS NULL OR e.repository_id = :repo)
               AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
               AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id = e.event_id)
               AND NOT EXISTS (SELECT 1 FROM event_preflight_links l WHERE l.event_id = e.event_id)
             ORDER BY e.rowid
             """,
-            {"after": after_event},
+            {"repo": repository_id},
         ).fetchall()
 
-    def pending_scan_candidates(self) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
-        """只合并未领取的自动扫描事件，手动批次、已启动的任务和重试保持原上下文。"""
+    @staticmethod
+    def _scan_candidates(rows: list[sqlite3.Row]) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
+        """保持入队顺序和按规则记录的跳过状态。"""
 
-        with self.connect() as connection:
-            rows = self._pending_scan_rows(connection)
         return (
             [ChangeEvent.model_validate_json(row["payload"]) for row in rows],
             {row["event_id"]: set(json.loads(row["suppressed"])) for row in rows if row["suppressed"] != "[]"},
         )
+
+    def pending_scan_candidates(self, expected_tip: str | None = None) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
+        """扫描边界取样后又有事件入队时，推迟到下一轮重新规划。"""
+
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            if expected_tip is not None and self._inbox_tip(connection) != expected_tip:
+                return [], {}
+            rows = self._pending_scan_rows(connection)
+        return self._scan_candidates(rows)
 
     def suppress_event_rules(self, pairs: Iterable[tuple[str, str]]) -> None:
         """按事件和规则持久化部分去重，避免较新的事件完成后旧调用在下一轮复活。"""
@@ -1902,7 +1910,7 @@ class StateStore:
     def _recheck_after_ci(
         self,
         connection: sqlite3.Connection,
-        checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]],
+        checks: dict[tuple[str, str], ScanReplacement],
         *, queued_key: str | None = None,
     ) -> set[tuple[str, str]]:
         """在登记调度的写事务内按规则复查，已登记的运行及其重试不受影响。"""
@@ -1910,9 +1918,10 @@ class StateStore:
         skipped: set[tuple[str, str]] = set()
         for event_id in dict.fromkeys(key[0] for key in checks):
             # 首次领取会把 attempts 从 0 加到 1。登记 Agent 前失败的重试也必须保留原规则。
-            if not connection.execute(
-                "SELECT 1 FROM event_inbox WHERE event_id=? AND attempts=1", (event_id,),
-            ).fetchone():
+            current = connection.execute(
+                "SELECT rowid AS position, repository_id FROM event_inbox WHERE event_id=? AND attempts=1", (event_id,),
+            ).fetchone()
+            if not current:
                 continue
             dispatched = {
                 row["rule_name"] for row in connection.execute(
@@ -1921,26 +1930,26 @@ class StateStore:
                 )
             }
             remaining = {
-                name: matches for (source, name), matches in checks.items()
+                name: select for (source, name), select in checks.items()
                 if source == event_id and name not in dispatched
             }
             if not remaining:
                 continue
-            for row in reversed(self._pending_scan_rows(connection, after_event=event_id)):
-                candidate = ChangeEvent.model_validate_json(row["payload"])
-                suppressed = json.loads(row["suppressed"])
-                for name in tuple(remaining):
-                    if name in suppressed or not remaining[name](candidate):
-                        continue
-                    connection.execute(
-                        """INSERT INTO event_rule_suppressions (event_id, rule_name, post_ci_replacement)
-                           VALUES (?, ?, ?)""",
-                        (event_id, name, candidate.id),
-                    )
-                    skipped.add((event_id, name))
-                    del remaining[name]
-                if not remaining:
-                    break
+            rows = self._pending_scan_rows(connection, repository_id=current["repository_id"])
+            newer = {row["event_id"] for row in rows if row["position"] > current["position"]}
+            if not newer:
+                continue
+            events, suppressed = self._scan_candidates(rows)
+            for name, select in remaining.items():
+                candidate = select(events, suppressed)
+                if not candidate or candidate.id not in newer:
+                    continue
+                connection.execute(
+                    """INSERT INTO event_rule_suppressions (event_id, rule_name, post_ci_replacement)
+                       VALUES (?, ?, ?)""",
+                    (event_id, name, candidate.id),
+                )
+                skipped.add((event_id, name))
         return skipped
 
     def record_event_dispatches(
@@ -1948,7 +1957,7 @@ class StateStore:
         event_ids: Iterable[str],
         dispatches: Iterable[tuple[str, str, str, str]],
         *,
-        post_ci_checks: dict[tuple[str, str], Callable[[ChangeEvent], bool]] | None = None,
+        post_ci_checks: dict[tuple[str, str], ScanReplacement] | None = None,
     ) -> set[tuple[str, str]]:
         """原子记录调度关系，返回 CI 通过后被更新事件替代的事件与规则。"""
 
@@ -3752,7 +3761,7 @@ class StateStore:
         agent_limit: int | None,
         acquire_global: bool,
         lock_groups: Sequence[tuple[str, list[str], str, int]] = (),
-        queue_check: Callable[[ChangeEvent], bool] | None = None,
+        queue_check: ScanReplacement | None = None,
     ) -> tuple[bool, str | None]:
         """同一事务申请额度和全部租约，未获准的任务不会占用其中任何一项。"""
 
@@ -3914,7 +3923,7 @@ class StateStore:
         return None if row is None else str(row["status"])
 
     def _supersede_queued_agent(
-        self, connection: sqlite3.Connection, run_id: str, check: Callable[[ChangeEvent], bool],
+        self, connection: sqlite3.Connection, run_id: str, check: ScanReplacement,
     ) -> bool:
         """只允许尚未准备的首轮扫描任务让位，保留排队审计和所属事件的 CI。"""
 
@@ -3950,7 +3959,7 @@ class StateStore:
         return True
 
     def _start_agent_phase(
-        self, run_id: str, phase: str, *, queue_check: Callable[[ChangeEvent], bool] | None = None,
+        self, run_id: str, phase: str, *, queue_check: ScanReplacement | None = None,
     ) -> bool | None:
         """首次进入准备或直接运行时结清等待，后续阶段转换保留原值。"""
 
@@ -3980,7 +3989,7 @@ class StateStore:
         return bool(self._start_agent_phase(run_id, "running"))
 
     def mark_agent_run_preparing(
-        self, run_id: str, *, queue_check: Callable[[ChangeEvent], bool] | None = None,
+        self, run_id: str, *, queue_check: ScanReplacement | None = None,
     ) -> bool | None:
         """取得名额和资源锁后准备环境。False 表示已取消，None 表示被更新扫描替代。"""
 

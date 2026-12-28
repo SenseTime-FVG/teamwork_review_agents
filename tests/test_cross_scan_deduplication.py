@@ -117,7 +117,7 @@ def test_target_branch_can_still_merge_different_forks(snapshot_factory):
     newer = event(snapshot_factory, 2, number=8, source_project="bob/demo")
     rule = review(deduplicate_source_branch_per_scan="across_scans", deduplicate_target_branch_per_scan="across_scans")
     assert [item.events for item in plan_rule_invocations([rule], [current, newer])] == [(newer,)]
-    assert _post_ci_check(rule, current)(newer)
+    assert _post_ci_check(rule, current)([newer], {}) == newer
 
 
 def test_mixed_scopes_and_late_activity(snapshot_factory):
@@ -221,6 +221,9 @@ async def test_recheck_at_claim_before_start(configured_app_factory, snapshot_fa
     store.enqueue_events([event(snapshot_factory, 0)])
     tip = store.inbox_tip()
     store.enqueue_events([event(snapshot_factory, 1)])
+    # 扫描边界取样后才写入的事件不能在本轮参与选胜，领取也必须退回重新规划。
+    await runner._settle_scan_deduplicated_events(CycleSummary(), {}, tip)
+    assert store.get_event_detail("event-0")["status"] == "pending"
     assert store.claim_event_batch(["event-0"], 1, expected_tip=tip) is None
     assert store.get_event_detail("event-0")["attempts"] == 0
     calls = []
@@ -274,6 +277,82 @@ def test_post_ci_recheck_scope(configured_app_factory, snapshot_factory, case, s
     assert bool(skipped) == skip
     assert store.get_event_detail(current.id)["trigger_count"] == int(not skip)
     assert store.get_event_detail(candidate.id)["status"] == "pending"
+
+
+@pytest.mark.parametrize("stage", ["ci", "agent"])
+@pytest.mark.parametrize("batch", ["writing", "complete", "connected", "winner"])
+async def test_recheck_only_considers_winners_of_complete_scans(
+    configured_app_factory, snapshot_factory, monkeypatch, stage, batch,
+):
+    """B 与 A 同源。若 C 直接或间接淘汰 B，B 就不能替代 A。"""
+
+    config = configured_app_factory()
+    rule = review(
+        run_preflight=stage == "ci", deduplicate_source_branch_per_scan="across_scans",
+        deduplicate_target_branch_per_scan="across_scans",
+    )
+    config.rules = [rule]
+    config.repositories[0].preflight.enabled = True
+    barriers = {}
+    runner = Orchestrator(config, recover_interrupted=False, scan_barriers=barriers)
+    store = runner.store
+    current = event(snapshot_factory, 1)
+    bridge = event(snapshot_factory, 2, number=8, target_branch="release")
+    last = event(snapshot_factory, 3, number=9, batch=bridge.batch_id, source_branch="other",
+                 target_branch="dev" if batch == "connected" else "release")
+    key = (bridge.repository_id, bridge.batch_id)
+    if batch == "connected":
+        # 较早的待处理事件把 B 和 C 连为一组，验证复查先按完整队列选胜再比较入队顺序。
+        store.enqueue_events([event(snapshot_factory, 0, number=10, source_branch="other", target_branch="release")])
+    store.enqueue_events([current])
+    started = []
+
+    def scan():
+        """在复查前插入新批次，模拟调度器还未来得及结算的窗口。"""
+
+        barriers[key] = asyncio.Event()
+        store.enqueue_events([bridge])
+        if batch in {"complete", "connected"}:
+            store.enqueue_events([last])
+        if batch != "writing":
+            barriers.pop(key).set()
+
+    async def gate(item, *, event_ids):
+        """写入真实的成功记录，让编排器走 CI 后的登记事务。"""
+
+        store.begin_preflight_run(
+            proposed_run_id="ci", idempotency_key="ci", event_id=item.id, event_ids=event_ids,
+            repository_id="demo", number=7, head_sha=item.new.head_sha, config_revision="test", max_attempts=1,
+        )
+        result = PreflightResult(run_id="ci", repository_id="demo", number=7, head_sha=item.new.head_sha, status="success")
+        store.finish_preflight_run(result)
+        scan()
+        return result
+
+    async def execute(**kwargs):
+        """模拟 Agent 已排队以后才有新扫描，准入时须读取最新的批次状态。"""
+
+        if stage == "agent":
+            store.begin_agent_run(
+                proposed_run_id="agent", root_run_id=None, parent_run_id=None,
+                idempotency_key=kwargs["idempotency_key"], event_id=current.id, rule_name=rule.name,
+                agent_name=rule.agents[0], resource_key=current.resource_key, prompt="", max_attempts=2,
+            )
+            scan()
+            if store.mark_agent_run_preparing("agent", queue_check=kwargs["queue_check"]) is None:
+                return
+        started.append(kwargs["event"].id)
+
+    monkeypatch.setattr(runner.preflight, "ensure_passed", gate)
+    monkeypatch.setattr(runner.executor, "execute", execute)
+    await runner._process_resource_events(CycleSummary(), ("demo", 7))
+    if batch == "writing":
+        store.enqueue_events([last])
+        barriers.pop(key).set()
+    await runner._settle_scan_deduplicated_events(CycleSummary())
+    assert store.get_event_detail(bridge.id)["status"] == ("pending" if batch == "winner" else "unmatched")
+    assert started == ([] if batch == "winner" else [current.id])
+    assert store.get_event_detail(current.id)["post_ci_skipped_rules"] == (["review"] if batch == "winner" else [])
 
 
 @pytest.mark.parametrize("status", ["success", "failure", "timed_out"])

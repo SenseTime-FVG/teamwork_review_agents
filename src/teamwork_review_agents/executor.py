@@ -63,6 +63,7 @@ from .state import (
     CANCEL_SOURCE_SERVICE_SHUTDOWN,
     TERMINAL_WORKSPACE_PENDING,
     RunReservation,
+    ScanReplacement,
     StateStore,
 )
 from .workspace import (
@@ -379,7 +380,7 @@ class AgentExecutor:
         depth: int,
         defer_on_update: bool = False,
         leases: tuple[ResourceLease, ...] = (),
-        queue_check: Callable[[ChangeEvent], bool] | None = None,
+        queue_check: ScanReplacement | None = None,
     ) -> bool:
         """按相同次序检查额度、写租约和仓库管理租约，等待冲突时让其他任务先行。"""
 
@@ -431,7 +432,7 @@ class AgentExecutor:
     @asynccontextmanager
     async def _admit(self, run_id: str, agent_name: str, depth: int, defer: bool,
                      lease: ResourceLease, git_lease: ResourceLease,
-                     queue_check: Callable[[ChangeEvent], bool] | None):
+                     queue_check: ScanReplacement | None):
         """资源准备、错误、取消和热更新交接共用同一释放路径。"""
 
         try:
@@ -622,7 +623,7 @@ class AgentExecutor:
         preflight_run_id: str | None = None,
         ci_log_gap: tuple[int, int] | None = None,
         local_preflight: LocalPreflightContext | None = None,
-        queue_check: Callable[[ChangeEvent], bool] | None = None,
+        queue_check: ScanReplacement | None = None,
     ) -> AgentResult | None:
         """申请审计记录与写锁，然后运行所选 Codex 执行模式。"""
 

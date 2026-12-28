@@ -38,6 +38,7 @@ from .rules import rule_matches
 from .state import (
     CANCEL_SOURCE_ADMINISTRATOR,
     CANCEL_SOURCE_SERVICE_SHUTDOWN,
+    ScanReplacement,
     StateStore,
 )
 
@@ -122,23 +123,37 @@ def _event_dedup_keys(
     return keys
 
 
-def _post_ci_check(rule: RuleConfig, event: ChangeEvent) -> Callable[[ChangeEvent], bool] | None:
-    """只复查自动扫描中开启跨轮的维度，单轮条件和手动批次不能替代旧审核。"""
+def _complete_scan_events(
+    events: list[ChangeEvent], scanning: dict[tuple[str, str], asyncio.Event] | None,
+) -> list[ChangeEvent]:
+    """按仓库排除未写完的批次，避免暂时的分组结果永久抑制其他事件。"""
+
+    if not scanning:
+        return events
+    return [event for event in events if (event.repository_id, event.batch_id) not in scanning]
+
+
+def _post_ci_check(
+    rule: RuleConfig, event: ChangeEvent, scan_barriers: dict[tuple[str, str], asyncio.Event] | None = None,
+) -> ScanReplacement | None:
+    """门禁后和 Agent 准入前复用调度选胜，只有跨轮维度直接匹配才能替代旧审核。"""
 
     keys = set(_event_dedup_keys(rule, event, across_only=True))
     if not keys:
         return None
 
-    def matches(candidate: ChangeEvent) -> bool:
-        """同轮其余平台活动以及未通过本规则条件的事件不构成替代。"""
+    def select(events: list[ChangeEvent], suppressed: dict[str, set[str]]) -> ChangeEvent | None:
+        """排队期间可能开始新的扫描，在写事务内读取实时边界。"""
 
-        return (
-            _event_batch_key(candidate) != _event_batch_key(event)
-            and not keys.isdisjoint(_event_dedup_keys(rule, candidate, across_only=True))
-            and rule_matches(rule, candidate)
-        )
+        complete = _complete_scan_events(events, scan_barriers.copy() if scan_barriers is not None else None)
+        _, winners = _rule_selection(rule, complete, suppressed)
+        for candidate in reversed(winners):
+            if (_event_batch_key(candidate) != _event_batch_key(event)
+                    and not keys.isdisjoint(_event_dedup_keys(rule, candidate, across_only=True))):
+                return candidate
+        return None
 
-    return matches
+    return select
 
 
 def _deduplicated_matches(
@@ -186,6 +201,18 @@ def _deduplicated_matches(
     return [event for event in events if event.id in selected]
 
 
+def _rule_selection(
+    rule: RuleConfig, events: list[ChangeEvent], suppressed: dict[str, set[str]] | None,
+) -> tuple[list[ChangeEvent], list[ChangeEvent]]:
+    """同一事件可能保留其他规则。分组前先排除本规则已跳过和不匹配的事件。"""
+
+    matched = [
+        event for event in events
+        if not (suppressed and rule.name in suppressed.get(event.id, ())) and rule_matches(rule, event)
+    ]
+    return matched, _deduplicated_matches(rule, matched)
+
+
 def plan_rule_invocations(
     rules: list[RuleConfig],
     events: list[ChangeEvent],
@@ -195,14 +222,7 @@ def plan_rule_invocations(
 
     invocations: list[RuleInvocation] = []
     for rule in rules:
-        # 同一事件可能仍需执行其他规则，重试或重新分批后不能复活旧规则。
-        matched = [
-            event for event in events
-            if not (suppressed and rule.name in suppressed.get(event.id, ())) and rule_matches(rule, event)
-        ]
-        if not matched:
-            continue
-        selected = _deduplicated_matches(rule, matched)
+        _, selected = _rule_selection(rule, events, suppressed)
         for agent_name in dict.fromkeys(rule.agents):
             invocations.extend(
                 RuleInvocation(rule, agent_name, (event,)) for event in selected
@@ -651,7 +671,7 @@ class Orchestrator:
             idempotency_key=invocation.idempotency_key,
             local_preflight=local_preflight,
             # 只有规则授予跨轮去重权限时才会得到复查函数，手动重放不参与。
-            queue_check=_post_ci_check(invocation.rule, event),
+            queue_check=_post_ci_check(invocation.rule, event, self._scan_barriers),
         )
 
     async def _diagnose_preflight(self, event: ChangeEvent, result: Any, summary: CycleSummary) -> None:
@@ -801,13 +821,12 @@ class Orchestrator:
         self,
         summary: CycleSummary,
         scanning: dict[tuple[str, str], asyncio.Event] | None = None,
+        expected_tip: str | None = None,
     ) -> None:
         """在资源调度前按规则合并等待事件，仍命中其他规则的事件继续排队。"""
 
-        events, previous = await asyncio.to_thread(self.store.pending_scan_candidates)
-        # 分支去重的多个维度可能形成连通组，半批事件不能提前淘汰其中的连接项。
-        if scanning:
-            events = [event for event in events if (event.repository_id, event.batch_id) not in scanning]
+        events, previous = await asyncio.to_thread(self.store.pending_scan_candidates, expected_tip)
+        events = _complete_scan_events(events, scanning)
         if not events:
             return
         winners: set[str] = set()
@@ -817,11 +836,8 @@ class Orchestrator:
             for rule in self.config.rules:
                 if not rule.enabled or not rule.agents:
                     continue
-                candidates = [
-                    event for event in events
-                    if rule.name not in previous.get(event.id, ()) and rule_matches(rule, event)
-                ]
-                selected = {event.id for event in _deduplicated_matches(rule, candidates)}
+                candidates, chosen = _rule_selection(rule, events, previous)
+                selected = {event.id for event in chosen}
                 winners.update(selected)
                 for event in candidates:
                     if event.id not in selected:
@@ -1117,7 +1133,7 @@ class Orchestrator:
                     if preflight_result is not None and preflight_result.status == "success":
                         for invocation in ready_preflight_invocations:
                             for event in invocation.events:
-                                check = _post_ci_check(invocation.rule, event)
+                                check = _post_ci_check(invocation.rule, event, self._scan_barriers)
                                 if check is not None:
                                     checks[event.id, invocation.rule.name] = check
                     try:
@@ -1347,13 +1363,13 @@ class Orchestrator:
             await self._check_disk_waits()
             resources = []
             if not stop_scheduling:
-                # 仓库完成后即使队尾没变，也要基于完整批次重新规划一次。
+                # 先读取队尾，再记录扫描边界。后续若有新批次写入，规划与领取都会复核队尾。
+                tip = await asyncio.to_thread(self.store.inbox_tip) if deduplicate else None
                 scanning = self._scan_barriers.copy()
                 if deduplicate:
-                    # 调度循环在耗时任务期间持续运行，新批次入队就合并，空闲轮次仅读队尾。
-                    tip = await asyncio.to_thread(self.store.inbox_tip)
+                    # 仓库完成后即使队尾没变，也要基于完整批次重新规划一次。
                     if tip != planned_tip or planned_scans != scanning:
-                        await self._settle_scan_deduplicated_events(summary, scanning)
+                        await self._settle_scan_deduplicated_events(summary, scanning, tip)
                         planned_tip = tip
                         planned_scans = scanning
                 resources = await asyncio.to_thread(
