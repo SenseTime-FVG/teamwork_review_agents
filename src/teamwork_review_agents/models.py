@@ -89,7 +89,54 @@ class ChangeEvent(BaseModel):
     source_event_id: str | None = None
     source_event_occurred_at: datetime | None = None
     deduplication_occurred_at: datetime | None = None
+    # 精简事件移除平台响应后仍须区分同仓库、不同 Fork 和来源不明的分支。
+    deduplication_project: tuple[str, ...] = ()
     source_generation: int = Field(default=1, ge=1)
+
+    @property
+    def source_project_key(self) -> tuple[str, ...]:
+        """源分支按项目隔离，无法确认来源时仅在同一 MR / PR 内去重。"""
+
+        if self.deduplication_project:
+            return self.deduplication_project
+        snapshot = self.current_snapshot
+        source_id = target_id = None
+        project = snapshot.source_project.strip()
+        target = ""
+        pull = snapshot.raw.get("pull_request")
+        merge = snapshot.raw.get("merge_request")
+        if isinstance(pull, dict):
+            # GitHub 删除 Fork 后 head.repo 可能为 null，不能仅凭 source_project 为空判定同仓库。
+            def repo(side: str) -> dict[str, Any]:
+                """从对应引用提取可用的仓库信息。"""
+
+                ref = pull.get(side)
+                value = ref.get("repo") if isinstance(ref, dict) else None
+                return value if isinstance(value, dict) else {}
+
+            head, base = repo("head"), repo("base")
+            source_id, target_id = head.get("id"), base.get("id")
+            name = head.get("full_name")
+            if isinstance(name, str) and name.strip():
+                project = name.strip()
+            project = project.casefold()
+            target = str(base.get("full_name") or "").strip().casefold()
+        elif isinstance(merge, dict):
+            # GitLab 的项目路径查询可能失败，MR 自带的数字 ID 不受路径和权限变化影响。
+            source_id, target_id = merge.get("source_project_id"), merge.get("target_project_id")
+
+        # 同仓库由外层仓库键确定。只有项目 ID 或完整路径可作为跨请求的来源证据。
+        if str(source_id).isdecimal() and str(source_id) != "0":
+            return ("local",) if str(source_id) == str(target_id) else ("id", str(source_id))
+        if project:
+            return ("local",) if project == target else ("path", project)
+        return ("request", str(snapshot.number))
+
+    def compact_payload(self) -> str:
+        """目标分支事件入队及历史归档时，在去掉原始响应前固化当前源项目身份。"""
+
+        compact = self.model_copy(update={"deduplication_project": self.source_project_key})
+        return compact.model_dump_json(exclude={name: {"raw"} for name in ("old", "new", "current")})
 
     @property
     def deduplication_time(self) -> datetime:

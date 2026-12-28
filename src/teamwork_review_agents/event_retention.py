@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from .models import ChangeRequestSnapshot
+from .models import ChangeEvent, ChangeRequestSnapshot
 
 
 # 首次升级可能清理上万条记录，限制每次持有写锁的工作量。
@@ -104,13 +104,16 @@ def _retire(db: sqlite3.Connection, row: sqlite3.Row, replay: bool) -> None:
             UPDATE event_receipts SET replay=0, payload=CASE WHEN keep_context THEN payload END
             WHERE repository_id=? AND number=? AND replay=1
         """, (row["repository_id"], row["number"]))
+    # 仅重放和诊断所需的事件保留精简正文，其余历史不必反序列化。
+    payload = None
+    if replay or row["keep_context"]:
+        payload = ChangeEvent.model_validate_json(row["payload"]).compact_payload()
     db.execute("""
         INSERT INTO event_receipts
             (event_id, repository_id, number, event_type, created_at, position, replay, keep_context, payload)
-        SELECT event_id, repository_id, number, event_type, created_at, rowid, :replay, :keep,
-               CASE WHEN :replay OR :keep THEN json_remove(payload, '$.old.raw', '$.new.raw', '$.current.raw') END
+        SELECT event_id, repository_id, number, event_type, created_at, rowid, :replay, :keep, :payload
         FROM event_inbox WHERE event_id=:id
-    """, {"replay": replay, "keep": row["keep_context"], "id": event_id})
+    """, {"replay": replay, "keep": row["keep_context"], "payload": payload, "id": event_id})
     db.execute("DELETE FROM event_inbox WHERE event_id=?", (event_id,))
 
 

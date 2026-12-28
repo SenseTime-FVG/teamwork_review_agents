@@ -6,9 +6,10 @@ import pytest
 from pydantic import ValidationError
 
 from teamwork_review_agents import event_retention
-from teamwork_review_agents.config import WebConfig
-from teamwork_review_agents.events import create_manual_replay_event, detect_events
+from teamwork_review_agents.config import RuleConfig, WebConfig
+from teamwork_review_agents.events import create_manual_replay_event, detect_events, detect_target_branch_event
 from teamwork_review_agents.managed_comments import ManagedCommentService
+from teamwork_review_agents.orchestrator import plan_rule_invocations
 from teamwork_review_agents.state import StateStore
 
 
@@ -131,6 +132,55 @@ def test_receipts_keep_discovery_and_latest_manual_source(store, snapshot_factor
     assert store.load_latest_detected_event(next_snapshot).id == newest.id
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM event_receipts WHERE payload IS NOT NULL").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize(("sources", "count"), [((1, 1), 1), ((2, 2), 1), ((2, 3), 2), ((None, None), 2)])
+@pytest.mark.parametrize("target_change", [False, True])
+def test_replay_preserves_source_project_after_retention(
+    store, snapshot_factory, provider, sources, count, target_change,
+):
+    """来源只存在于平台响应时，精简前后同批手动重放也应按原项目边界去重。"""
+
+    snapshots = []
+    for number, source in enumerate(sources, 7):
+        if provider == "github":
+            raw = {"pull_request": {"head": {"repo": {"id": source} if source else None}, "base": {"repo": {"id": 1}}}}
+        else:
+            raw = {"merge_request": {"source_project_id": source, "target_project_id": 1}}
+        snapshot = snapshot_factory(
+            provider=f"{provider}-main", number=number, source_project="", raw=raw, target_head_sha="b" * 40,
+        )
+        snapshots.append(snapshot)
+        if target_change:
+            # 目标分支变更在入队时就已去掉原始响应，后续归档要沿用首次精简的身份。
+            old = snapshot.model_copy(update={"target_head_sha": "a" * 40})
+            item = detect_target_branch_event(old, snapshot, batch_id="scan", occurred_at=snapshot.updated_at)[0]
+        else:
+            item = detect_events(None, snapshot, emit_initial=True)[0]
+            # 同时覆盖旧事件仅有 new 和活动流另存 current 的情况。
+            if number == 8:
+                item = item.model_copy(update={"current": snapshot, "new": snapshot.model_copy(update={"raw": {}})})
+        store.save_snapshot_and_events(snapshot, [item])
+        store.finish_event(item.id)
+    rule = RuleConfig(name="review", events=[item.type], agents=["code-reviewer"],
+                      deduplicate_source_branch_per_scan="across_scans")
+
+    def replay_count():
+        """使用实际重放入口，不能依赖保留在扫描基线中的原始响应。"""
+
+        events = [create_manual_replay_event(store.load_latest_detected_event(s), batch_id="manual:test")
+                  for s in snapshots]
+        return len(plan_rule_invocations([rule], events))
+
+    assert replay_count() == count
+    with store.connect() as db:
+        db.execute("UPDATE event_inbox SET updated_at=1")
+    assert prune(store) == 2
+    for snapshot in snapshots:
+        saved = store.load_latest_detected_event(snapshot)
+        assert not saved.current_snapshot.raw and not saved.new.raw and not (saved.old and saved.old.raw)
+    assert replay_count() == count
 
 
 def test_pruning_preserves_legacy_agent_and_failed_ci(store, snapshot_factory):

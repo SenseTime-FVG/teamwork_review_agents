@@ -99,42 +99,6 @@ def _event_batch_key(event: ChangeEvent) -> str:
     return event.batch_id or f"event:{event.id}"
 
 
-def _source_project_key(snapshot: ChangeRequestSnapshot) -> tuple[str, ...]:
-    """区分同名分支所属的源项目。项目已删除或身份不明时只在当前请求内去重。"""
-
-    source_id = target_id = None
-    project = snapshot.source_project.strip()
-    target = ""
-    pull = snapshot.raw.get("pull_request")
-    merge = snapshot.raw.get("merge_request")
-    if isinstance(pull, dict):
-        # GitHub 删除 Fork 后 head.repo 可能为 null，不能仅凭 source_project 为空判定同仓库。
-        def repo(side: str) -> dict[str, Any]:
-            """从对应引用提取可用的仓库信息。"""
-
-            ref = pull.get(side)
-            value = ref.get("repo") if isinstance(ref, dict) else None
-            return value if isinstance(value, dict) else {}
-
-        head, base = repo("head"), repo("base")
-        source_id, target_id = head.get("id"), base.get("id")
-        name = head.get("full_name")
-        if isinstance(name, str) and name.strip():
-            project = name.strip()
-        project = project.casefold()
-        target = str(base.get("full_name") or "").strip().casefold()
-    elif isinstance(merge, dict):
-        # GitLab 的项目路径查询可能失败，MR 自带的数字 ID 不受路径和权限变化影响。
-        source_id, target_id = merge.get("source_project_id"), merge.get("target_project_id")
-
-    # 同仓库由外层仓库键确定。只有项目 ID 或完整路径可作为跨请求的来源证据。
-    if str(source_id).isdecimal() and str(source_id) != "0":
-        return ("local",) if str(source_id) == str(target_id) else ("id", str(source_id))
-    if project:
-        return ("local",) if project == target else ("path", project)
-    return ("request", str(snapshot.number))
-
-
 def _event_dedup_keys(
     rule: RuleConfig, event: ChangeEvent, *, across_only: bool = False,
 ) -> list[tuple[str, ...]]:
@@ -153,7 +117,7 @@ def _event_dedup_keys(
                 continue
             scope = "" if across else _event_batch_key(event)
             # 只有源分支维度需要区分 Fork。目标分支及 MR / PR 仍使用原有合并范围。
-            project = _source_project_key(snapshot) if kind == "source_branch" else ()
+            project = event.source_project_key if kind == "source_branch" else ()
             keys.append((event.origin, scope, event.provider, event.repository_id, kind, *project, value))
     return keys
 
