@@ -13,7 +13,7 @@ from .config import AppConfig
 from .environment import SecretRedactor, StreamingRedactor
 from .models import InvocationContext
 from .process_control import hidden_process_options
-from .state import StateStore
+from .state import PreflightOutputWindow, StateStore
 from .subprocess_utils import WINDOWS_REQUIRED_ENVIRONMENT_NAMES, selected_environment
 
 
@@ -117,17 +117,17 @@ _EXCERPT_SCAN_CHARS = 4 * 1024 * 1024
 
 
 def _excerpt_lines(
-    chunks: Iterable[str], redactor: SecretRedactor, notices: list[dict[str, Any]],
+    window: PreflightOutputWindow, redactor: SecretRedactor, notices: list[dict[str, Any]],
+    following: PreflightOutputWindow | None = None,
 ) -> Iterable[str]:
     """切片前先限制长度，超长行仅累积前缀，跳过余下片段时仍按真实换行计数。"""
 
-    remaining = _EXCERPT_SCAN_CHARS
-    line_number = 1
+    line_number = window.first_line
     prefix = ""
     clipped = False
-    for chunk in chunks:
-        end = min(len(chunk), remaining)
-        remaining -= end
+    warned = False
+    for chunk in window.chunks:
+        end = len(chunk)
         start = 0
         while start < end:
             newline = chunk.find("\n", start, end)
@@ -137,8 +137,9 @@ def _excerpt_lines(
                 prefix += chunk[start:start + keep]
             if start + keep < stop:
                 clipped = True
-                if not notices:
+                if not warned:
                     notices.append({"line": line_number, "truncated": True, "text": "从此行起有超长行，摘要仅检查行首。"})
+                    warned = True
             if newline < 0:
                 break
             # 截断点可能落在凭据中间，不能提前输出尚未确认安全的尾部。
@@ -146,30 +147,36 @@ def _excerpt_lines(
             prefix, clipped = "", False
             line_number += 1
             start = newline + 1
-        if not remaining:
-            if prefix:
-                yield StreamingRedactor(redactor).feed(prefix)
-            notices.append({"line": line_number, "truncated": True, "text": "摘要已达扫描上限，后续内容请用 read_ci_log 查询。"})
-            return
     if prefix:
-        yield StreamingRedactor(redactor).feed(prefix) if clipped else prefix
+        # 首段末行也可能正好截在凭据中间，不能把未核实的尾部交给模型。
+        yield StreamingRedactor(redactor).feed(prefix) if clipped or following else prefix
+    if following:
+        last = following.first_line - 1
+        notices.append({
+            "line": line_number, "end_line": last, "truncated": True,
+            "text": f"摘要省略第 {line_number} 至 {last} 行范围内的 {following.skipped_chars} 个字符，"
+                    "可用 read_ci_log 按原始行号查询。",
+        })
 
 
 def failure_excerpt(store: StateStore, run_id: str, redactor: SecretRedactor) -> list[dict[str, Any]]:
-    """自动带入首尾两处错误线索，先脱敏再截短。完整日志仍可按行取证。"""
+    """优先保留末尾失败汇总，也保留首次报错。完整日志仍可按原始行号取证。"""
 
     first: list[dict[str, Any]] = []
-    last: deque[dict[str, Any]] = deque(maxlen=10)
+    last: deque[dict[str, Any]] = deque(maxlen=15)
     notices: list[dict[str, Any]] = []
-    chunks = store.iter_preflight_output(run_id)
-    try:
-        lines = _excerpt_lines(chunks, redactor, notices)
-        for index, line in _matching_lines(lines, lambda text: bool(_ERROR_LINE.search(text)), 3):
-            safe = redactor.text(line)
-            item = {"line": index + 1, "text": safe[:240] + ("…" if len(safe) > 240 else "")}
-            (first if len(first) < 10 else last).append(item)
-    finally:
-        chunks.close()
+    head_chars = _EXCERPT_SCAN_CHARS // 4
+    with store.preflight_excerpt_windows(
+        run_id, head_chars=head_chars, tail_chars=_EXCERPT_SCAN_CHARS - head_chars,
+    ) as windows:
+        for position, window in enumerate(windows):
+            # 分段重置邻行缓存，省略区两端不能互相充当报错上下文。
+            following = windows[position + 1] if position + 1 < len(windows) else None
+            lines = _excerpt_lines(window, redactor, notices, following)
+            for index, line in _matching_lines(lines, lambda text: bool(_ERROR_LINE.search(text)), 3):
+                safe = redactor.text(line)
+                item = {"line": window.first_line + index, "text": safe[:240] + ("…" if len(safe) > 240 else "")}
+                (first if len(first) < 5 else last).append(item)
     return [*first, *last, *notices]
 
 

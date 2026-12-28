@@ -10,6 +10,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -44,6 +45,15 @@ _RUN_REPOSITORY_CONDITION = (
     "OR (agent_runs.repository_id IS NULL AND event_inbox.repository_id IS NULL "
     "AND agent_runs.resource_key LIKE ?))"
 )
+
+
+@dataclass(frozen=True)
+class PreflightOutputWindow:
+    """同一份 CI 日志中的连续区间，保留起始行号和区间前省略的字符数。"""
+
+    chunks: Iterable[str]
+    first_line: int = 1
+    skipped_chars: int = 0
 
 
 @dataclass(frozen=True)
@@ -344,6 +354,8 @@ class StateStore:
                     stream TEXT NOT NULL,
                     event_type TEXT NOT NULL,
                     payload TEXT NOT NULL,
+                    output_chars INTEGER,
+                    output_newlines INTEGER,
                     FOREIGN KEY(run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
                 );
 
@@ -656,6 +668,9 @@ class StateStore:
             self._ensure_column(connection, "preflight_runs", "cache_path", "TEXT")
             self._ensure_column(connection, "preflight_runs", "performance", "TEXT")
             self._ensure_column(connection, "preflight_runs", "remote_status_target", "TEXT")
+            # 历史日志不做全库回填，首次诊断时按需计算缺失的块计数。
+            self._ensure_column(connection, "preflight_logs", "output_chars", "INTEGER")
+            self._ensure_column(connection, "preflight_logs", "output_newlines", "INTEGER")
             # 与提交状态是否发布分开记录，旧运行不会因升级被重新投递。
             self._ensure_column(connection, "preflight_runs", "github_report_only", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(
@@ -2384,6 +2399,92 @@ class StateStore:
                 row = connection.execute("SELECT output FROM preflight_runs WHERE run_id = ?", (run_id,)).fetchone()
                 if row:
                     yield str(row["output"])
+
+    @contextmanager
+    def preflight_excerpt_windows(
+        self, run_id: str, *, head_chars: int, tail_chars: int,
+    ) -> Iterator[tuple[PreflightOutputWindow, ...]]:
+        """在同一读快照中定位首尾区间，短日志只读一次，长日志按原顺序逐块取证。"""
+
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            total = newlines = 0
+            has_output = False
+            boundary = None
+            # 从末尾倒数，多定位一个字符以判断末段是否恰好从行首开始。
+            for row in connection.execute(
+                """SELECT id, output_chars, output_newlines,
+                          CASE WHEN output_chars IS NULL OR output_newlines IS NULL THEN payload END AS legacy
+                   FROM preflight_logs WHERE run_id = ? AND event_type = 'output' ORDER BY id DESC""",
+                (run_id,),
+            ):
+                has_output = True
+                legacy = row["legacy"]
+                total += len(legacy) if legacy is not None else row["output_chars"]
+                newlines += legacy.count("\n") if legacy is not None else row["output_newlines"]
+                if boundary is None and total > tail_chars:
+                    boundary = (row["id"], total - tail_chars, newlines)
+
+            fallback = None
+            if not has_output:
+                # 只有终态尾部的旧记录沿用完整日志工具的回退规则，空输出块不回退。
+                row = connection.execute(
+                    "SELECT output FROM preflight_runs WHERE run_id = ?", (run_id,),
+                ).fetchone()
+                if row:
+                    fallback = row["output"]
+                    total, newlines = len(fallback), fallback.count("\n")
+                    boundary = (0, total - tail_chars, newlines)
+
+            def read(start_id: int = 0) -> Iterator[str]:
+                """定位后按写入顺序输出，不在内存中逆序缓存尾部。"""
+
+                if fallback is not None:
+                    yield fallback
+                    return
+                for block in connection.execute(
+                    """SELECT payload FROM preflight_logs
+                       WHERE run_id = ? AND event_type = 'output' AND id >= ? ORDER BY id""",
+                    (run_id, start_id),
+                ):
+                    yield block["payload"]
+
+            if total <= head_chars + tail_chars:
+                yield (PreflightOutputWindow(read()),)
+                return
+
+            def head() -> Iterator[str]:
+                """到达首段预算立即停止，不向后拉取中间日志。"""
+
+                remaining = head_chars
+                for block in read():
+                    yield block[:remaining]
+                    remaining -= len(block)
+                    if remaining <= 0:
+                        return
+
+            # 超过总预算时，倒序计数必然已找到末段的前一个字符。
+            assert boundary is not None
+            start_id, offset, suffix_newlines = boundary
+            blocks = read(start_id)
+            block = next(blocks)
+            line = 1 + newlines - suffix_newlines + block.count("\n", 0, offset)
+            skipped = total - head_chars - tail_chars
+            partial = block[offset - 1] != "\n"
+            block = block[offset:]
+            # 末段切到半行时跳过残片，避免把密钥后缀或半句错误拼到首段。
+            if partial:
+                while (end := block.find("\n")) < 0:
+                    skipped += len(block)
+                    block = next(blocks, None)
+                    if block is None:
+                        block = ""
+                        break
+                else:
+                    skipped += end + 1
+                    block = block[end + 1:]
+                line += 1
+            yield (PreflightOutputWindow(head()), PreflightOutputWindow(chain((block,), blocks), line, skipped))
 
     def begin_preflight_run(
         self,
@@ -4462,10 +4563,12 @@ class StateStore:
             cursor = connection.execute(
                 """
                 INSERT INTO preflight_logs (
-                    run_id, created_at, stream, event_type, payload
-                ) VALUES (?, ?, ?, ?, ?)
+                    run_id, created_at, stream, event_type, payload, output_chars, output_newlines
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, time.time(), stream, event_type, encoded),
+                (run_id, time.time(), stream, event_type, encoded,
+                 len(encoded) if event_type == "output" else None,
+                 encoded.count("\n") if event_type == "output" else None),
             )
         return int(cursor.lastrowid)
 

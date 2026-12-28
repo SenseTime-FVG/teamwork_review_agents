@@ -1543,6 +1543,38 @@ def test_activity_cursor_is_saved_with_snapshot_and_events(
     assert len(store.pending_events()) == 1
 
 
+def test_preflight_excerpt_upgrades_old_chunks_without_rewriting_them(tmp_path):
+    """历史库只增补空计数列，旧块按需计算，新增块直接提供字符及换行计数。"""
+
+    store = StateStore(tmp_path / "logs.db")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """CREATE TABLE preflight_logs (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, created_at REAL,
+                   stream TEXT, event_type TEXT, payload TEXT
+               )"""
+        )
+    store.initialize()
+    store.create_manual_preflight_run(run_id="ci", repository_id="demo", config_revision="v1")
+    with store.connect() as connection:
+        connection.execute(
+            """INSERT INTO preflight_logs (run_id, created_at, stream, event_type, payload)
+               VALUES ('ci', 0, 'stdout', 'output', ?)""", ("开头\n中间\n",),
+        )
+    tail = "结尾😀\n最后一行"
+    store.append_preflight_log("ci", stream="stdout", event_type="output", payload=tail)
+    store.initialize()
+    with store.connect() as connection:
+        counts = connection.execute(
+            "SELECT output_chars, output_newlines FROM preflight_logs WHERE run_id='ci' ORDER BY id"
+        )
+        assert [tuple(row) for row in counts] == [(None, None), (len(tail), 1)]
+    with store.preflight_excerpt_windows("ci", head_chars=3, tail_chars=len(tail)) as (first, last):
+        assert "".join(first.chunks) == "开头\n"
+        assert last.first_line == 3 and last.skipped_chars == 3
+        assert "".join(last.chunks) == tail
+
+
 def test_preflight_runs_are_idempotent_per_head_and_config_revision(tmp_path) -> None:
     """同一 SHA 和配置版本只能产生一次终态 CI，配置变化应创建新运行。"""
 
