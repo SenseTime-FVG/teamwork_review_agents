@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -14,7 +15,79 @@ PARALLEL_READS = frozenset({
     "read_repository", "read_review_status", "read_ci_log", "read_ci_source", "read_ci_tool_result",
 })
 READ_LIMIT = 4
+READ_PAGE_BYTES = 256 * 1024
 _READ_FIELDS = {"action", "path", "query", "offset", "limit"}
+# 保持原 str.splitlines() 的换行规则，包括跨读取块的 CRLF。
+_LINE_END = re.compile(r"\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+class RepositoryPage:
+    """只保存请求范围内的完整行，前缀、超长行与后续页面都不随总输出累积。"""
+
+    def __init__(self, offset: int, limit: int) -> None:
+        self.offset = self.skip = offset
+        self.limit = limit
+        self.remaining = READ_PAGE_BYTES
+        self.lines: list[str] = []
+        self.parts: list[str] = []
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.after_cr = False
+        self.more = False
+        self.binary = False
+
+    def _consume(self, text: str, *, complete: bool) -> None:
+        """先确认有下一行再设置续读位置，不能把末尾换行算成新的空行。"""
+
+        if self.skip:
+            if complete:
+                self.skip -= 1
+            return
+        size = len(text.encode("utf-8"))
+        if len(self.lines) >= self.limit or size > self.remaining:
+            # 当前行不完整时，下一页仍从它的开头读取。
+            self.more = True
+            self.parts.clear()
+            return
+        self.remaining -= size
+        if text:
+            self.parts.append(text)
+        if complete:
+            self.lines.append("".join(self.parts))
+            self.parts.clear()
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> None:
+        """只读工具仍排空管道，保留后半段二进制校验和 Git 的真实退出状态。"""
+
+        if b"\0" in chunk:
+            self.binary = True
+        if self.more or self.binary:
+            return
+        text = self.decoder.decode(chunk, final=final)
+        if self.after_cr and text.startswith("\n"):
+            text = text[1:]
+        self.after_cr = text.endswith("\r")
+        start = 0
+        for end in _LINE_END.finditer(text):
+            self._consume(text[start:end.start()], complete=True)
+            if self.more:
+                return
+            start = end.end()
+        if start < len(text) or (final and self.parts):
+            self._consume(text[start:], complete=final)
+
+    def result(self) -> dict[str, Any]:
+        """一整行都放不下时返回单项错误，避免返回相同偏移导致无限翻页。"""
+
+        self.feed(b"", final=True)
+        if self.binary:
+            raise ValueError("不读取二进制文件")
+        if self.more and not self.lines:
+            return {"error": (
+                f"第 {self.offset + 1} 行超过单页 {READ_PAGE_BYTES} 字节，无法完整返回。"
+                f"请缩小路径或搜索范围，或用 offset={self.offset + 1} 跳过该行。"
+            )}
+        return {"lines": self.lines, "first_line": self.offset + 1,
+                "next_offset": self.offset + len(self.lines) if self.more else None}
 
 
 def batch_requests(arguments: dict[str, Any]) -> list[dict[str, Any]]:
@@ -74,7 +147,8 @@ def repository_reader() -> dict[str, Any]:
         "type": "function", "name": "read_repository",
         "description": (
             "只读固定源提交，不含工作区改动。file 按路径读文件，search 按字面搜索，"
-            "diff 查看相对固定目标的三点差异。offset 为零基行号。"
+            "diff 查看相对固定目标的三点差异。offset 为零基行号，每页另有字节限制，"
+            "请按返回的 next_offset 续读，值为 null 表示已读完。"
             "优先用 action=batch，仅使用 requests 里的参数，一次至多四个独立读取，结果按原顺序返回。"
         ),
         "parameters": {"type": "object", "properties": {
