@@ -519,6 +519,8 @@ class StateStore:
                         ON DELETE CASCADE
                 )
             """)
+            # 尚未收到编号的卷用空链接表示，平台和项目指纹约束后续补偿范围。
+            self._ensure_column(connection, "preflight_log_artifacts", "upload_scope", "TEXT NOT NULL DEFAULT ''")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS preflight_diagnoses (
                     preflight_run_id TEXT PRIMARY KEY,
@@ -2317,10 +2319,27 @@ class StateStore:
 
         with self.connect() as connection:
             rows = connection.execute(
-                "SELECT part, digest, url FROM preflight_log_artifacts WHERE run_id=? AND ci_attempt=?",
+                "SELECT part, digest, url FROM preflight_log_artifacts WHERE run_id=? AND ci_attempt=? AND url!=''",
                 (run_id, ci_attempt),
             )
             return {row["part"]: (row["digest"], row["url"]) for row in rows}
+
+    def reserve_preflight_log_artifact(
+        self, run_id: str, ci_attempt: int, part: int, digest: str, scope: str,
+    ) -> None:
+        """先提交上传意图。已确认的链接保留至重传成功，未确认的卷禁止换目标重传。"""
+
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """INSERT INTO preflight_log_artifacts (run_id, ci_attempt, part, digest, url, upload_scope)
+                   VALUES (?, ?, ?, ?, '', ?)
+                   ON CONFLICT(run_id, ci_attempt, part) DO UPDATE SET
+                       digest=CASE WHEN url='' THEN excluded.digest ELSE digest END
+                   WHERE upload_scope='' OR upload_scope=excluded.upload_scope""",
+                (run_id, ci_attempt, part, digest, scope),
+            )
+            if not cursor.rowcount:
+                raise ValueError("CI 分卷上传目标已改变，保留原登记")
 
     def save_preflight_log_artifact(
         self, run_id: str, ci_attempt: int, part: int, digest: str, url: str,
@@ -2358,16 +2377,17 @@ class StateStore:
 
         with self.connect() as connection:
             rows = connection.execute(
-                """SELECT a.* FROM preflight_runs AS r
+                """SELECT a.*, r.head_sha FROM preflight_runs AS r
                 JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
                 JOIN preflight_log_artifacts AS a ON a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
-                WHERE r.repository_id=? AND r.number=? AND r.trigger_source='event' AND u.layout_key=?
+                WHERE r.repository_id=:repo AND r.number=:number AND r.trigger_source='event' AND u.layout_key=:layout
+                AND NOT (a.run_id IS :keep AND a.ci_attempt=:attempt)
                 AND NOT EXISTS (
                     SELECT 1 FROM preflight_log_artifacts AS keep
-                    WHERE keep.run_id=? AND keep.ci_attempt=? AND keep.url=a.url
-                )""",
-                (run["repository_id"], run["number"], layout_key,
-                 run["run_id"] if run["status"] != "success" else None, run["attempts"]),
+                    WHERE keep.run_id=:keep AND keep.ci_attempt=:attempt AND keep.url!='' AND keep.url=a.url
+                ) ORDER BY a.url=''""",
+                {"repo": run["repository_id"], "number": run["number"], "layout": layout_key,
+                 "keep": run["run_id"] if run["status"] != "success" else None, "attempt": run["attempts"]},
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -2377,7 +2397,8 @@ class StateStore:
         with self.connect() as connection:
             deleted = connection.execute(
                 """DELETE FROM preflight_log_artifacts
-                WHERE run_id=:run_id AND ci_attempt=:ci_attempt AND part=:part AND url=:url""", artifact,
+                WHERE run_id=:run_id AND ci_attempt=:ci_attempt AND part=:part AND url=:url
+                  AND digest=:digest AND upload_scope=:upload_scope""", artifact,
             )
             if deleted.rowcount:
                 connection.execute(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import io
 import json
@@ -20,7 +21,7 @@ from teamwork_review_agents.github_ci_logs import ARTIFACT_LAYOUT, _escaped_log_
 from teamwork_review_agents.managed_comments import (
     GITHUB_COMMENT_BODY_BYTES, ManagedCommentService, comment_body_byte_limit,
 )
-from teamwork_review_agents.models import AgentResult, CommitStatusTarget, PreflightResult
+from teamwork_review_agents.models import AgentResult, CommitStatusTarget, PreflightResult, stable_hash
 from teamwork_review_agents.preflight import PreflightExecutor, StepExecutionOutcome
 from teamwork_review_agents.preflight_log_worker import PreflightLogWorker
 from teamwork_review_agents.providers.base import ProviderCommentTooLong, ProviderError
@@ -98,6 +99,7 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
         artifacts.pop(name, None)
 
     remote = AsyncMock()
+    remote.config = config.providers[repository.provider]
     remote.put_ci_artifact.side_effect = put
     remote.delete_ci_artifact.side_effect = delete_artifact
     remote.__aenter__.return_value = remote
@@ -979,15 +981,24 @@ async def test_github_delete_artifact_is_scoped_to_pr(github_logs, status):
     assert len(requests) == 1
 
 
-async def _publish_next_ci(case, run_id, status):
-    """在同一个 PR 和相同提交上模拟新一轮真实 CI，先回写终态，暂不执行后台队列。"""
+async def _publish_next_ci(case, run_id, status, *, new_head=False):
+    """在同一 PR 上模拟新一轮 CI，先回写终态，暂不执行后台队列。"""
 
+    head = case.result.head_sha
+    event_id = case.event.id
+    if new_head:
+        head = "b" * 40
+        snapshot = case.event.new.model_copy(update={"head_sha": head})
+        events = detect_events(case.event.new, snapshot)
+        case.store.save_snapshot_and_events(snapshot, events)
+        event_id = events[0].id
     case.store.begin_preflight_run(
-        proposed_run_id=run_id, idempotency_key=run_id, event_id=case.event.id,
-        repository_id=case.repository.id, number=7, head_sha=case.result.head_sha,
+        proposed_run_id=run_id, idempotency_key=run_id, event_id=event_id,
+        repository_id=case.repository.id, number=7, head_sha=head,
+        source_generation=case.store.load_event(event_id).source_generation,
         config_revision=case.config.revision, max_attempts=3,
     )
-    result = case.result.model_copy(update={"run_id": run_id, "status": status})
+    result = case.result.model_copy(update={"run_id": run_id, "status": status, "head_sha": head})
     case.store.finish_preflight_run(result)
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, result)
 
@@ -1108,6 +1119,134 @@ async def test_github_cleanup_retry_preserves_live_report(github_logs, monkeypat
     assert case.remote.set_commit_status.await_count == writes
     assert case.remote.update_change_request_comment.await_count == comments
     assert case.remote.delete_ci_artifact.await_count == old + 1
+
+
+@pytest.mark.parametrize("failure", ["response", "database"])
+@pytest.mark.parametrize("next_status", ["success", "failure"])
+async def test_superseded_unconfirmed_artifact_cleanup(github_logs, monkeypatch, failure, next_status):
+    """平台收卷后响应中断或登记失败，新的运行仍能接管本 PR 的遗留卷。"""
+
+    case = github_logs
+    executor = PreflightExecutor(case.config, case.store)
+    await executor._publish_terminal_result(case.repository, case.result)
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+
+    async def lose_response(*args, **kwargs):
+        """模拟平台已接收请求，客户端未取得编号。"""
+
+        await case.put(*args, **kwargs)
+        raise TimeoutError("响应中断")
+
+    def fail_save(*args, **kwargs):
+        """模拟已取得编号但落库失败。"""
+
+        raise OSError("登记失败")
+
+    with monkeypatch.context() as patch:
+        if failure == "response":
+            patch.setattr(case.remote.put_ci_artifact, "side_effect", lose_response)
+        else:
+            patch.setattr(case.store, "save_preflight_log_artifact", fail_save)
+        await worker.drain()
+    name, body = next(iter(case.artifacts.items()))
+    assert not case.store.preflight_log_artifacts(case.result.run_id, 1)
+    assert case.store.needs_github_log_cleanup("demo", 7, ARTIFACT_LAYOUT)
+
+    async def verify(repo, number, **fields):
+        """只认可本卷与原提交对应的完整内容。"""
+
+        assert repo.id == "demo" and number == 7
+        assert fields == dict(name=name, head_sha=case.result.head_sha,
+                              digest=stable_hash(name, hashlib.sha256(body.encode()).hexdigest()))
+        return True
+
+    async def delete(repo, number, *, name):
+        """只删除指定名称的卷，保留手工上传。"""
+
+        assert repo.id == "demo" and number == 7
+        case.artifacts.pop(name)
+
+    case.artifacts["CI 第1卷 - 123456789abc"] = "手动报告"
+    case.remote.verify_ci_artifact.side_effect = verify
+    case.remote.delete_own_ci_artifact.side_effect = delete
+    await _publish_next_ci(case, "next", next_status, new_head=next_status == "success")
+    assert await executor.deliver_log_attachment(case.result.run_id, 1) == "obsolete"
+    await PreflightLogWorker(lambda: case.config, StateStore(case.store.path)).drain()
+    assert case.store.get_preflight_log_delivery("next")["status"] == "completed"
+    assert name not in case.artifacts and len(case.artifacts) == (1 if next_status == "success" else 2)
+    case.remote.delete_own_ci_artifact.assert_awaited_once_with(case.repository, 7, name=name)
+    assert not case.store.obsolete_preflight_artifacts(case.store.get_preflight_run("next"), ARTIFACT_LAYOUT)
+
+
+async def test_unconfirmed_artifact_preserves_original_upload_scope(github_logs):
+    """项目迁移后不能用旧意图查删新项目的卷，恢复原项目后仍能继续补偿。"""
+
+    case = github_logs
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    executor = PreflightExecutor(case.config, case.store)
+    await executor._publish_terminal_result(case.repository, case.result)
+    case.remote.put_ci_artifact.side_effect = TimeoutError("无法确认是否收到分卷")
+    await worker.drain()
+    await _publish_next_ci(case, "passed", "success")
+    original = case.repository.project
+    case.repository.project = "another/project"
+    with pytest.raises(ProviderError, match="目标不匹配"):
+        await executor.deliver_log_attachment("passed", 1)
+    case.remote.verify_ci_artifact.assert_not_awaited()
+    assert case.store.needs_github_log_cleanup("demo", 7, ARTIFACT_LAYOUT)
+    case.repository.project = original
+    case.remote.verify_ci_artifact.return_value = False
+    assert await executor.deliver_log_attachment("passed", 1) == "completed"
+    case.remote.delete_own_ci_artifact.assert_not_awaited()
+    assert not case.store.needs_github_log_cleanup("demo", 7, ARTIFACT_LAYOUT)
+
+
+@pytest.mark.parametrize("mode", ["ok", "missing", "different-sha", "different-body", "duplicate", "unavailable"])
+async def test_verify_unconfirmed_github_artifact(github_logs, mode):
+    """按全部提交分页核对唯一卷名和摘要，不能按名称前缀清理或遗漏旧提交。"""
+
+    case = github_logs
+    provider = GitHubProvider("github-main", case.config.providers["github-main"], case.config.scanner, token="test")
+    await provider.close()
+    name = "CI 第1卷 - 0123456789ab"
+    body = "<pre>已脱敏</pre>"
+    digest = stable_hash(name, hashlib.sha256(body.encode()).hexdigest())
+    item = dict(name=name, number=9, type="embedded_html", commit_oid=case.result.head_sha, body=body)
+    methods = []
+
+    def handler(request):
+        """模拟 PR 当前版本已变化，目标分卷在列表第二页。"""
+
+        methods.append(request.method)
+        assert request.headers["X-GitHub-Api-Version"] == "2026-03-10"
+        path = "/repos/owner/demo/pulls/7/artifacts"
+        if request.method == "DELETE":
+            assert request.url.path == f"{path}/{name}"
+            return httpx.Response(204)
+        assert request.url.path == path and request.url.params["commit_oid"] == "all"
+        if request.url.params["page"] == "1":
+            return httpx.Response(200, json=[dict(item, number=10, name=name + "x")], headers={"Link": '<next>; rel="next"'})
+        if mode == "unavailable":
+            return httpx.Response(403)
+        if mode == "different-sha":
+            item["commit_oid"] = "b" * 40
+        if mode == "different-body":
+            item["body"] = "手动修改"
+        matches = [item, dict(item, number=11)] if mode == "duplicate" else [item]
+        return httpx.Response(200, json=[] if mode == "missing" else matches)
+
+    provider.client = httpx.AsyncClient(base_url=provider.config.base_url, transport=httpx.MockTransport(handler))
+    async with provider:
+        check = provider.verify_ci_artifact(case.repository, 7, name=name, head_sha=case.result.head_sha, digest=digest)
+        if mode == "ok":
+            assert await check
+            await provider.delete_own_ci_artifact(case.repository, 7, name=name)
+        elif mode == "missing":
+            assert not await check
+        else:
+            with pytest.raises(ProviderError):
+                await check
+    assert methods == (["GET", "GET", "DELETE"] if mode == "ok" else ["GET", "GET"])
 
 
 async def test_github_success_waits_for_inflight_first_part(github_logs):
