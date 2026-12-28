@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -16,6 +17,7 @@ from typing import Any, Iterable, Iterator, Sequence
 
 from .agent_performance import agent_performance
 from .ci_analysis import analyze_test_timings, config_change_reason
+from .disk_space import is_disk_full_error
 from .event_retention import latest_detected_row, prune_event_history
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
 from .models import (
@@ -80,8 +82,13 @@ class PreflightReservation:
 class StateStore:
     """每个方法使用独立连接，以支持主进程和 MCP 子进程共享。"""
 
+    # 同一进程的调度、配置和手动预热各有连接。只登记已确认命令退出的尝试。
+    _deferred_lock = threading.Lock()
+    _deferred: dict[tuple[Path, str, float], PreflightResult] = {}
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._database_key = self.path.resolve()
         # 详情轮询只缓存汇总和原因，原日志和历史配置不进入缓存。
         self._test_timings = lru_cache(maxsize=32)(self._read_test_timings)
         self._config_change = lru_cache(maxsize=64)(self._compare_ci_versions)
@@ -2676,9 +2683,10 @@ class StateStore:
         run_id: str,
         repository_id: str,
         config_revision: str,
-    ) -> None:
-        """创建一次不绑定 MR / PR 事件的手动 CI 运行。"""
+    ) -> float:
+        """创建独立手动 CI，返回结算时校验归属所需的开始时间。"""
 
+        started_at = time.time()
         with self.connect() as connection:
             connection.execute(
                 """
@@ -2694,9 +2702,10 @@ class StateStore:
                     f"manual:{run_id}",
                     repository_id,
                     config_revision,
-                    time.time(),
+                    started_at,
                 ),
             )
+        return started_at
 
     def set_preflight_phase(
         self,
@@ -2889,6 +2898,32 @@ class StateStore:
                 (peak, run_id, attempt, peak),
             )
 
+    def defer_preflight(self, result: PreflightResult, started_at: float) -> None:
+        """满盘时只在内存暂存精简结果，进程重启后由原有中断恢复接管。"""
+
+        with self._deferred_lock:
+            self._deferred[self._database_key, result.run_id, started_at] = result
+
+    def _deferred_attempts(self) -> list[tuple[str, float, PreflightResult]]:
+        """复制本库待补交的尝试，避免持锁访问数据库。"""
+
+        with self._deferred_lock:
+            return [(run_id, start, result) for (path, run_id, start), result in self._deferred.items()
+                    if path == self._database_key]
+
+    def recover_deferred_preflights(self) -> None:
+        """每次仅尝试补交一次。若已被启动恢复或新尝试接管，同样移除旧标记。"""
+
+        for run_id, start, result in self._deferred_attempts():
+            try:
+                self.finish_preflight_run(result, expected_started_at=start)
+            except Exception as exc:
+                if is_disk_full_error(exc):
+                    return
+                raise
+            with self._deferred_lock:
+                self._deferred.pop((self._database_key, run_id, start), None)
+
     def update_preflight_step(
         self,
         run_id: str,
@@ -2918,7 +2953,7 @@ class StateStore:
                     "SELECT COUNT(*) FROM preflight_step_runs WHERE status = 'running'"
                 ).fetchone()[0]
                 if active >= concurrency_limit:
-                    # 排队重查时仅回收父运行已退出的步骤，绝不根据运行时长或最后日志猜测进程失效。
+                    # 运行已结算，或命令确认退出但无法写回完整结果时，才可回收步骤名额。
                     released = connection.execute(
                         """UPDATE preflight_step_runs SET status = 'error', finished_at = ?,
                            error = COALESCE(error, 'CI 已结束，回收未结算的步骤名额')
@@ -2928,6 +2963,16 @@ class StateStore:
                            )""",
                         (time.time(),),
                     ).rowcount
+                    for finished_id, start, _ in self._deferred_attempts():
+                        # 磁盘等待可复用运行 ID 和次数，必须在准入事务内再核对开始时间。
+                        released += connection.execute(
+                            """UPDATE preflight_step_runs SET status = 'error', finished_at = ?
+                               WHERE run_id = ? AND status = 'running' AND EXISTS (
+                                   SELECT 1 FROM preflight_runs
+                                   WHERE run_id = ? AND status = 'running' AND started_at = ?
+                               )""",
+                            (time.time(), finished_id, finished_id, start),
+                        ).rowcount
                     if active - released >= concurrency_limit:
                         return False
             # 等待写锁期间前一步可能刚刚结束，确认有名额后再记录本步的开始时间。

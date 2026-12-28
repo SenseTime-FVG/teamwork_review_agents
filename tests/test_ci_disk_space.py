@@ -372,3 +372,125 @@ async def test_dispatch_loop_checks_disk_without_new_events():
     runtime._run_dispatch_cycle = AsyncMock(side_effect=dispatch)
     await asyncio.wait_for(runtime._dispatch_loop(), timeout=1)
     runtime._run_dispatch_cycle.assert_awaited_once()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_persistent_full_defers_settlement_until_recovery(disk_ci, monkeypatch, shutdown):
+    """持续满盘时期限和停止信号均能退出，后续补交只恢复原事件，不重跑命令。"""
+
+    runner, event, agents, control = disk_ci
+    store = runner.store
+    original = store.finish_preflight_run
+    attempts = []
+    if not shutdown:
+        monkeypatch.setattr("teamwork_review_agents.preflight.SETTLEMENT_RETRY_SECONDS", 0.05)
+
+    def full(result, **kwargs):
+        """模拟空间持续不足，精简后的状态事务也写不进去。"""
+
+        attempts.append(result.run_id)
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(store, "finish_preflight_run", full)
+    task = asyncio.create_task(runner.process_events(CycleSummary()))
+    async with asyncio.timeout(5):
+        while not attempts:
+            await asyncio.sleep(0.01)
+        if shutdown:
+            monkeypatch.setattr(agents, "begin_shutdown", lambda: None, raising=False)
+            await runner.request_shutdown()
+        await task
+    assert len(attempts) == 1
+    run_id = attempts[0]
+    assert store.get_preflight_run(run_id)["status"] == "running"
+    assert not agents.calls and control.checkouts == 1
+    monkeypatch.setattr(store, "finish_preflight_run", original)
+    runner._next_disk_check = 0
+    await runner._check_disk_waits()
+    assert store.get_preflight_run(run_id)["status"] == "waiting_for_space"
+    assert store.get_event_detail(event.id)["status"] == "waiting_for_space"
+    assert store.get_event_detail(event.id)["attempts"] == 0
+    assert not agents.calls and control.checkouts == 1
+
+
+@pytest.mark.parametrize("stop", ["cancel", "close"])
+async def test_manual_full_settlement_releases_only_confirmed_steps(disk_ci, monkeypatch, tmp_path, stop):
+    """停止手动预热时保留活跃步骤，允许同库的其他仓库取得已退出命令的名额。"""
+
+    from teamwork_review_agents.preflight_manager import ManualPreflightManager
+    from teamwork_review_agents.state import StateStore
+
+    runner, event, *_ = disk_ci
+    store = runner.store
+    manager = ManualPreflightManager(SimpleNamespace(config=runner.config, store=store))
+    peer = StateStore(store.path)
+    step = runner.config.repositories[0].preflight.steps[0].model_dump()
+    for name in ("active", "next", "extra"):
+        store.create_manual_preflight_run(run_id=name, repository_id=name, config_revision="test")
+        store.initialize_preflight_steps(name, [step])
+    assert store.update_preflight_step("active", 0, status="running", concurrency_limit=2)
+
+    @contextmanager
+    def checkout(*args, **kwargs):
+        """不访问远程仓库。"""
+
+        yield tmp_path, "main", "c" * 40
+
+    async def pipeline(*args, **kwargs):
+        """模拟命令已经结束，但步骤终态因满盘未写入。"""
+
+        run_id = next(iter(manager._tasks))
+        store.initialize_preflight_steps(run_id, [step])
+        assert store.update_preflight_step(run_id, 0, status="running", concurrency_limit=2)
+        return StepExecutionOutcome(status="success")
+
+    attempts = []
+
+    def full(*args, **kwargs):
+        """停止标记和终态都无法写入。"""
+
+        attempts.append(1)
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr("teamwork_review_agents.preflight_manager.temporary_default_branch_worktree", checkout)
+    monkeypatch.setattr("teamwork_review_agents.preflight_manager.run_ci_pipeline", pipeline)
+    monkeypatch.setattr(store, "finish_preflight_run", full)
+    monkeypatch.setattr(store, "request_cancel_preflight", full)
+    run_id = (await manager.start(event.repository_id))["run_id"]
+    task = manager._tasks[run_id]
+    async with asyncio.timeout(5):
+        while not attempts:
+            await asyncio.sleep(0.01)
+        assert not peer.update_preflight_step("next", 0, status="running", concurrency_limit=2)
+        if stop == "cancel":
+            assert await manager.cancel(run_id)
+        else:
+            await manager.close()
+        await task
+    assert peer.update_preflight_step("next", 0, status="running", concurrency_limit=2)
+    assert not peer.update_preflight_step("extra", 0, status="running", concurrency_limit=2)
+    assert peer.get_preflight_run("active")["steps"][0]["status"] == "running"
+    peer.recover_deferred_preflights()
+    assert peer.get_preflight_run(run_id)["status"] == "cancelled"
+    assert peer.get_preflight_run(run_id)["steps"][0]["status"] != "running"
+
+
+def test_deferred_attempt_cannot_reclaim_new_attempt_slot(disk_ci):
+    """同一运行 ID 和次数重新开始后，旧退出标记不能释放新命令名额或改写其状态。"""
+
+    runner, *_ = disk_ci
+    store = runner.store
+    for name in ("reused", "peer"):
+        start = store.create_manual_preflight_run(run_id=name, repository_id=name, config_revision="test")
+        store.initialize_preflight_steps(name, [runner.config.repositories[0].preflight.steps[0].model_dump()])
+        if name == "reused":
+            store.defer_preflight(PreflightResult(
+                run_id=name, repository_id=name, head_sha="", status="error",
+            ), start)
+            with store.connect() as connection:
+                connection.execute("UPDATE preflight_runs SET started_at = ? WHERE run_id = ?", (start + 1, name))
+    assert store.update_preflight_step("reused", 0, status="running", concurrency_limit=1)
+    assert not store.update_preflight_step("peer", 0, status="running", concurrency_limit=1)
+    store.recover_deferred_preflights()
+    assert store.get_preflight_run("reused")["status"] == "running"
+    assert not store.update_preflight_step("peer", 0, status="running", concurrency_limit=1)

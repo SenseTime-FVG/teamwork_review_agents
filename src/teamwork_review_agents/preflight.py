@@ -93,6 +93,8 @@ ANSI_ESCAPE_PATTERN = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 PREFLIGHT_COMMENT_OUTPUT_CHARS = 12_000
 PREFLIGHT_COMMENT_BODY_BYTES = 54 * 1024
 LOGGER = logging.getLogger(__name__)
+# 仅限制进程退出后的满盘结算退避，不能用此期限中断进程树回收。
+SETTLEMENT_RETRY_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -955,10 +957,11 @@ async def run_ci_pipeline(
 
 async def settle_preflight_run(
     store: StateStore, result: PreflightResult, performance: dict[str, Any], *,
-    config: AppConfig, repository: RepositoryConfig, started_at: float | None = None,
-) -> PreflightResult:
-    """命令和工作区清理结束后结算。磁盘写满时仅重试状态事务，不重跑命令。"""
+    config: AppConfig, repository: RepositoryConfig, started_at: float, stop: asyncio.Event,
+) -> PreflightResult | None:
+    """退出确认后限时重试状态事务。返回空值表示待补交，调用方不能发布终态。"""
 
+    deadline = time.monotonic() + SETTLEMENT_RETRY_SECONDS
     delay = 0.25
     while True:
         try:
@@ -986,9 +989,26 @@ async def settle_preflight_run(
                     "error": "磁盘空间不足，无法保存完整的 CI 结果", "github_report_only": False,
                 })
             result = result.model_copy(update={"output": ""})
-        # 这里只等待数据库恢复可写。空间阈值及重新调度仍由持久化的磁盘等待流程处理。
-        await asyncio.sleep(delay)
+        # 即使停止已请求也先尝试一次正常结算。满盘后停止信号可立即唤醒退避。
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop.is_set() or result.status in {"cancelled", "superseded"}:
+            break
+        try:
+            await asyncio.wait_for(stop.wait(), min(delay, remaining))
+        except TimeoutError:
+            if time.monotonic() >= deadline or stop.is_set():
+                break
+        except asyncio.CancelledError:
+            store.defer_preflight(result, started_at)
+            raise
+        else:
+            break
         delay = min(delay * 2, 5.0)
+    if result.number is None and stop.is_set():
+        result = result.model_copy(update={"status": "cancelled", "error": "手动 CI 已停止，磁盘写满未能保存结果"})
+    store.defer_preflight(result, started_at)
+    LOGGER.warning("CI %s 已退出，磁盘仍满，结算留待存储恢复后补交", result.run_id)
+    return None
 
 
 def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> str:
@@ -1302,6 +1322,7 @@ class PreflightExecutor:
     def __init__(self, config: AppConfig, store: StateStore) -> None:
         self.config = config
         self.store = store
+        self.shutdown = asyncio.Event()
         self.repositories = config.repository_map()
 
     async def _append_log(
@@ -1777,6 +1798,7 @@ class PreflightExecutor:
                 repository, reused, ref=snapshot.source_branch, source_project=snapshot.source_project,
             )
 
+        await asyncio.to_thread(self.store.recover_deferred_preflights)
         await check_head()
         cached = await asyncio.to_thread(_load_reusable_preflight, self.config, self.store, event, key)
         if cached is not None and cached.status != "error":
@@ -2138,10 +2160,16 @@ class PreflightExecutor:
                 and remote_status_started and remote_status_target is None
                 and reservation.attempts > self.config.runtime.event_retry_count):
             result = result.model_copy(update={"github_report_only": True})
-        result = await settle_preflight_run(
+        settled = await settle_preflight_run(
             self.store, result, performance, config=self.config, repository=repository,
-            started_at=reservation.started_at,
+            started_at=reservation.started_at, stop=self.shutdown,
         )
+        if settled is None:
+            # 保持事件归属，补交事务会原子转入磁盘等待。旧源事件仍按已替代结束。
+            if result.status in {"superseded", "cancelled"}:
+                return result
+            return result.model_copy(update={"status": "waiting_for_space", "output": ""})
+        result = settled
         # 先结算再追加说明。日志持续不可用时，也不能覆盖已落库的结果或阻断等待流程。
         with suppress(Exception):
             if result.status == "superseded":
