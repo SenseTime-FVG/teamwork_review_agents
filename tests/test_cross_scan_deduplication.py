@@ -10,7 +10,7 @@ import pytest
 
 from teamwork_review_agents.config import PreflightConfig, RuleConfig
 from teamwork_review_agents.events import create_manual_replay_event
-from teamwork_review_agents.models import AgentResult, ChangeEvent, PreflightResult
+from teamwork_review_agents.models import AgentResult, ChangeEvent, ChangeRequestActivityBatch, PreflightResult
 from teamwork_review_agents.orchestrator import (
     CycleSummary,
     Orchestrator,
@@ -18,6 +18,7 @@ from teamwork_review_agents.orchestrator import (
     plan_rule_invocations,
 )
 from teamwork_review_agents.preflight import run_ci_pipeline
+from teamwork_review_agents.providers import ProviderError
 from teamwork_review_agents.state import StateStore
 
 
@@ -277,6 +278,98 @@ def test_post_ci_recheck_scope(configured_app_factory, snapshot_factory, case, s
     assert bool(skipped) == skip
     assert store.get_event_detail(current.id)["trigger_count"] == int(not skip)
     assert store.get_event_detail(candidate.id)["status"] == "pending"
+
+
+@pytest.mark.parametrize("stage", ["queue", "ci", "agent"])
+@pytest.mark.parametrize("failure", ["query", "drift", "none"])
+async def test_partial_scan_cannot_replace_review(configured_app_factory, snapshot_factory, monkeypatch, stage, failure):
+    """先落库与 A 同源的 B，查询 C 时中断。下轮 C 只与 B 同目标，不能让 A 漏审。"""
+
+    config = configured_app_factory()
+    rule = review(deduplicate_source_branch_per_scan="across_scans", deduplicate_target_branch_per_scan="across_scans")
+    config.rules = [rule]
+    runner = Orchestrator(config, recover_interrupted=False)
+    store = runner.store
+    current = event(snapshot_factory, 1)
+    bridge = event(snapshot_factory, 2, number=8, target_branch="release").new
+    last = event(snapshot_factory, 3, number=9, source_branch="other", target_branch="release").new
+    for snapshot in (bridge, last):
+        store.save_snapshot_and_events(snapshot.model_copy(update={"head_sha": "b" * 40}), [],
+                                       activity_cursor={"latest_activity_checked": True})
+    if stage == "agent":
+        queued_review(store, current)
+    else:
+        store.enqueue_events([current])
+        if stage == "ci":
+            assert store.claim_event(current.id, 2)
+
+    async def activities(repo, number, **kwargs):
+        """当前轮次仅第二条查询失败，下一次扫描恢复。"""
+
+        if number == last.number and not recovered:
+            if failure == "query":
+                raise ProviderError("模拟活动读取中断")
+            return ChangeRequestActivityBatch(observed_head_sha="c" * 40)
+
+    recovered = False
+    provider = AsyncMock()
+    provider.name = bridge.provider
+    provider.get_branch_head.return_value = None
+    provider.list_change_requests.return_value = [bridge] if failure == "none" else [bridge, last]
+    provider.list_change_request_activities.side_effect = activities
+    monkeypatch.setenv("GITHUB_TOKEN", "test-only")
+    monkeypatch.setattr("teamwork_review_agents.orchestrator.create_provider", lambda *a, **kw: nullcontext(provider))
+    summary = CycleSummary()
+    await runner.scan(summary)
+    success = failure == "none"
+    assert bool(summary.errors) is not success and summary.new_events > 0
+    assert not runner._scan_barriers
+    check = _post_ci_check(rule, current, runner._scan_barriers)
+    if stage == "queue":
+        await runner._settle_scan_deduplicated_events(CycleSummary())
+    elif stage == "ci":
+        store.record_event_dispatches(
+            [current.id], [(current.id, "key", rule.name, rule.agents[0])],
+            post_ci_checks={(current.id, rule.name): check},
+        )
+    else:
+        assert store.mark_agent_run_preparing(current.id, queue_check=check) is (None if success else True)
+
+    def replaced():
+        """分别检查排队结算和两个准入事务的持久化结果。"""
+
+        detail = store.get_event_detail(current.id)
+        if stage == "queue":
+            return detail["unmatched_reason"] == "cross_scan_deduplicated"
+        return detail["post_ci_skipped_rules"] == ["review"]
+
+    assert replaced() is success
+    if not success:
+        recovered = True
+        summary = CycleSummary()
+        await runner.scan(summary)
+        assert not summary.errors and summary.new_events > 0
+        await runner._settle_scan_deduplicated_events(CycleSummary())
+        assert not replaced()
+        # 残批仍可逐请求执行，恢复后的完整批次可以参加后续去重。
+        assert {e.number for e in store.pending_events()} >= {8, 9}
+        eligible, _ = store.pending_scan_candidates()
+        assert {e.number for e in eligible} == ({7, 9} if stage == "queue" else {9})
+
+
+def test_abandoned_scan_stays_isolated_after_restart(tmp_path, snapshot_factory):
+    """服务在首条落库后退出，重启不应把未完成批次当成正常候选。"""
+
+    store = StateStore(tmp_path / "restart.db")
+    store.initialize()
+    item = event(snapshot_factory, 1)
+    store.save_snapshot_and_events(item.new, [item], scanning=True)
+    assert not store.pending_scan_candidates()[0]
+    restarted = StateStore(store.path)
+    restarted.initialize()
+    restarted.recover_interrupted_work()
+    assert not restarted.pending_scan_candidates()[0]
+    assert [e.id for e in restarted.pending_events()] == [item.id]
 
 
 @pytest.mark.parametrize("stage", ["ci", "agent"])

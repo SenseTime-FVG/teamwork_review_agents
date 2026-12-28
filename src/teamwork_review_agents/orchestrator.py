@@ -332,21 +332,6 @@ class Orchestrator:
             started_at = started_at.replace(tzinfo=UTC)
         return started_at
 
-    def _mark_scan_completed(
-        self,
-        repository_id: str,
-        scan_started_at: datetime,
-    ) -> None:
-        """只在仓库完整扫描成功后推进时间水位。"""
-
-        self.store.set_service_state(
-            self._scan_state_key(repository_id),
-            {
-                "started_at": scan_started_at.isoformat(),
-                "completed_at": datetime.now(UTC).isoformat(),
-            },
-        )
-
     async def _initialize_activity_cursors(
         self,
         provider: BaseProvider,
@@ -418,8 +403,8 @@ class Orchestrator:
         repository: RepositoryConfig,
         scan_batch_id: str,
         summary: CycleSummary,
-    ) -> None:
-        """使用已经按仓库解析凭据的 Provider 扫描单个仓库。"""
+    ) -> datetime:
+        """逐请求保存扫描结果，返回开始时间供整仓成功后推进水位。"""
 
         scan_started_at = datetime.now(UTC)
         last_scan_started_at = await asyncio.to_thread(
@@ -533,6 +518,7 @@ class Orchestrator:
                 self.store.save_snapshot_and_events,
                 snapshot,
                 events,
+                scanning=True,
                 activity_cursor=(
                     self._activity_cursor(activity_batch)
                     if activity_batch is not None
@@ -558,14 +544,11 @@ class Orchestrator:
                 self.store.save_snapshot_and_events,
                 current,
                 events,
+                scanning=True,
             )
             summary.snapshots += 1
             summary.new_events += inserted
-        await asyncio.to_thread(
-            self._mark_scan_completed,
-            repository.id,
-            scan_started_at,
-        )
+        return scan_started_at
 
     async def scan(self, summary: CycleSummary) -> None:
         """仓库之间限并发，单仓库内仍按原顺序提交快照、活动游标与扫描水位。"""
@@ -580,13 +563,20 @@ class Orchestrator:
             async with slots:
                 key = (repository.id, scan_batch_id)
                 self._scan_barriers[key] = asyncio.Event()
+                completed = False
                 try:
                     provider_config = self.config.providers[repository.provider]
                     token = resolve_provider_token(self.config, provider_config, repository)
                     async with create_provider(
                         repository.provider, provider_config, self.config.scanner, token=token,
                     ) as provider:
-                        await self._scan_repository(provider, repository, scan_batch_id, local)
+                        started = await self._scan_repository(provider, repository, scan_batch_id, local)
+                    # 平台查询和客户端退出都成功，才允许本批事件作为跨轮替代依据。
+                    if started is not None:
+                        await asyncio.to_thread(self.store.finish_scan_batch, *key, watermark={
+                            "started_at": started.isoformat(), "completed_at": datetime.now(UTC).isoformat(),
+                        })
+                        completed = True
                 except Exception as exc:
                     message = f"扫描仓库 {repository.id} 失败：{exc}"
                     local.errors.append(message)
@@ -594,10 +584,17 @@ class Orchestrator:
                     if not isinstance(exc, (sqlite3.Error, OSError)):
                         local.repository_failures[repository.id] = message
                 finally:
-                    # 即使后续平台请求失败，已提交的事件也可以交给原有调度循环。
-                    self._scan_barriers.pop(key).set()
-                    if local.new_events and self._notify_events:
-                        self._notify_events()
+                    try:
+                        if not completed and local.new_events:
+                            await asyncio.to_thread(self.store.finish_scan_batch, *key)
+                    except (sqlite3.Error, OSError) as exc:
+                        # 结算失败也要保留原扫描错误，不能让单仓的清理异常取消其他仓库。
+                        local.errors.append(f"记录仓库 {repository.id} 扫描失败状态时出错：{exc}")
+                    finally:
+                        # 数据库不可写时仍释放屏障，未确认的事件不会参与跨轮去重。
+                        self._scan_barriers.pop(key).set()
+                        if local.new_events and self._notify_events:
+                            self._notify_events()
             return local
 
         # 沿用 Provider 分组顺序，汇总顺序不受网络响应先后影响。
