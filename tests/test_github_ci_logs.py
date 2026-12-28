@@ -276,7 +276,7 @@ def _use_short_log(case, text="完整日志首行😀\n失败末尾输出\n完�
 
 
 async def test_github_legacy_three_comments_merge_before_cleanup(github_logs):
-    """原主评论更新成功后才删本次旧目录和日志，不触碰人工或其他运行的评论。"""
+    """原主评论和状态入口均更新成功后才删同一 PR 的历次目录和日志，保留人工评论。"""
 
     case = github_logs
     _use_short_log(case)
@@ -299,12 +299,17 @@ async def test_github_legacy_three_comments_merge_before_cleanup(github_logs):
     case.remote.delete_change_request_comment.assert_not_awaited()
 
     case.remote.update_change_request_comment.side_effect = update
+    case.remote.set_commit_status.side_effect = ProviderError("模拟状态补链失败")
     case.store.update_preflight_log_delivery(case.result.run_id, 1, status="queued", attempts=1)
     await worker.drain()
-    assert set(case.comments) == {"1", "4", "user-comment"}
+    case.remote.delete_change_request_comment.assert_not_awaited()
+    case.remote.set_commit_status.side_effect = None
+    case.store.update_preflight_log_delivery(case.result.run_id, 1, status="queued", attempts=2)
+    await worker.drain()
+    assert set(case.comments) == {"1", "user-comment"}
     assert "完整日志首行😀" not in case.comments["1"] and "/artifacts/1" in case.comments["1"]
     assert case.store.get_preflight_log_upload(case.result.run_id)["url"] == case.web_url + "/artifacts/1"
-    assert case.store.list_preflight_log_comments(case.result.run_id, 1) == []
+    assert case.store.list_preflight_log_comments(case.result.run_id) == []
     assert len(case.created) == 4
 
 
@@ -821,6 +826,52 @@ async def _publish_next_ci(case, run_id, status):
     result = case.result.model_copy(update={"run_id": run_id, "status": status})
     case.store.finish_preflight_run(result)
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, result)
+
+
+async def test_success_cleans_only_registered_legacy_logs_and_resumes(github_logs):
+    """旧运行已清理且没有分卷时，成功仍能回收本 PR 的旧日志，删除中断后只重试余项。"""
+
+    case = github_logs
+    case.repository.preflight.publish_failure_comment = False
+    for cid, repo, number, namespace, slot, generation in (
+        ("11", "demo", 7, "preflight-log", "expired:1:index", 1),
+        ("12", "demo", 7, "preflight-log", "expired:2:part:3", 1),
+        ("13", "demo", 8, "preflight-log", "other-pr:1:index", 1),
+        ("14", "other", 7, "preflight-log", "other-repo:1:index", 1),
+        ("15", "demo", 7, "agent", "expired:1:index", 1),
+        ("16", "demo", 7, "preflight-log", "expired:1:unknown", 1),
+        ("17", "demo", 7, "preflight-log", "future:1:index", 2),
+    ):
+        case.store.save_managed_comment(
+            repository_id=repo, number=number, namespace=namespace, slot=slot, source_generation=generation,
+            remote_comment_id=cid, source_head_sha="b" * 40, content_hash="old",
+        )
+        case.comments[cid] = slot
+    case.comments["user"] = "人工评论"
+    await _publish_next_ci(case, "passed", "success")
+    assert case.store.get_preflight_log_delivery("passed")["cleanup_only"]
+    delete = case.remote.delete_change_request_comment.side_effect
+
+    async def interrupt(repository, comment_id, **kwargs):
+        """第一个删除成功，第二个留给后台重试。"""
+
+        if comment_id == "12":
+            raise ProviderError("模拟网络中断")
+        await delete(repository, comment_id, **kwargs)
+
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    case.remote.delete_change_request_comment.side_effect = interrupt
+    await worker.drain()
+    assert case.store.get_preflight_log_delivery("passed")["status"] == "queued"
+    assert [row["remote_comment_id"] for row in case.store.list_preflight_log_comments("passed")] == ["12"]
+    case.remote.delete_change_request_comment.side_effect = delete
+    case.store.update_preflight_log_delivery("passed", 1, status="queued", attempts=1)
+    await worker.drain()
+    assert case.store.get_preflight_log_delivery("passed")["status"] == "completed"
+    assert [call.args[1] for call in case.remote.delete_change_request_comment.await_args_list] == ["11", "12", "12"]
+    assert set(case.comments) == {"13", "14", "15", "16", "17", "user"}
+    assert not case.created and not case.artifacts
+    case.remote.set_commit_status.assert_awaited_once()
 
 
 @pytest.mark.parametrize("comments", [True, False])

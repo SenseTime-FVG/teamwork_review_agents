@@ -350,7 +350,12 @@ web:
 #       # max_output_bytes 控制最大持久化日志字节数。
 #       timeout_seconds: 1800
 #       max_output_bytes: 1000000
-#       # command 是参数数组，不经过 shell；按顺序执行，首个失败即停止。
+#       # command 是参数数组，不经过 shell。默认串行执行，首个失败即停止。
+#       # 准备步骤 prepare_steps 串行执行，命中依赖快照后跳过准备，仍执行正式检查。
+#       # 快照配置与示例见 docs/preflight-ci.md#依赖快照与通用提速
+#       # 开启 parallel_enabled 后，省略 depends_on 表示等待前面所有正式检查成功。
+#       # 显式设置 depends_on: [] 表示准备完成即可运行，非空列表只等待指定检查。
+#       # 并行配置与示例见 docs/preflight-ci.md#并行检查与前置步骤
 #       steps:
 #         - name: repository-ci
 #           command: [bash, ci/preflight.sh]

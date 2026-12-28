@@ -173,10 +173,10 @@ def _artifact_lease(store: StateStore, repository: RepositoryConfig, run: dict) 
     )
 
 
-async def clean_github_log_artifacts(
+async def clean_github_log_history(
     store: StateStore, repository: RepositoryConfig, run: dict, remote: BaseProvider,
 ) -> str:
-    """仅在新失败报告已发布或 CI 已通过后，按登记的精确链接清理本 PR 的旧卷。"""
+    """新报告入口生效或 CI 通过后，在同一 PR 租约内清理旧版日志评论和分卷。"""
 
     async with _artifact_lease(store, repository, run) as lease:
         if not await asyncio.to_thread(_is_current, store, repository, run):
@@ -185,6 +185,19 @@ async def clean_github_log_artifacts(
             upload = await asyncio.to_thread(store.get_preflight_log_upload, run["run_id"])
             if not upload or upload["status"] != "completed" or not github_log_details(upload):
                 return "obsolete"
+        # 旧评论可以跨运行、跨尝试。逐条确认删除后再撤销登记，重试时从余下的评论继续。
+        records = await asyncio.to_thread(store.list_preflight_log_comments, run["run_id"])
+        for record in records:
+            if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
+                return "obsolete"
+            await remote.delete_change_request_comment(
+                repository, str(record["remote_comment_id"]), number=run["number"],
+            )
+            await asyncio.to_thread(
+                store.delete_managed_comment, repository_id=repository.id, number=run["number"],
+                namespace="preflight-log", slot=record["slot"], source_generation=record["source_generation"],
+                remote_comment_id=record["remote_comment_id"],
+            )
         artifacts = await asyncio.to_thread(store.obsolete_preflight_artifacts, run, ARTIFACT_LAYOUT)
         for artifact in artifacts:
             if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
@@ -260,19 +273,3 @@ async def ensure_github_log_report(
         except Exception as exc:
             await save("failed", error=redactor.text(str(exc) or type(exc).__name__))
             raise
-
-
-async def clean_legacy_log_comments(
-    store: StateStore, repository: RepositoryConfig, run: dict, remote: BaseProvider,
-) -> None:
-    """新入口发布成功后，仅回收同次执行原先创建的日志分段与目录。"""
-
-    records = await asyncio.to_thread(store.list_preflight_log_comments, run["run_id"], run["attempts"])
-    for record in records:
-        if not await asyncio.to_thread(_is_current, store, repository, run):
-            return
-        await remote.delete_change_request_comment(repository, str(record["remote_comment_id"]), number=run["number"])
-        await asyncio.to_thread(
-            store.delete_managed_comment, repository_id=repository.id, number=run["number"],
-            namespace="preflight-log", slot=record["slot"], source_generation=record["source_generation"],
-        )
