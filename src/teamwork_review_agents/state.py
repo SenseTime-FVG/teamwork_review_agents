@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -681,6 +682,7 @@ class StateStore:
             if cancel_source_added:
                 self._recover_legacy_shutdown_cancellations(connection)
             run_retention.initialize_run_retention(connection)
+            self._ensure_column(connection, "preflight_receipts", "remote_status_target", "TEXT")
             self._migrate_managed_comment_state(connection)
 
     @staticmethod
@@ -2273,8 +2275,8 @@ class StateStore:
                 (run_id, ci_attempt, part, digest, url),
             )
 
-    def has_preflight_artifacts(self, repository_id: str, number: int, layout_key: str) -> bool:
-        """成功时按需入队。正在发送首卷的上传也要等它结束后再检查。"""
+    def needs_github_log_cleanup(self, repository_id: str, number: int, layout_key: str) -> bool:
+        """成功时检查历史分卷、在途上传和仅剩旧版日志评论的 PR。"""
 
         with self.connect() as connection:
             return connection.execute(
@@ -2284,7 +2286,11 @@ class StateStore:
                 AND (u.status='uploading' OR EXISTS (
                     SELECT 1 FROM preflight_log_artifacts AS a
                     WHERE a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
-                )) LIMIT 1""", (repository_id, number, layout_key),
+                ))
+                UNION ALL
+                SELECT 1 FROM managed_comments
+                WHERE repository_id=? AND number=? AND namespace='preflight-log'
+                LIMIT 1""", (repository_id, number, layout_key, repository_id, number),
             ).fetchone() is not None
 
     def obsolete_preflight_artifacts(self, run: dict, layout_key: str) -> list[dict[str, Any]]:
@@ -2319,20 +2325,25 @@ class StateStore:
                     WHERE run_id=? AND ci_attempt=?""", (time.time(), artifact["run_id"], artifact["ci_attempt"]),
                 )
 
-    def list_preflight_log_comments(self, run_id: str, ci_attempt: int) -> list[dict[str, Any]]:
-        """只查当前执行尝试受管的日志评论，合并时不能删除其他评论。"""
+    def list_preflight_log_comments(self, run_id: str, ci_attempt: int | None = None) -> list[dict[str, Any]]:
+        """按当前运行确定仓库和 PR，旧续页与索引的原始运行可能已经过期。"""
 
-        prefix = f"{run_id}:{ci_attempt}:"
+        prefix = f"{run_id}:{ci_attempt}:" if ci_attempt is not None else ""
         with self.connect() as connection:
             rows = connection.execute(
                 """SELECT comment.* FROM managed_comments AS comment
                 JOIN preflight_runs AS run ON run.repository_id=comment.repository_id
                     AND run.number=comment.number
-                WHERE run.run_id=? AND comment.namespace='preflight-log'
-                    AND substr(comment.slot, 1, ?)=?""",
-                (run_id, len(prefix), prefix),
+                WHERE run.run_id=? AND run.trigger_source='event' AND comment.namespace='preflight-log'
+                    AND comment.source_generation<=run.source_generation
+                ORDER BY comment.source_generation, comment.slot""", (run_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        # 仅识别旧版发布器写入的两种槽位，不依据评论内容或标题猜测归属。
+        return [
+            dict(row) for row in rows
+            if row["slot"].startswith(prefix)
+            and re.fullmatch(r"[^:]+:[1-9][0-9]*:(?:index|part:[1-9][0-9]*)", row["slot"])
+        ]
 
     def iter_preflight_logs(self, run_id: str) -> Iterator[dict[str, Any]]:
         """按写入顺序流式导出准备过程和输出，不使用详情页分页上限。"""
@@ -2802,11 +2813,11 @@ class StateStore:
                 INSERT OR IGNORE INTO preflight_runs (
                     run_id, idempotency_key, event_id, repository_id, number, head_sha,
                     source_generation, config_revision, phase, status, failed_step, exit_code,
-                    started_at, finished_at, status_published, performance
+                    started_at, finished_at, status_published, remote_status_target, performance
                 )
                 SELECT run_id, idempotency_key, :event, repository_id, number, head_sha,
                        source_generation, config_revision, 'finished', status, failed_step, exit_code,
-                       started_at, finished_at, status_published, '{"history_expired":true}'
+                       started_at, finished_at, status_published, remote_status_target, '{"history_expired":true}'
                 FROM preflight_receipts
                 WHERE idempotency_key=:key AND repository_id=:repository AND number=:number AND head_sha=:head
                   AND EXISTS (SELECT 1 FROM event_inbox WHERE event_id=:event)
@@ -2817,6 +2828,8 @@ class StateStore:
                     "SELECT run_id FROM preflight_receipts WHERE idempotency_key=?", (key,),
                 ).fetchone()[0]
                 self._link_events_to_preflight(connection, (event.id,), run_id, reused=True, linked_at=time.time())
+                # 本次恢复后由运行行保存补发进度，下一次归档再按最新发布状态生成凭据。
+                connection.execute("DELETE FROM preflight_receipts WHERE idempotency_key=?", (key,))
         return self.load_preflight_result(key) if cursor.rowcount else None
 
     def load_preflight_result(self, idempotency_key: str) -> PreflightResult | None:
@@ -3237,8 +3250,9 @@ class StateStore:
         namespace: str,
         slot: str,
         source_generation: int,
+        remote_comment_id: str | None = None,
     ) -> None:
-        """删除指定源代次的本地托管评论映射。"""
+        """指定远端编号时，仅撤销该编号的登记，避免覆盖并发更新的映射。"""
 
         with self.connect() as connection:
             connection.execute(
@@ -3247,6 +3261,7 @@ class StateStore:
                 WHERE repository_id = ? AND number = ?
                   AND namespace = ? AND slot = ?
                   AND source_generation = ?
+                  AND (? IS NULL OR remote_comment_id = ?)
                 """,
                 (
                     repository_id,
@@ -3254,6 +3269,8 @@ class StateStore:
                     namespace,
                     slot,
                     source_generation,
+                    remote_comment_id,
+                    remote_comment_id,
                 ),
             )
 

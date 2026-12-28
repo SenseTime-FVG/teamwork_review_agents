@@ -30,7 +30,7 @@ from .environment import (
 )
 from .git_auth import GitCredentialContext
 from .github_ci_logs import (
-    ARTIFACT_LAYOUT, clean_github_log_artifacts, clean_legacy_log_comments,
+    ARTIFACT_LAYOUT, clean_github_log_history,
     ensure_github_log_report, github_log_details,
 )
 from .filesystem import temporary_directory
@@ -1249,9 +1249,9 @@ class PreflightExecutor:
         kind = self.config.providers[repository.provider].kind
         try:
             if kind == "github" and result.status not in {"failure", "timed_out", "error"}:
-                # 成功时只为遗留分卷排队，普通通过和取消不产生任何报告任务。
+                # 成功时只为遗留分卷或旧版日志评论排队，取消不触发清理。
                 if result.status != "success" or result.number is None or not await asyncio.to_thread(
-                    self.store.has_preflight_artifacts, repository.id, result.number, ARTIFACT_LAYOUT,
+                    self.store.needs_github_log_cleanup, repository.id, result.number, ARTIFACT_LAYOUT,
                 ):
                     return
             await asyncio.to_thread(
@@ -1284,7 +1284,7 @@ class PreflightExecutor:
             # 取消、手动运行和仍在重试的异常不触发发布或清理。
             return "obsolete"
         if github and run["status"] == "success" and not await asyncio.to_thread(
-            self.store.has_preflight_artifacts, repository.id, run["number"], ARTIFACT_LAYOUT,
+            self.store.needs_github_log_cleanup, repository.id, run["number"], ARTIFACT_LAYOUT,
         ):
             return "obsolete"
         result = PreflightResult.model_validate(run)
@@ -1296,10 +1296,10 @@ class PreflightExecutor:
                 if result.status == "success":
                     # 前台清理评论若曾失败，在此重试，评论清理完成后才能撤下日志。
                     await self._sync_failure_comment(repository, result)
-                    return await clean_github_log_artifacts(self.store, repository, run, remote)
+                    return await clean_github_log_history(self.store, repository, run, remote)
                 delivery = run["log_delivery"] or {}
                 if delivery.get("cleanup_only"):
-                    return await clean_github_log_artifacts(self.store, repository, run, remote)
+                    return await clean_github_log_history(self.store, repository, run, remote)
                 try:
                     url = await ensure_github_log_report(self.config, self.store, repository, run, remote)
                 except Exception:
@@ -1313,14 +1313,13 @@ class PreflightExecutor:
                 await self._sync_failure_comment(
                     repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
                 )
-                await clean_legacy_log_comments(self.store, repository, run, remote)
                 if not await self._link_log_status(repository, result, ci_attempt):
                     return "obsolete"
                 if delivery:
                     await asyncio.to_thread(
                         self.store.mark_preflight_cleanup_only, run_id, ci_attempt, delivery["revision"],
                     )
-                return await clean_github_log_artifacts(self.store, repository, run, remote)
+                return await clean_github_log_history(self.store, repository, run, remote)
             url = await ensure_gitlab_log_upload(self.config, self.store, repository, run_id, remote)
         if result.status in {"failure", "timed_out", "error"}:
             diagnosis = await asyncio.to_thread(self.store.get_preflight_diagnosis, run_id)
@@ -1505,16 +1504,19 @@ class PreflightExecutor:
                 self.store.mark_preflight_status_published,
                 result.run_id,
             )
-        await self._sync_failure_comment_safely(
-            repository,
-            result,
-            replace_existing=replace_existing_comment,
-        )
+        # 归档结果只补发平台状态，避免用已清空的输出重建评论或附件。
+        if not result.history_expired:
+            await self._sync_failure_comment_safely(
+                repository,
+                result,
+                replace_existing=replace_existing_comment,
+            )
         if status_error is not None:
             return result.model_copy(update={
                 "status": "error", "error": f"本地 CI 已完成，但提交状态回写失败：{status_error}",
             })
-        await self._queue_log_delivery(repository, result)
+        if not result.history_expired:
+            await self._queue_log_delivery(repository, result)
         return result.model_copy(update={"status_published": True})
 
     async def ensure_passed(
@@ -1549,6 +1551,27 @@ class PreflightExecutor:
                 await asyncio.sleep(1)
                 await check_head()
 
+        async def reuse_archive(result: PreflightResult) -> PreflightResult:
+            """复用已过期的本地结论，待发布的终态仍须写回原目标。"""
+
+            reused = result.model_copy(update={"reused": True, "source_generation": event.source_generation})
+            if superseded.is_set():
+                return reused.model_copy(update={"status": "superseded"})
+            if result.status_published:
+                return reused
+            # 关闭自动取消时幂等键不区分代次，强推回原 SHA 也不能补写旧流水线。
+            generation = await asyncio.to_thread(self.store.source_generation, repository.id, event.number)
+            if result.source_generation != event.source_generation or generation not in (None, event.source_generation):
+                return reused.model_copy(update={"status": "superseded"})
+            if provider_config.kind == "gitlab" and result.remote_status_target is None:
+                # 旧版凭据无法还原原流水线。GitHub 的回写位置由仓库、SHA 和状态名称唯一确定。
+                return reused.model_copy(update={
+                    "status": "error", "error": "旧版 CI 归档缺少原 GitLab 状态回写目标，无法安全补发终态",
+                })
+            return await self._publish_terminal_result(
+                repository, reused, ref=snapshot.source_branch, source_project=snapshot.source_project,
+            )
+
         await check_head()
         cached = await asyncio.to_thread(_load_reusable_preflight, self.config, self.store, event, key)
         if cached is not None and cached.status != "error":
@@ -1556,6 +1579,8 @@ class PreflightExecutor:
             await asyncio.to_thread(
                 self.store.link_events_to_preflight, linked_event_ids, cached.run_id, reused=True,
             )
+            if cached.history_expired:
+                return await reuse_archive(cached)
             cached = cached.model_copy(
                 update={"source_generation": event.source_generation}
             )
@@ -1567,7 +1592,7 @@ class PreflightExecutor:
                         self.store.park_preflight_for_disk, cached.run_id, cached.disk_wait,
                     )
                 return cached.model_copy(update={"reused": True})
-            if cached.status == "superseded" or cached.history_expired:
+            if cached.status == "superseded":
                 return cached.model_copy(update={"reused": True})
             if cached.status_published:
                 await self._sync_failure_comment_safely(
@@ -1607,6 +1632,8 @@ class PreflightExecutor:
                 await asyncio.to_thread(
                     self.store.link_events_to_preflight, linked_event_ids, current.run_id, reused=True,
                 )
+                if current.history_expired:
+                    return await reuse_archive(current)
                 return current.model_copy(
                     update={
                         "reused": True,

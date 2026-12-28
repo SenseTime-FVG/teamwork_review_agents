@@ -19,12 +19,13 @@ def initialize_run_retention(db: sqlite3.Connection) -> None:
                   ON agent_runs(finished_at, run_id) WHERE events IS NOT NULL""")
     db.execute("""CREATE INDEX IF NOT EXISTS idx_ci_output
                   ON preflight_runs(finished_at, run_id) WHERE output != ''""")
-    # 仅保留原幂等键和判断门禁所需的标量。无输出、步骤、错误正文或远端凭据。
+    # 仅待补发的终态保留固定回写位置。归档不含输出、步骤、错误正文或平台令牌。
     db.execute("""CREATE TABLE IF NOT EXISTS preflight_receipts (
         idempotency_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, repository_id TEXT NOT NULL,
         number INTEGER NOT NULL, head_sha TEXT NOT NULL, source_generation INTEGER NOT NULL,
         status TEXT NOT NULL, failed_step TEXT, exit_code INTEGER, config_revision TEXT NOT NULL,
-        started_at REAL NOT NULL, finished_at REAL NOT NULL, status_published INTEGER NOT NULL
+        started_at REAL NOT NULL, finished_at REAL NOT NULL, status_published INTEGER NOT NULL,
+        remote_status_target TEXT
     )""")
     # 临时检出的归属判断不应依赖尚未过期的运行详情。
     db.execute("""CREATE TABLE IF NOT EXISTS preflight_checkout_history (
@@ -77,9 +78,13 @@ def _delete_ci(db: sqlite3.Connection, key: str) -> None:
     """回收详情，保留已验证的门禁结果及工作区回收所需的提交依据。"""
 
     db.execute("""
-        INSERT OR REPLACE INTO preflight_receipts
+        INSERT OR REPLACE INTO preflight_receipts (
+            idempotency_key, run_id, repository_id, number, head_sha, source_generation, status,
+            failed_step, exit_code, config_revision, started_at, finished_at, status_published, remote_status_target
+        )
         SELECT idempotency_key, run_id, repository_id, number, head_sha, source_generation, status,
-               failed_step, exit_code, config_revision, started_at, finished_at, status_published
+               failed_step, exit_code, config_revision, started_at, finished_at, status_published,
+               CASE WHEN status_published=0 THEN remote_status_target END
         FROM preflight_runs WHERE run_id=? AND trigger_source='event' AND number IS NOT NULL
              AND status IN ('success','failure','timed_out')
     """, (key,))

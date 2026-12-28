@@ -236,8 +236,9 @@ async def test_commit_status_details_link_is_kept_in_every_lifecycle_state(kind,
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
+@pytest.mark.parametrize("archive", [False, True])
 async def test_preflight_persists_mr_binding_and_retries_terminal_delivery_after_restart(
-    tmp_path, monkeypatch, snapshot_factory, exit_code,
+    tmp_path, monkeypatch, snapshot_factory, exit_code, archive,
 ):
     """真实命令只执行一次，终态补发跨执行器重建仍使用原 MR 流水线。"""
 
@@ -292,20 +293,40 @@ async def test_preflight_persists_mr_binding_and_retries_terminal_delivery_after
     monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", worktree)
     store = StateStore(config.database.path)
     store.initialize()
+    store.save_snapshot_and_events(event.current_snapshot, [event])
     first = await PreflightExecutor(config, store).ensure_passed(event)
     assert first.status == "error" and "回写失败" in first.error
     saved = store.load_preflight_result(preflight_idempotency_key(config, event))
     assert saved.status == ("success" if exit_code == 0 else "failure")
     assert saved.remote_status_target.pipeline_id == 71 and not saved.status_published
+    if archive:
+        # 终态补发耗尽本轮重试，最后一个关联事件被清理。下一轮仍对应同一提交。
+        with store.connect() as db:
+            db.execute("UPDATE event_inbox SET status='failed', attempts=3, updated_at=1")
+        assert store.prune_events(older_than=10, unmatched_older_than=10, max_events=10, max_attempts=3) == 1
+        assert store.prune_run_history(
+            ci_cutoff=10, agent_cutoff=10, ci_limit=10, agent_limit=10, max_attempts=3,
+        ) == (1, 0)
+        assert store.get_preflight_run(saved.run_id) is None
+        event = event.model_copy(update={"id": "next-event", "batch_id": "next-batch"})
+        assert store.enqueue_events([event]) == 1
     restarted_store = StateStore(config.database.path)
     restarted_store.initialize()
     second = await PreflightExecutor(config, restarted_store).ensure_passed(event)
     assert second.reused and second.status == saved.status and second.status_published
+    assert second.history_expired == archive
+    assert second.remote_status_target == saved.remote_status_target
     assert marker.read_text() == "run\n"
     assert len(reads) == 1
     assert [payload["state"] for payload in posts] == ["pending", "running", terminal_state, terminal_state]
     assert not uploads
     assert {payload["target_url"] for payload in posts} == {""}
+    if archive:
+        # 已过期的输出不能生成空附件，再次复用也不能重复回写。
+        assert not restarted_store.pending_preflight_log_deliveries()
+        third = await PreflightExecutor(config, restarted_store).ensure_passed(event)
+        assert third.status_published and third.reused and third.history_expired and len(posts) == 4
+        return
     # 独立消费者在终态回写之后上传，并保持原来的流水线与终态。
     from teamwork_review_agents.preflight_log_worker import PreflightLogWorker
 

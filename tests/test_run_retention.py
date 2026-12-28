@@ -1,12 +1,15 @@
 """运行按最后引用清理，独立任务按结束时间和数量清理。"""
 
 import sqlite3
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
 from teamwork_review_agents.config import WebConfig
 from teamwork_review_agents.events import detect_events
+from teamwork_review_agents.models import CommitStatusTarget
+from teamwork_review_agents.preflight import PreflightExecutor, preflight_idempotency_key
 from teamwork_review_agents.state import StateStore
 
 
@@ -102,6 +105,66 @@ def test_last_reference_and_cached_conclusion(store, snapshot_factory):
     cached = store.restore_preflight_result("ci", third)
     assert cached.status == "failure" and cached.history_expired and not cached.output
     assert prune(store) == (0, 0)
+
+
+@pytest.mark.parametrize("status", ["success", "failure", "timed_out"])
+async def test_archived_status_retry_keeps_target_until_published(
+    store, configured_app_factory, snapshot_factory, status,
+):
+    """连续清理和补发失败都不丢失固定目标，发布成功后仅保留门禁结论。"""
+
+    config = configured_app_factory()
+    snap = snapshot_factory(provider="github-main", number=1, head_sha="head")
+    event = detect_events(None, snap, emit_initial=True)[0]
+    key = preflight_idempotency_key(config, event)
+    target = CommitStatusTarget(project="owner/demo", sha=snap.head_sha, ref=snap.source_branch)
+    with store.connect() as db:
+        ci(db, key, event="expired", status=status)
+    store.set_preflight_status_target(key, target)
+    executor = PreflightExecutor(config, store)
+    executor._set_remote_status = AsyncMock(side_effect=[OSError("模拟断网"), target])
+    executor._sync_failure_comment_safely = AsyncMock()
+    executor._queue_log_delivery = AsyncMock()
+    for index in range(3):
+        assert prune(store) == (1, 0)
+        followup = event.model_copy(update={"id": f"next-{index}"})
+        store.save_snapshot_and_events(snap, [followup])
+        result = await executor.ensure_passed(followup)
+        assert result.history_expired and result.reused and result.run_id == key
+        assert result.status == ("error" if index == 0 else status)
+        assert result.status_published == (index > 0)
+        assert result.remote_status_target == (target if index < 2 else None)
+        with store.connect() as db:
+            db.execute("UPDATE event_inbox SET status='completed', updated_at=1")
+        assert store.prune_events(older_than=10, unmatched_older_than=10, max_events=10, max_attempts=3) == 1
+    assert executor._set_remote_status.await_count == 2
+    for request in executor._set_remote_status.await_args_list:
+        assert request.kwargs["target"] == target
+        assert request.kwargs["state"] == ("success" if status == "success" else "failure")
+    executor._sync_failure_comment_safely.assert_not_awaited()
+    executor._queue_log_delivery.assert_not_awaited()
+
+
+async def test_old_gitlab_receipt_never_guesses_pipeline(store, configured_app_factory, snapshot_factory):
+    """升级前未保存流水线位置的待补发记录不能返回成功，也不能重新选择流水线。"""
+
+    config = configured_app_factory()
+    config.repositories[0].provider = "gitlab-main"
+    snap = snapshot_factory(number=1, head_sha="head")
+    event = detect_events(None, snap, emit_initial=True)[0]
+    key = preflight_idempotency_key(config, event)
+    with store.connect() as db:
+        ci(db, key, event="expired")
+    assert prune(store) == (1, 0)
+    with store.connect() as db:
+        db.execute("ALTER TABLE preflight_receipts DROP COLUMN remote_status_target")
+    store.initialize()
+    store.save_snapshot_and_events(snap, [event])
+    executor = PreflightExecutor(config, store)
+    executor._set_remote_status = AsyncMock()
+    result = await executor.ensure_passed(event)
+    assert result.reused and result.status == "error" and "缺少原 GitLab" in result.error
+    executor._set_remote_status.assert_not_awaited()
 
 
 def test_independent_limits_and_expiry(store):
