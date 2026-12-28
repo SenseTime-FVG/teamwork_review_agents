@@ -11,6 +11,7 @@ from typing import Any
 
 from .config import AppConfig, RepositoryConfig
 from .config_manager import ConfigManager
+from .disk_space import is_disk_full_error
 from .environment import resolve_provider_token, resolve_repository_process_environment
 from .filesystem import temporary_directory
 from .git_auth import GitCredentialContext
@@ -82,6 +83,7 @@ class ManualPreflightManager:
         if not repository.preflight.enabled or not repository.preflight.steps:
             raise ValueError("仓库未启用 Preflight 或没有配置 CI 步骤")
         async with self._lock:
+            await asyncio.to_thread(self.config_manager.store.recover_deferred_preflights)
             active = await asyncio.to_thread(
                 self.config_manager.store.list_preflight_runs,
                 None,
@@ -91,7 +93,7 @@ class ManualPreflightManager:
             if any(run.get("trigger_source") == "manual" for run in active):
                 raise ValueError("该仓库已有手动 CI 正在运行")
             run_id = str(uuid.uuid4())
-            await asyncio.to_thread(
+            started_at = await asyncio.to_thread(
                 self.config_manager.store.create_manual_preflight_run,
                 run_id=run_id,
                 repository_id=repository_id,
@@ -100,7 +102,7 @@ class ManualPreflightManager:
             cancel_event = asyncio.Event()
             self._cancel_events[run_id] = cancel_event
             task = asyncio.create_task(
-                self._run(run_id, config, repository, cancel_event),
+                self._run(run_id, config, repository, cancel_event, started_at),
                 name=f"manual-preflight-{repository_id}-{run_id}",
             )
             self._tasks[run_id] = task
@@ -121,13 +123,17 @@ class ManualPreflightManager:
     async def cancel(self, run_id: str) -> bool:
         """请求取消一条仍在运行的手动 CI。"""
 
-        accepted = await asyncio.to_thread(
-            self.config_manager.store.request_cancel_preflight,
-            run_id,
-        )
+        event = self._cancel_events.get(run_id)
+        try:
+            accepted = await asyncio.to_thread(self.config_manager.store.request_cancel_preflight, run_id)
+        except Exception as exc:
+            # 满盘无法写入取消标记时，仍可停止本实例持有的任务。
+            if event is None or not is_disk_full_error(exc):
+                raise
+            event.set()
+            return True
         if not accepted:
             return False
-        event = self._cancel_events.get(run_id)
         if event is not None:
             event.set()
         await self._append_log(
@@ -143,6 +149,7 @@ class ManualPreflightManager:
         config: AppConfig,
         repository: RepositoryConfig,
         cancel_event: asyncio.Event,
+        started_at: float,
     ) -> None:
         """取得仓库锁，准备默认分支 worktree，并不限时执行配置步骤。"""
 
@@ -343,35 +350,38 @@ class ManualPreflightManager:
             # 手动预热与自动 CI 共用全局名额，同样先结算、再尝试追加日志。
             result = await settle_preflight_run(
                 store, result, performance, config=config, repository=repository,
+                started_at=started_at, stop=cancel_event,
             )
-            with suppress(Exception):
-                if result.status == "error" and result.error:
+            if result is not None:
+                with suppress(Exception):
+                    if result.status == "error" and result.error:
+                        await self._append_log(
+                            run_id, f"手动 CI 基础设施错误：{result.error}\n", stream="stderr", event_type="error",
+                        )
                     await self._append_log(
-                        run_id, f"手动 CI 基础设施错误：{result.error}\n", stream="stderr", event_type="error",
+                        run_id,
+                        {
+                            "status": result.status,
+                            "failed_step": result.failed_step,
+                            "exit_code": result.exit_code,
+                            "error": result.error,
+                        },
+                        event_type="completed",
                     )
-                await self._append_log(
-                    run_id,
-                    {
-                        "status": result.status,
-                        "failed_step": result.failed_step,
-                        "exit_code": result.exit_code,
-                        "error": result.error,
-                    },
-                    event_type="completed",
-                )
 
     async def close(self) -> None:
         """服务退出时取消并等待全部手动 CI 后台任务完成。"""
 
         tasks = list(self._tasks.items())
+        # 先唤醒所有本地任务，避免某一次停止标记落库失败拖住其他任务。
+        for event in self._cancel_events.values():
+            event.set()
         for run_id, _ in tasks:
-            event = self._cancel_events.get(run_id)
-            if event is not None:
-                event.set()
-            await asyncio.to_thread(
-                self.config_manager.store.request_cancel_preflight,
-                run_id,
-            )
+            try:
+                await asyncio.to_thread(self.config_manager.store.request_cancel_preflight, run_id)
+            except Exception as exc:
+                if not is_disk_full_error(exc):
+                    raise
         if tasks:
             await asyncio.gather(
                 *(task for _, task in tasks),

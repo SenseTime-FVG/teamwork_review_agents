@@ -260,6 +260,7 @@ class Orchestrator:
         """停止创建新 Agent，并持久化取消当前服务的全部活动运行。"""
 
         self._shutdown_requested = True
+        self.preflight.shutdown.set()
         self.executor.begin_shutdown()
         run_ids = await asyncio.to_thread(self.store.request_cancel_active_runs)
         for run_id in run_ids:
@@ -1223,7 +1224,7 @@ class Orchestrator:
                 if event.id in settled_unmatched_event_ids:
                     continue
                 if event.id in disk_wait_event_ids:
-                    # CI 执行器已原子挂起事件，不能再覆盖为成功或普通失败。
+                    # CI 执行器已挂起事件或登记待补交，不能再覆盖为成功或普通失败。
                     continue
                 if event.id in deferred_event_ids and event.id not in administrator_cancelled_event_ids:
                     await asyncio.to_thread(
@@ -1301,6 +1302,8 @@ class Orchestrator:
         if time.monotonic() < self._next_disk_check:
             return
         self._next_disk_check = time.monotonic() + 1
+        # 同一实例恢复可写后接管已退出的 CI，无须等到下次服务启动。
+        await asyncio.to_thread(self.store.recover_deferred_preflights)
         repositories = self.config.repository_map()
         if not self._disk_errors_migrated:
             candidates = await asyncio.to_thread(self.store.legacy_disk_error_candidates)
