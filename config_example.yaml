@@ -347,7 +347,7 @@ web:
 #       # 应同时将此名称配置为 GitHub Ruleset 的 required status check。
 #       status_context: teamwork/local-ci
 #       # 准备、缓存和正式检查共享执行超时。仅等待全局名额时暂停，有命令执行时继续计时。
-#       # max_output_bytes 控制最大持久化日志字节数。
+#       # max_output_bytes 只限制运行结果保留的尾部输出字节数。完整日志另按块保存，不受此值限制。
 #       timeout_seconds: 1800
 #       max_output_bytes: 1000000
 #       # command 是参数数组，不经过 shell。默认串行执行，首个失败即停止。

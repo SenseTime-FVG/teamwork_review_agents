@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 from .config import AppConfig
-from .environment import SecretRedactor
+from .environment import SecretRedactor, StreamingRedactor
 from .models import InvocationContext
 from .process_control import hidden_process_options
 from .state import StateStore
@@ -106,9 +106,53 @@ def _matching_lines(
 
 
 _ERROR_LINE = re.compile(
-    r"Traceback \(most recent call last\)|\b\w*(?:Error|Exception):|^\s*(?:FAILED\s|FAIL\s|E\s{2,}|panic:|error\[|fatal:|--- FAIL:)",
+    r"Traceback \(most recent call last\)|\b\w*(?:Error|Exception):|"
+    r"^(?:\[[^\]\n]+\] )?\s*(?:FAILED\s|FAIL\s|E\s{2,}|panic:|error\[|fatal:|--- FAIL:)",
     re.IGNORECASE,
 )
+
+# 预算只用于自动摘要。按需读取完整日志的 read_ci_log 继续使用原始行和原有页码。
+_EXCERPT_LINE_CHARS = 4096
+_EXCERPT_SCAN_CHARS = 4 * 1024 * 1024
+
+
+def _excerpt_lines(
+    chunks: Iterable[str], redactor: SecretRedactor, notices: list[dict[str, Any]],
+) -> Iterable[str]:
+    """切片前先限制长度，超长行仅累积前缀，跳过余下片段时仍按真实换行计数。"""
+
+    remaining = _EXCERPT_SCAN_CHARS
+    line_number = 1
+    prefix = ""
+    clipped = False
+    for chunk in chunks:
+        end = min(len(chunk), remaining)
+        remaining -= end
+        start = 0
+        while start < end:
+            newline = chunk.find("\n", start, end)
+            stop = end if newline < 0 else newline
+            keep = min(stop - start, _EXCERPT_LINE_CHARS - len(prefix))
+            if keep:
+                prefix += chunk[start:start + keep]
+            if start + keep < stop:
+                clipped = True
+                if not notices:
+                    notices.append({"line": line_number, "truncated": True, "text": "从此行起有超长行，摘要仅检查行首。"})
+            if newline < 0:
+                break
+            # 截断点可能落在凭据中间，不能提前输出尚未确认安全的尾部。
+            yield StreamingRedactor(redactor).feed(prefix) if clipped else prefix
+            prefix, clipped = "", False
+            line_number += 1
+            start = newline + 1
+        if not remaining:
+            if prefix:
+                yield StreamingRedactor(redactor).feed(prefix)
+            notices.append({"line": line_number, "truncated": True, "text": "摘要已达扫描上限，后续内容请用 read_ci_log 查询。"})
+            return
+    if prefix:
+        yield StreamingRedactor(redactor).feed(prefix) if clipped else prefix
 
 
 def failure_excerpt(store: StateStore, run_id: str, redactor: SecretRedactor) -> list[dict[str, Any]]:
@@ -116,15 +160,17 @@ def failure_excerpt(store: StateStore, run_id: str, redactor: SecretRedactor) ->
 
     first: list[dict[str, Any]] = []
     last: deque[dict[str, Any]] = deque(maxlen=10)
+    notices: list[dict[str, Any]] = []
     chunks = store.iter_preflight_output(run_id)
     try:
-        for index, line in _matching_lines(_lines(chunks), lambda text: bool(_ERROR_LINE.search(text)), 3):
+        lines = _excerpt_lines(chunks, redactor, notices)
+        for index, line in _matching_lines(lines, lambda text: bool(_ERROR_LINE.search(text)), 3):
             safe = redactor.text(line)
             item = {"line": index + 1, "text": safe[:240] + ("…" if len(safe) > 240 else "")}
             (first if len(first) < 10 else last).append(item)
     finally:
         chunks.close()
-    return [*first, *last]
+    return [*first, *last, *notices]
 
 
 def _page_options(arguments: dict[str, Any]) -> tuple[int, int, str]:
