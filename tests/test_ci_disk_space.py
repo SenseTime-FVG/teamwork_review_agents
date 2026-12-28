@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -14,7 +16,7 @@ import pytest
 from teamwork_review_agents import disk_space
 from teamwork_review_agents.models import PreflightResult
 from teamwork_review_agents.orchestrator import CycleSummary, Orchestrator
-from teamwork_review_agents.preflight import StepExecutionOutcome, preflight_idempotency_key
+from teamwork_review_agents.preflight import StepExecutionOutcome, execute_preflight_steps, preflight_idempotency_key
 from teamwork_review_agents.runtime import BackgroundRuntime
 
 from test_preflight_orchestration import FakeAgentExecutor, enqueue_discovered, preflight_config
@@ -160,6 +162,125 @@ async def test_duplicate_event_reuses_wait_without_consuming_attempts(disk_ci):
         assert detail["status"] == "waiting_for_space" and detail["attempts"] == 0
     assert control.checkouts == 1
     assert runner.store.list_preflight_runs()[0]["attempts"] == 0
+
+
+@pytest.mark.parametrize("fault", ["heading", "sqlite", "stream", "callback"])
+async def test_log_disk_full_releases_global_slot_after_storage_recovers(disk_ci, monkeypatch, tmp_path, fault):
+    """取得唯一名额后日志写满，错误日志也不可写。恢复后另一仓库无需重启即可获准。"""
+
+    runner, event, agents, control = disk_ci
+    control.error = False
+    runner.config.runtime.ci_step_concurrency_limit = 1
+    ci = runner.config.repositories[0].preflight
+    marker = tmp_path / "launched"
+    ci.steps[0].command = [
+        sys.executable, "-c", "from pathlib import Path; Path('launched').touch(); print('output')",
+    ]
+    monkeypatch.setattr("teamwork_review_agents.preflight.execute_preflight_steps", execute_preflight_steps)
+    store = runner.store
+    store.create_manual_preflight_run(run_id="next", repository_id="other", config_revision="other")
+    store.initialize_preflight_steps("next", [ci.steps[0].model_dump()])
+    original = store.append_preflight_log
+    finish = store.finish_preflight_run
+    blocked = []
+    attempts = []
+
+    def append(run_id, **kwargs):
+        """记录标题已获准，模拟底层日志表在标题或后续输出时写满。"""
+
+        if kwargs["event_type"] == "output" and (fault != "stream" or marker.exists()):
+            blocked.append(run_id)
+        if blocked:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original(run_id, **kwargs)
+
+    def settle(result, **kwargs):
+        """第一次事务也失败时，确保占用不会在执行结束前被其他仓库抢走。"""
+
+        attempts.append(result.status)
+        if fault == "sqlite" and len(attempts) == 1:
+            assert not store.update_preflight_step("next", 0, status="running", concurrency_limit=1)
+            raise sqlite3.OperationalError("database or disk is full")
+        return finish(result, **kwargs)
+
+    monkeypatch.setattr(store, "append_preflight_log", append)
+    monkeypatch.setattr(store, "finish_preflight_run", settle)
+    if fault == "callback":
+        # 即使整个日志回调失效，也不能让异常处理再次写日志时越过结算。
+        original_callback = runner.preflight._append_log
+
+        async def fail_callback(run_id, *args, **kwargs):
+            """从第一条步骤标题起持续拒绝所有日志。"""
+
+            if kwargs.get("event_type") == "output":
+                blocked.append(run_id)
+            if blocked:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            await original_callback(run_id, *args, **kwargs)
+
+        monkeypatch.setattr(runner.preflight, "_append_log", fail_callback)
+    await asyncio.wait_for(runner.process_events(CycleSummary()), timeout=10)
+    assert marker.exists() == (fault == "stream")
+    assert attempts == ["waiting_for_space"] * (2 if fault == "sqlite" else 1)
+    run = store.get_preflight_run(blocked[0])
+    detail = store.get_event_detail(event.id)
+    assert run["status"] == detail["status"] == "waiting_for_space"
+    assert run["attempts"] == detail["attempts"] == 0
+    assert run["steps"][0]["status"] in {"error", "success", "cancelled"}
+    assert run["steps"][0]["finished_at"] and not agents.calls
+    monkeypatch.setattr(store, "append_preflight_log", original)
+    assert store.update_preflight_step("next", 0, status="running", concurrency_limit=1)
+
+
+async def test_failed_result_commit_parks_and_cannot_overwrite_next_attempt(disk_ci, monkeypatch):
+    """命令成功后写入结果才遇到 SQLITE_FULL，旧结算不能覆盖复用同一尝试次数的新运行。"""
+
+    runner, event, agents, control = disk_ci
+    control.error = False
+    store = runner.store
+    finish = store.finish_preflight_run
+    calls = []
+
+    def fail_once(result, **kwargs):
+        """保留首次补偿的参数，用于模拟恢复后的迟到写入。"""
+
+        calls.append((result, kwargs))
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database or disk is full")
+        return finish(result, **kwargs)
+
+    monkeypatch.setattr(store, "finish_preflight_run", fail_once)
+    await asyncio.wait_for(runner.process_events(CycleSummary()), timeout=10)
+    assert [result.status for result, _ in calls] == ["success", "waiting_for_space"]
+    assert control.checkouts == 1 and not agents.calls
+    parked, kwargs = calls[-1]
+    store.release_disk_wait(parked.run_id)
+    reservation = store.begin_preflight_run(
+        proposed_run_id="unused", idempotency_key=preflight_idempotency_key(runner.config, event),
+        event_id=event.id, repository_id=event.repository_id, number=event.number,
+        head_sha=event.current_snapshot.head_sha, config_revision=runner.config.revision, max_attempts=1,
+    )
+    assert reservation.run_id == parked.run_id and reservation.attempts == 1
+    assert not finish(parked, **kwargs)
+    assert store.get_preflight_run(parked.run_id)["status"] == "running"
+
+
+def test_capacity_reclaims_only_steps_of_finished_parents(disk_ci):
+    """长时间无日志的活动任务仍占用名额，父运行已结束的残留记录可回收。"""
+
+    runner, *_ = disk_ci
+    store = runner.store
+    for name in ("active", "next"):
+        store.create_manual_preflight_run(run_id=name, repository_id=name, config_revision="test")
+        store.initialize_preflight_steps(name, [runner.config.repositories[0].preflight.steps[0].model_dump()])
+    assert store.update_preflight_step("active", 0, status="running", concurrency_limit=1)
+    with store.connect() as connection:
+        connection.execute("UPDATE preflight_step_runs SET started_at = 1 WHERE run_id = 'active'")
+    assert not store.update_preflight_step("next", 0, status="running", concurrency_limit=1)
+    with store.connect() as connection:
+        connection.execute("UPDATE preflight_runs SET status = 'error' WHERE run_id = 'active'")
+    assert store.update_preflight_step("next", 0, status="running", concurrency_limit=1)
+    assert store.get_preflight_run("active")["steps"][0]["status"] == "error"
 
 
 async def test_wait_log_write_failure_does_not_erase_persisted_wait(disk_ci, monkeypatch):

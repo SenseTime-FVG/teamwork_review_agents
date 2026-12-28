@@ -11,6 +11,7 @@ import re
 import tarfile
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
@@ -862,6 +863,44 @@ async def run_ci_pipeline(
     return replace(checked, output=_append_bounded_output(output, checked.output.encode(), ci.max_output_bytes))
 
 
+async def settle_preflight_run(
+    store: StateStore, result: PreflightResult, performance: dict[str, Any], *,
+    config: AppConfig, repository: RepositoryConfig, started_at: float | None = None,
+) -> PreflightResult:
+    """命令和工作区清理结束后结算。磁盘写满时仅重试状态事务，不重跑命令。"""
+
+    delay = 0.25
+    while True:
+        try:
+            saved = await asyncio.to_thread(
+                store.finish_preflight_run, result, performance=performance, expected_started_at=started_at,
+            )
+            if saved is False:
+                # 其他恢复流程已接管该记录，不再写日志或发布此尝试的远端结果。
+                raise RuntimeError("CI 运行已结束或已由新的尝试接管")
+            return result
+        except Exception as exc:
+            if not is_disk_full_error(exc):
+                raise
+            if performance:
+                LOGGER.warning("CI %s 结算时磁盘写满，将重试精简的状态事务", result.run_id)
+            # 大段输出可能正是写满数据库的原因。只保留恢复所需信息，手动预热不自动重跑。
+            performance = {}
+            if result.status not in {"waiting_for_space", "superseded", "cancelled"}:
+                wait = None
+                if result.number is not None:
+                    wait = await asyncio.to_thread(probe_disk_space, preflight_disk_paths(config, repository))
+                result = result.model_copy(update={
+                    "status": "waiting_for_space" if wait else "error",
+                    "disk_wait": wait.model_dump() if wait else None,
+                    "error": "磁盘空间不足，无法保存完整的 CI 结果", "github_report_only": False,
+                })
+            result = result.model_copy(update={"output": ""})
+        # 这里只等待数据库恢复可写。空间阈值及重新调度仍由持久化的磁盘等待流程处理。
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 5.0)
+
+
 def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> str:
     """仅计算影响检出、测试执行及结果回写位置的配置指纹。"""
 
@@ -1193,8 +1232,10 @@ class PreflightExecutor:
                 event_type=event_type,
                 payload=payload,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            # 步骤输出写满是明确的主机故障。其余日志异常不改变命令结论。
+            if event_type == "output" and is_disk_full_error(exc):
+                raise
 
     async def _set_remote_status(
         self,
@@ -1709,6 +1750,7 @@ class PreflightExecutor:
         remote_status_target: CommitStatusTarget | None = None
         remote_status_started = False
         disk_full_output = False
+        disk_write_error: str | None = None
         output_tail = ""
         started = time.monotonic()
         performance: dict[str, Any] = {"queue_only_seconds": 0.0}
@@ -1757,16 +1799,21 @@ class PreflightExecutor:
             async def record_output(chunk: str) -> None:
                 """持续保存合并后的 stdout / stderr 输出。"""
 
-                nonlocal disk_full_output, output_tail
+                nonlocal disk_full_output, output_tail, disk_write_error
                 # 跨输出块识别空间错误，不依赖可能已截断的末尾日志。
                 output_tail = (output_tail + chunk)[-131072:]
                 disk_full_output = disk_full_output or is_disk_full_error(output_tail)
-                await self._append_log(
-                    reservation.run_id,
-                    chunk,
-                    stream="stdout",
-                    event_type="output",
-                )
+                if disk_write_error:
+                    return
+                try:
+                    await self._append_log(
+                        reservation.run_id, chunk, stream="stdout", event_type="output",
+                    )
+                except Exception as exc:
+                    # 标题失败时直接阻止启动。子进程输出读取器会隔离回调异常，由取消检查负责收尾。
+                    if is_disk_full_error(exc):
+                        disk_write_error = f"CI 日志写入失败：{exc}"
+                    raise
 
             def record_git_progress(git_event: GitProgressEvent) -> None:
                 """从 Git 工作线程写入脱敏阶段，不保存认证和命令输出。"""
@@ -1884,7 +1931,7 @@ class PreflightExecutor:
                         ),
                         secrets=(*repository_process_environment.secret_values, git_credentials.token),
                         scope=(event.number, snapshot.source_project),
-                        cancel_check=superseded.is_set if watch_head else None,
+                        cancel_check=lambda: bool(disk_write_error) or superseded.is_set(),
                         cwd=checkout,
                         environment=build_preflight_environment(
                             home=home,
@@ -1922,12 +1969,6 @@ class PreflightExecutor:
                 status="cancelled", error="用户取消了等待依赖缓存的 Preflight",
             )
         except WorkspaceSnapshotSuperseded as exc:
-            await self._append_log(
-                reservation.run_id,
-                str(exc),
-                stream="system",
-                event_type="superseded",
-            )
             result = PreflightResult(
                 run_id=reservation.run_id,
                 repository_id=repository.id,
@@ -1938,12 +1979,8 @@ class PreflightExecutor:
                 error=str(exc),
             )
         except Exception as exc:
-            await self._append_log(
-                reservation.run_id,
-                f"Preflight 基础设施错误：{exc}\n",
-                stream="stderr",
-                event_type="error",
-            )
+            if is_disk_full_error(exc):
+                disk_write_error = disk_write_error or str(exc)
             result = PreflightResult(
                 run_id=reservation.run_id,
                 repository_id=repository.id,
@@ -1959,13 +1996,21 @@ class PreflightExecutor:
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
 
-        await check_head()
+        # 最后一次代次查询也可能遇到存储故障，仍须结算已占用的名额。
+        try:
+            await check_head()
+        except Exception as exc:
+            if is_disk_full_error(exc):
+                disk_write_error = disk_write_error or str(exc)
+            result = result.model_copy(update={"status": "error", "error": str(exc)})
+        if disk_write_error and result.status != "superseded":
+            result = result.model_copy(update={"status": "error", "error": disk_write_error})
         if superseded.is_set() and result.status != "superseded":
             result = result.model_copy(update={
                 "status": "superseded", "error": "已有新提交，旧版 CI 已停止",
             })
         result = result.model_copy(update={"remote_status_target": remote_status_target})
-        explicit_disk_error = is_disk_full_error(result.error or "")
+        explicit_disk_error = bool(disk_write_error) or is_disk_full_error(result.error or "")
         if result.status in {"error", "failure"} and (
             explicit_disk_error or disk_full_output or is_disk_full_error(result.output)
         ):
@@ -1984,8 +2029,19 @@ class PreflightExecutor:
                 and remote_status_started and remote_status_target is None
                 and reservation.attempts > self.config.runtime.event_retry_count):
             result = result.model_copy(update={"github_report_only": True})
-        await asyncio.to_thread(self.store.finish_preflight_run, result, performance=performance)
-        try:
+        result = await settle_preflight_run(
+            self.store, result, performance, config=self.config, repository=repository,
+            started_at=reservation.started_at,
+        )
+        # 先结算再追加说明。日志持续不可用时，也不能覆盖已落库的结果或阻断等待流程。
+        with suppress(Exception):
+            if result.status == "superseded":
+                await self._append_log(result.run_id, result.error or "", event_type="superseded")
+            elif result.status in {"error", "waiting_for_space"} and result.error:
+                await self._append_log(
+                    result.run_id, f"Preflight 基础设施错误：{result.error}\n", stream="stderr", event_type="error",
+                )
+        with suppress(Exception):
             await self._append_log(
                 reservation.run_id,
                 {
@@ -1996,11 +2052,6 @@ class PreflightExecutor:
                 },
                 event_type="disk_wait" if result.status == "waiting_for_space" else "completed",
             )
-        except Exception:
-            if result.status != "waiting_for_space":
-                raise
-            # 空间不足可能连追加日志也失败，不能覆盖已持久化的等待状态。
-            LOGGER.exception("CI %s 已挂起，但写入磁盘等待日志失败", result.run_id)
         if result.status == "waiting_for_space":
             # 已发布的运行状态改为等待；通知失败不能使资源等待消耗普通重试。
             if remote_status_started:

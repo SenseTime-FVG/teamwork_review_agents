@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -51,9 +52,12 @@ def is_disk_full_error(error: BaseException | str) -> bool:
         error.errno == errno.ENOSPC or getattr(error, "winerror", None) in {39, 112}
     ):
         return True
+    # SQLite 写入日志和提交事务都可能只报告 SQLITE_FULL，不带系统 errno。
+    if isinstance(error, sqlite3.Error) and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+        return True
     message = str(error).lower()
     return bool(re.search(r"\benospc\b", message)) or any(marker in message for marker in (
-        "no space left on device", "[errno 28]",
+        "no space left on device", "[errno 28]", "database or disk is full",
         "there is not enough space on the disk", "磁盘空间不足",
     ))
 
