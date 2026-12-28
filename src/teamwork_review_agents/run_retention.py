@@ -80,11 +80,12 @@ def _delete_ci(db: sqlite3.Connection, key: str) -> None:
     db.execute("""
         INSERT OR REPLACE INTO preflight_receipts (
             idempotency_key, run_id, repository_id, number, head_sha, source_generation, status,
-            failed_step, exit_code, config_revision, started_at, finished_at, status_published, remote_status_target
+            failed_step, exit_code, config_revision, started_at, finished_at, status_published,
+            remote_status_target, github_terminal_key
         )
         SELECT idempotency_key, run_id, repository_id, number, head_sha, source_generation, status,
                failed_step, exit_code, config_revision, started_at, finished_at, status_published,
-               CASE WHEN status_published=0 THEN remote_status_target END
+               CASE WHEN status_published=0 THEN remote_status_target END, github_terminal_key
         FROM preflight_runs WHERE run_id=? AND trigger_source='event' AND number IS NOT NULL
              AND status IN ('success','failure','timed_out')
     """, (key,))

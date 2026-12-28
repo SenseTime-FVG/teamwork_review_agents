@@ -11,9 +11,11 @@ from teamwork_review_agents.config import PreflightConfig, parse_config_data
 from teamwork_review_agents.environment import SecretRedactor, resolve_repository_process_environment
 from teamwork_review_agents.events import detect_events
 from teamwork_review_agents.preflight import (
-    PreflightExecutor, _read_bounded_stream, build_preflight_environment, preflight_idempotency_key, run_ci_pipeline,
+    PreflightExecutor, StepExecutionOutcome, _read_bounded_stream, build_preflight_environment,
+    preflight_idempotency_key, run_ci_pipeline,
 )
 from teamwork_review_agents.preflight_cache import repository_cache_root
+from teamwork_review_agents.providers.github import GitHubProvider
 from teamwork_review_agents.state import StateStore
 
 
@@ -205,7 +207,10 @@ async def test_only_source_head_stops_automatic_ci(tmp_path, monkeypatch, snapsh
     assert detail["performance"]["peak_rss_bytes"] > 0
     assert store.get_event_detail(event.id)["preflight"]["peak_rss_bytes"] == detail["performance"]["peak_rss_bytes"]
     assert detail["steps"][0]["status"] == ("cancelled" if enabled else "success")
-    assert statuses.await_args.kwargs["state"] == ("cancelled" if enabled else "success")
+    # GitHub 取消只记本地，不能把其他 PR 仍在使用的同 SHA 状态写成错误。
+    assert [call.kwargs["state"] for call in statuses.await_args_list] == (
+        ["pending", "running"] if enabled else ["pending", "running", "success"]
+    )
     if not source_changed:
         later = event.model_copy(update={"new": changed, "current": changed, "batch_id": "next"})
         reused = await executor.ensure_passed(later)
@@ -214,6 +219,114 @@ async def test_only_source_head_stops_automatic_ci(tmp_path, monkeypatch, snapsh
         comments.assert_not_awaited()
         replay = event.model_copy(update={"source_generation": 3})
         assert preflight_idempotency_key(config, replay) != preflight_idempotency_key(config, event)
+
+
+@pytest.mark.parametrize("order", ["during", "before", "archived", "legacy", "different-context", "changed-head"])
+async def test_github_shared_commit_keeps_other_pr_result(tmp_path, monkeypatch, snapshot_factory, order):
+    """两个 PR 共用同一提交，A 换 Head 时不能把 B 的成功覆盖成等待或错误。"""
+
+    config = configuration(tmp_path, cache_enabled=False)
+    store = StateStore(config.database.path)
+    store.initialize()
+    executor = PreflightExecutor(config, store)
+    first = snapshot_factory(provider="github-main", number=7, source_branch="a", target_branch="main")
+    second = first.model_copy(update={"number": 8, "source_branch": "b", "target_branch": "release"})
+    a, b = [detect_events(None, snap, emit_initial=True)[0] for snap in (first, second)]
+    store.save_snapshot_and_events(first, [a])
+    store.save_snapshot_and_events(second, [b])
+    posts = AsyncMock()
+    monkeypatch.setattr(GitHubProvider, "post_json", posts)
+    monkeypatch.setattr(executor, "_sync_failure_comment_safely", AsyncMock())
+    monkeypatch.setattr(executor, "_queue_log_delivery", AsyncMock())
+    commands = []
+
+    @contextmanager
+    def checkout(*args, **kwargs):
+        """两次检出及平台调用均不访问真实仓库。"""
+
+        yield tmp_path
+
+    async def run(*args, scope, **kwargs):
+        """在 A 的命令阶段插入 B 的成功和 A 的源提交变化。"""
+
+        commands.append(scope[0])
+        if scope[0] == b.number:
+            return StepExecutionOutcome(status="success")
+        if order == "during":
+            assert (await executor.ensure_passed(b)).status_published
+        store.save_snapshot_and_events(first.model_copy(update={"head_sha": "b" * 40}), [])
+        return StepExecutionOutcome(status="cancelled")
+
+    monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", checkout)
+    monkeypatch.setattr("teamwork_review_agents.preflight.run_ci_pipeline", run)
+    if order != "during":
+        assert (await executor.ensure_passed(b)).status_published
+    if order == "legacy":
+        # 旧库没有远端状态位置摘要，但同一配置的成功结果仍然有效。
+        with store.connect() as db:
+            db.execute("UPDATE preflight_runs SET github_terminal_key=NULL WHERE number=8")
+    if order == "archived":
+        # 即使 B 的运行随事件清理，精简凭据也应保护已发布的状态。
+        store.finish_event(b.id)
+        assert store.prune_events(older_than=10**10, unmatched_older_than=10**10, max_events=10, max_attempts=3) == 1
+        assert store.prune_run_history(
+            ci_cutoff=10, agent_cutoff=10, ci_limit=10, agent_limit=10, max_attempts=3,
+        ) == (1, 0)
+        b = b.model_copy(update={"id": "next-b", "batch_id": "next"})
+        store.enqueue_events([b])
+    if order == "different-context":
+        config.repositories[0].preflight.status_context = "other-ci"
+    if order == "changed-head":
+        store.save_snapshot_and_events(second.model_copy(update={"head_sha": "c" * 40}), [])
+
+    result = await executor.ensure_passed(a)
+    assert result.status == "superseded" and not result.status_published
+    assert sorted(commands) == [7, 8]
+    writes = [call.args[1] for call in posts.await_args_list]
+    assert {call.args[0] for call in posts.await_args_list} == {f"repos/owner/demo/statuses/{first.head_sha}"}
+    if order in ("different-context", "changed-head"):
+        assert [body["state"] for body in writes] == ["pending", "pending", "success", "pending", "pending"]
+        assert writes[-1]["context"] == config.repositories[0].preflight.status_context
+    else:
+        assert writes[-1]["state"] == "success"
+        reused = await executor.ensure_passed(b)
+        assert reused.status == "success" and reused.reused and reused.status_published
+        assert posts.await_count == len(writes) and len(commands) == 2
+
+
+@pytest.mark.parametrize("before_checkout", [True, False])
+async def test_superseded_before_remote_status_logs_both_heads(tmp_path, monkeypatch, snapshot_factory, before_checkout):
+    """准备前和检出期间发现换代均留下真实 SHA，不能误报基础设施异常。"""
+
+    config = configuration(tmp_path, cache_enabled=False)
+    store = StateStore(config.database.path)
+    store.initialize()
+    executor = PreflightExecutor(config, store)
+    snapshot = snapshot_factory(provider="github-main")
+    event = detect_events(None, snapshot, emit_initial=True)[0]
+    store.save_snapshot_and_events(snapshot, [event])
+    updated = snapshot.model_copy(update={"head_sha": "f" * 40})
+    if before_checkout:
+        store.save_snapshot_and_events(updated, [])
+
+    @contextmanager
+    def checkout(*args, **kwargs):
+        """模拟在检出期间扫描到新版本。"""
+
+        assert not before_checkout
+        store.save_snapshot_and_events(updated, [])
+        yield tmp_path
+
+    publish = AsyncMock()
+    monkeypatch.setattr(executor, "_set_remote_status", publish)
+    monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", checkout)
+    result = await executor.ensure_passed(event)
+    assert result.status == "superseded"
+    logs = store.list_preflight_logs(result.run_id)
+    assert not any(log["event_type"] == "error" for log in logs)
+    assert any(log["event_type"] == "superseded" and snapshot.head_sha in log["payload"]
+               and updated.head_sha in log["payload"] for log in logs)
+    publish.assert_not_awaited()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="使用 POSIX 虚拟环境入口")

@@ -683,6 +683,12 @@ class StateStore:
                 self._recover_legacy_shutdown_cancellations(connection)
             run_retention.initialize_run_retention(connection)
             self._ensure_column(connection, "preflight_receipts", "remote_status_target", "TEXT")
+            # 只记录 GitHub 已实际发布的终态位置摘要，运行过期后沿用精简凭据。
+            for table in ("preflight_runs", "preflight_receipts"):
+                self._ensure_column(connection, table, "github_terminal_key", "TEXT")
+                connection.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{table}_github_terminal ON {table}(head_sha COLLATE NOCASE, github_terminal_key)"
+                )
             self._migrate_managed_comment_state(connection)
 
     @staticmethod
@@ -1890,6 +1896,11 @@ class StateStore:
 
         skipped: set[tuple[str, str]] = set()
         for event_id in dict.fromkeys(key[0] for key in checks):
+            # 首次领取会把 attempts 从 0 加到 1。登记 Agent 前失败的重试也必须保留原规则。
+            if not connection.execute(
+                "SELECT 1 FROM event_inbox WHERE event_id=? AND attempts=1", (event_id,),
+            ).fetchone():
+                continue
             dispatched = {
                 row["rule_name"] for row in connection.execute(
                     """SELECT rule_name FROM event_agent_dispatches WHERE event_id = ?
@@ -2813,11 +2824,12 @@ class StateStore:
                 INSERT OR IGNORE INTO preflight_runs (
                     run_id, idempotency_key, event_id, repository_id, number, head_sha,
                     source_generation, config_revision, phase, status, failed_step, exit_code,
-                    started_at, finished_at, status_published, remote_status_target, performance
+                    started_at, finished_at, status_published, remote_status_target, github_terminal_key, performance
                 )
                 SELECT run_id, idempotency_key, :event, repository_id, number, head_sha,
                        source_generation, config_revision, 'finished', status, failed_step, exit_code,
-                       started_at, finished_at, status_published, remote_status_target, '{"history_expired":true}'
+                       started_at, finished_at, status_published, remote_status_target, github_terminal_key,
+                       '{"history_expired":true}'
                 FROM preflight_receipts
                 WHERE idempotency_key=:key AND repository_id=:repository AND number=:number AND head_sha=:head
                   AND EXISTS (SELECT 1 FROM event_inbox WHERE event_id=:event)
@@ -3050,6 +3062,44 @@ class StateStore:
                          AND newer.started_at > run.started_at)""",
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def remember_github_terminal(self, run_id: str, key: str) -> None:
+        """在释放 GitHub 状态租约前记录已发布的终态，防止其他 PR 紧接着写入等待状态。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE preflight_runs SET github_terminal_key=? WHERE run_id=? AND trigger_source='event'",
+                (key, run_id),
+            )
+
+    def other_pr_has_github_terminal(
+        self, key: str, number: int, sha: str, repository_id: str, config_revision: str,
+    ) -> bool:
+        """只保护同一远端状态位置上其他 PR 仍在使用的提交，排除已关闭或换代的 PR。"""
+
+        with self.connect() as connection:
+            # 旧版没有位置摘要，仅当仓库、SHA 和完整配置相同且终态已发布时才认定为共享。
+            return connection.execute(
+                """WITH published AS (
+                       SELECT repository_id, number, source_generation, github_terminal_key, status_published, config_revision
+                       FROM preflight_runs WHERE head_sha=:sha COLLATE NOCASE AND number!=:number
+                           AND trigger_source='event' AND status IN ('success','failure','timed_out')
+                       UNION ALL
+                       SELECT repository_id, number, source_generation, github_terminal_key, status_published, config_revision
+                       FROM preflight_receipts WHERE head_sha=:sha COLLATE NOCASE AND number!=:number
+                   )
+                   SELECT 1 FROM published AS p
+                   LEFT JOIN change_request_source_generations AS g
+                     ON g.repository_id=p.repository_id AND g.number=p.number
+                   LEFT JOIN snapshots AS s ON s.snapshot_key=p.repository_id || ':' || p.number
+                   WHERE (p.github_terminal_key=:key OR (
+                         p.github_terminal_key IS NULL AND p.status_published=1
+                         AND p.repository_id=:repo AND p.config_revision=:revision))
+                     AND (g.generation IS NULL OR g.generation=p.source_generation)
+                     AND (s.snapshot_key IS NULL OR json_extract(s.payload, '$.state')='opened')
+                   LIMIT 1""",
+                {"key": key, "number": number, "sha": sha, "repo": repository_id, "revision": config_revision},
+            ).fetchone() is not None
 
     def mark_preflight_status_published(self, run_id: str) -> None:
         """记录终态 Commit Status 已成功发布，重试时无需重新执行 CI。"""

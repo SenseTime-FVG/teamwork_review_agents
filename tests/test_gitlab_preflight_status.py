@@ -337,7 +337,9 @@ async def test_preflight_persists_mr_binding_and_retries_terminal_delivery_after
     assert restarted_store.load_preflight_result(preflight_idempotency_key(config, event)).status_published
 
 
-@pytest.mark.parametrize("outcome,expected", [("error", "error"), ("cancelled", "cancelled"), ("timed_out", "failure")])
+@pytest.mark.parametrize("outcome,expected", [
+    ("error", "error"), ("cancelled", "cancelled"), ("timed_out", "failure"), ("superseded", "cancelled"),
+])
 async def test_started_preflight_always_finishes_remote_status(tmp_path, monkeypatch, snapshot_factory, outcome, expected):
     """命令执行阶段的基础设施异常、取消和超时均收尾固定作业，不遗留 running。"""
 
@@ -365,6 +367,10 @@ async def test_started_preflight_always_finishes_remote_status(tmp_path, monkeyp
 
         if outcome == "error":
             raise OSError("模拟命令无法启动")
+        if outcome == "superseded":
+            # GitLab 的旧 MR 流水线仍需明确结束，不能套用 GitHub 的共享状态逻辑。
+            store.save_snapshot_and_events(event.current_snapshot.model_copy(update={"head_sha": "b" * 40}), [])
+            return StepExecutionOutcome(status="cancelled")
         return StepExecutionOutcome(status=outcome, failed_step="test")
 
     @contextmanager
@@ -378,10 +384,11 @@ async def test_started_preflight_always_finishes_remote_status(tmp_path, monkeyp
     monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", worktree)
     store = StateStore(config.database.path)
     store.initialize()
+    store.save_snapshot_and_events(event.current_snapshot, [event])
     executor = PreflightExecutor(config, store)
     monkeypatch.setattr(executor, "_set_remote_status", publish)
     result = await executor.ensure_passed(event)
-    assert result.status == outcome and result.status_published
+    assert result.status == outcome and result.status_published == (outcome != "superseded")
     assert states == ["pending", "running", expected]
 
 
