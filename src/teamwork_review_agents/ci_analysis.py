@@ -45,7 +45,7 @@ def analyze_test_timings(chunks: Iterable[str], steps: set[str]) -> dict[str, An
     shards: list[dict[str, Any]] = []
     files: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     partial = False
-    # 并行步骤在每块开头标注来源，交错打印时各自保留当前分片和文件。
+    # 每批完整行在开头标注并行步骤，交错打印时各自保留当前分片和文件。
     step = ""
     pending: dict[str, tuple[int, int]] = {}
     paths: dict[str, str] = {}
