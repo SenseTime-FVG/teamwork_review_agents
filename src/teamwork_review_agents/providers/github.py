@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 from datetime import datetime
@@ -184,6 +185,53 @@ class GitHubProvider(BaseProvider):
         await self.delete_resource(
             f"repos/{repository.project}/pulls/{number}/artifacts/{match[1]}",
             missing_ok=True, headers={"X-GitHub-Api-Version": "2026-03-10"},
+        )
+
+    async def verify_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, name: str, head_sha: str, digest: str,
+    ) -> bool:
+        """跨提交检查本 PR 的最新保留版本。重名或内容变化时禁止补偿删除。"""
+
+        # 列表直接携带 HTML 正文，限制单页体积，不跟随外部地址。
+        path = f"repos/{repository.project}/pulls/{number}/artifacts"
+        found = False
+        page = 1
+        seen = set()
+        while True:
+            records, headers = await self.get_json_response(
+                path, params={"commit_oid": "all", "page": page, "per_page": 4},
+                headers={"X-GitHub-Api-Version": "2026-03-10"},
+            )
+            if not isinstance(records, list):
+                raise ProviderError("无法核验 GitHub PR 分卷列表")
+            for record in records:
+                if (not isinstance(record, dict) or not isinstance(record.get("name"), str)
+                        or type(record.get("number")) is not int or record["number"] <= 0):
+                    raise ProviderError("GitHub PR 分卷信息不完整")
+                if record["number"] in seen:
+                    raise ProviderError("GitHub PR 分卷分页重复，保留原卷")
+                seen.add(record["number"])
+                if record["name"] != name:
+                    continue
+                body = record.get("body")
+                if (found or record.get("type") != "embedded_html" or record.get("commit_oid") != head_sha
+                        or not isinstance(body, str) or stable_hash(name, hashlib.sha256(body.encode()).hexdigest()) != digest):
+                    raise ProviderError("GitHub PR 分卷重名或与上传记录不符，保留原卷")
+                found = True
+            if 'rel="next"' not in headers.get("link", "") and len(records) < 4:
+                return found
+            if not records:
+                raise ProviderError("GitHub PR 分卷分页异常")
+            page += 1
+
+    async def delete_own_ci_artifact(self, repository: RepositoryConfig, number: int, *, name: str) -> None:
+        """按确切的非数字卷名删除，仅当前认证账号创建的卷能命中。"""
+
+        if not re.fullmatch(r"CI 第[1-9][0-9]*卷 - [0-9a-f]{12}", name):
+            raise ProviderError("不支持的 CI 分卷名称")
+        await self.delete_resource(
+            f"repos/{repository.project}/pulls/{number}/artifacts/{quote(name, safe='')}",
+            headers={"X-GitHub-Api-Version": "2026-03-10"},
         )
 
     async def create_change_request_comment(

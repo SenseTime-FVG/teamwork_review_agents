@@ -221,6 +221,18 @@ class BaseProvider(ABC):
 
         raise ProviderError("当前平台不支持清理 PR Artifacts")
 
+    async def verify_ci_artifact(
+        self, repository: RepositoryConfig, number: int, *, name: str, head_sha: str, digest: str,
+    ) -> bool:
+        """核验未取得编号的报告，只有确认不存在时返回假。"""
+
+        raise ProviderError("当前平台不支持核验 PR Artifacts")
+
+    async def delete_own_ci_artifact(self, repository: RepositoryConfig, number: int, *, name: str) -> None:
+        """仅用于补偿清理已核验且属于当前账号的分卷。"""
+
+        raise ProviderError("当前平台不支持按所有者清理 PR Artifacts")
+
     async def change_request_comment_url(
         self, repository: RepositoryConfig, number: int, comment_id: str,
     ) -> str | None:

@@ -15,7 +15,7 @@ from .environment import SecretRedactor, resolve_provider_token, resolve_reposit
 from .locks import ResourceLease
 from .models import stable_hash
 from .preflight_log_uploads import export_ci_log
-from .providers.base import BaseProvider
+from .providers.base import BaseProvider, ProviderError
 from .state import StateStore
 
 
@@ -175,6 +175,12 @@ def _artifact_lease(store: StateStore, repository: RepositoryConfig, run: dict) 
     )
 
 
+def _artifact_scope(remote: BaseProvider, repository: RepositoryConfig, number: int, name: str, head: str) -> str:
+    """绑定上传时的平台、项目、PR、卷名和源版本，防止配置迁移后清理其他仓库。"""
+
+    return stable_hash(remote.config.base_url, repository.project, number, name, head)
+
+
 async def clean_github_log_history(
     store: StateStore, repository: RepositoryConfig, run: dict, remote: BaseProvider,
 ) -> str:
@@ -204,7 +210,23 @@ async def clean_github_log_history(
         for artifact in artifacts:
             if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
                 return "obsolete"
-            await remote.delete_ci_artifact(repository, run["number"], url=artifact["url"])
+            if artifact["url"]:
+                await remote.delete_ci_artifact(repository, run["number"], url=artifact["url"])
+            else:
+                # 只恢复有本地意图的精确卷名。旧任务不能为补查编号而重新上传。
+                tag = stable_hash(artifact["run_id"], artifact["ci_attempt"])[:12]
+                name = f"CI 第{artifact['part']}卷 - {tag}"
+                head = artifact["head_sha"]
+                if artifact["upload_scope"] != _artifact_scope(remote, repository, run["number"], name, head):
+                    raise ProviderError("GitHub CI 分卷上传目标不匹配，保留原登记")
+                exists = await remote.verify_ci_artifact(
+                    repository, run["number"], name=name, head_sha=head, digest=artifact["digest"],
+                )
+                # 分页查询期间可能产生新的提交或丢失租约，删除前再次确认。
+                if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
+                    return "obsolete"
+                if exists:
+                    await remote.delete_own_ci_artifact(repository, run["number"], name=name)
             await asyncio.to_thread(store.forget_preflight_artifact, artifact)
         return "completed"
 
@@ -261,6 +283,10 @@ async def ensure_github_log_report(
                         if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
                             await save("obsolete")
                             return None
+                        await asyncio.to_thread(
+                            store.reserve_preflight_log_artifact, run_id, attempt, part, digest,
+                            _artifact_scope(remote, repository, run["number"], name, run["head_sha"]),
+                        )
                         url = await remote.put_ci_artifact(
                             repository, run["number"], name=name,
                             body=body, head_sha=run["head_sha"],
