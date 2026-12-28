@@ -2,13 +2,15 @@
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
 
-from teamwork_review_agents.agent_reads import ordered_tools, read_command
+from teamwork_review_agents.agent_reads import READ_PAGE_BYTES, RepositoryPage, ordered_tools, read_command
 from teamwork_review_agents.config import ProviderConfig, RepositoryConfig
 from teamwork_review_agents.environment import SecretRedactor
 from teamwork_review_agents.events import detect_events
@@ -16,6 +18,7 @@ from teamwork_review_agents.git_acceleration import GitAcceleration
 from teamwork_review_agents.models import InvocationContext
 from teamwork_review_agents.review_materials import change_overview, review_brief
 from teamwork_review_agents.state import StateStore
+from teamwork_review_agents.subprocess_utils import ProcessLaunch
 from teamwork_review_agents.workspace import ensure_isolated_clone, prepare_change_request_workspace
 
 
@@ -282,23 +285,119 @@ def test_cache_refuses_mutation_and_new_base(tmp_path, monkeypatch):
     assert not list((dest / "pack").iterdir())
 
 
-async def test_batched_repository_reads_share_slots(configured_app_factory, snapshot_factory, remote, monkeypatch):
-    """真实 Git 同批混合读取，多批同时请求仍最多四项，参数越界时一项都不启动。"""
+def _reader(config, snapshot_factory, workspace, head, target):
+    """在临时仓库使用与模型相同的固定提交读取入口。"""
 
-    import os
     from teamwork_review_agents.model_tools import ModelToolExecutor
 
-    config = configured_app_factory()
     repo = config.repositories[0]
-    repo.workspace, heads = remote
-    event = detect_events(None, snapshot_factory(head_sha=heads[0]), emit_initial=True)[0]
+    repo.workspace = workspace
+    event = detect_events(None, snapshot_factory(head_sha=head), emit_initial=True)[0]
     context = InvocationContext(config_path="demo", current_agent="code-reviewer", run_id="r", root_run_id="r",
-                                review_target_sha=git(repo.workspace, "rev-parse", "main"), event=event)
-    executor = ModelToolExecutor(
+                                review_target_sha=target, event=event)
+    return ModelToolExecutor(
         config=config, agent=config.agents["code-reviewer"], repository=repo, context=context,
         environment={"PATH": os.environ["PATH"]}, managed_sandbox=False,
         cancel_check=None, progress_callback=lambda: None, invoke_agent_callback=None,
     )
+
+
+def test_repository_page_boundaries(monkeypatch):
+    """逐字节输入，校验跨块 UTF-8、CRLF、空行、精确末页与超长行跳过。"""
+
+    monkeypatch.setattr("teamwork_review_agents.agent_reads.READ_PAGE_BYTES", 4)
+
+    def read(offset, limit=10):
+        page = RepositoryPage(offset, limit)
+        for byte in "甲\r\n\n😀\r12345\n尾".encode():
+            page.feed(bytes([byte]))
+        return page.result()
+
+    assert read(0) == {"first_line": 1, "lines": ["甲", ""], "next_offset": 2}
+    assert read(2) == {"first_line": 3, "lines": ["😀"], "next_offset": 3}
+    assert "第 4 行" in read(3)["error"]
+    assert read(4, 1) == {"first_line": 5, "lines": ["尾"], "next_offset": None}
+    assert read(5)["lines"] == []
+    page = RepositoryPage(0, 1)
+    page.feed(b"x\r\n")
+    assert page.result()["next_offset"] is None
+    page = RepositoryPage(0, 1)
+    page.feed(b"x\ny\n")
+    page.feed(b"\0")
+    with pytest.raises(ValueError, match="二进制"):
+        page.result()
+
+
+async def test_large_repository_pages_and_mixed_batch(configured_app_factory, snapshot_factory, remote):
+    """真实 diff、grep、cat-file 均超过 16 MiB，按实际返回行数续读，超长单行独立报错。"""
+
+    root, _ = remote
+    target = git(root, "rev-parse", "HEAD")
+    count = 17 * 1024
+    with (root / "large").open("wb") as output:
+        for index in range(count):
+            output.write(f"row-{index:05d} ".encode() + b"x" * 1024 + b"\n")
+    (root / "long").write_bytes(b"y" * (READ_PAGE_BYTES + 1) + b"\nend")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "large")
+    executor = _reader(configured_app_factory(), snapshot_factory, root, git(root, "rev-parse", "HEAD"), target)
+
+    async def read(**args):
+        """所有读取均通过公开的模型工具参数。"""
+
+        return await executor.execute("read_repository", args)
+
+    first = await read(action="diff", path="large", limit=1)
+    assert first["lines"] == ["diff --git a/large b/large"] and first["next_offset"] == 1
+    second = await read(action="diff", path="large", offset=first["next_offset"], limit=1000)
+    assert second["lines"][0].startswith("new file mode")
+    assert 1 < len(second["lines"]) < 1000 and second["next_offset"] == 1 + len(second["lines"])
+    last = int(second["lines"][-1].split()[0].removeprefix("+row-"))
+    batch = await read(action="batch", requests=[
+        {"action": "diff", "path": "large", "offset": second["next_offset"], "limit": 1},
+        {"action": "file", "path": "long"},
+        {"action": "file", "path": "large", "offset": count - 1},
+        {"action": "search", "query": "row-", "path": "large", "limit": 1},
+    ])
+    diff, oversized, tail, search = batch["results"]
+    assert diff["lines"][0].startswith(f"+row-{last + 1:05d} ")
+    assert "第 1 行" in oversized["error"] and "offset=1" in oversized["error"]
+    assert tail["lines"][0].startswith(f"row-{count - 1:05d} ") and tail["next_offset"] is None
+    assert "row-00000 " in search["lines"][0] and search["next_offset"] == 1
+    assert (await read(action="file", path="long", offset=1))["lines"] == ["end"]
+
+
+async def test_repository_page_keeps_late_process_errors_local(configured_app_factory, snapshot_factory, remote, monkeypatch):
+    """读够一页后进程仍可能报错，返回该项错误并保留同批成功项。"""
+
+    root, heads = remote
+    executor = _reader(configured_app_factory(), snapshot_factory, root, heads[0], git(root, "rev-parse", "main"))
+    monkeypatch.setattr("teamwork_review_agents.model_tools.TOOL_CAPTURE_LIMIT_BYTES", 1024)
+    wrap = executor._wrap
+
+    def launch(command, *, environment):
+        """让两个指定路径各自模拟管道末尾的非零退出和标准错误溢出。"""
+
+        if command[-1].endswith(":feature"):
+            return wrap(command, environment=environment)
+        size = 2048 if command[-1].endswith(":noisy") else 1
+        script = f"import sys; print('one'); print('two'); sys.stderr.write('late' * {size}); sys.exit(2)"
+        return ProcessLaunch([sys.executable, "-I", "-c", script], environment)
+
+    monkeypatch.setattr(executor, "_wrap", launch)
+    result = await executor.execute("read_repository", {"action": "batch", "requests": [
+        {"action": "file", "path": name, "limit": 1} for name in ("late", "noisy", "feature")
+    ]})
+    late, noisy, success = result["results"]
+    assert late == {"error": "late"} and "标准错误输出过大" in noisy["error"]
+    assert success["lines"] == ["feature 7"]
+
+
+async def test_batched_repository_reads_share_slots(configured_app_factory, snapshot_factory, remote, monkeypatch):
+    """真实 Git 同批混合读取，多批同时请求仍最多四项，参数越界时一项都不启动。"""
+
+    root, heads = remote
+    executor = _reader(configured_app_factory(), snapshot_factory, root, heads[0], git(root, "rev-parse", "main"))
     active = peak = started = 0
     barrier = asyncio.Event()
     run = executor._run_process

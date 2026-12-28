@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from .agent_reads import READ_LIMIT, batch_requests, read_command
+from .agent_reads import READ_LIMIT, RepositoryPage, batch_requests, read_command
 from .config import AgentConfig, AppConfig, RepositoryConfig
 from .managed_comments import ManagedCommentService
 from .managed_sandbox import wrap_managed_sandbox_command
@@ -225,7 +225,7 @@ class ModelToolExecutor:
             if arguments.get("action") != "batch":
                 return await self._read_repository(arguments, read_command(self.context, arguments))
             items = batch_requests(arguments)
-            # 先校验全部参数再启动进程。普通缺失文件单独报错，沙盒、输出保护或取消则收回整批。
+            # 先校验全部参数再启动进程。读取错误按项返回，沙盒故障或取消则收回整批。
             plans = [read_command(self.context, item) for item in items]
 
             async def read_one(item, plan):
@@ -273,19 +273,17 @@ class ModelToolExecutor:
         command, offset, limit = plan
         async with self._read_slots:
             # 复用当前沙盒、取消和资源保护；不把模型输入拼接到 Shell。
+            page = RepositoryPage(offset, limit)
             result = await self._run_process(
                 self._wrap(command, environment={**self.environment, "GIT_NO_LAZY_FETCH": "1"}),
                 cwd=self.repository.workspace, timeout_seconds=min(60, self.config.runtime.mcp_tool_timeout_seconds),
+                read_page=page,
             )
             if result["timed_out"] or result["exit_code"] != 0:
                 if arguments.get("action") == "search" and result["exit_code"] == 1 and not result["timed_out"]:
                     return {"lines": [], "next_offset": None}
                 raise ValueError(result["stderr"] or "读取固定提交失败")
-            if "\0" in result["stdout"]:
-                raise ValueError("不读取二进制文件")
-            lines = result["stdout"].splitlines()
-            return {"lines": lines[offset:offset + limit], "first_line": offset + 1,
-                    "next_offset": offset + limit if offset + limit < len(lines) else None}
+            return page.result()
 
     async def _wait_for_ci(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """CI 使用自己的固定期限，超时后不能让模型继续清理或重放。"""
@@ -610,6 +608,7 @@ class ModelToolExecutor:
         cwd: Path,
         timeout_seconds: int,
         input_text: str | None = None,
+        read_page: RepositoryPage | None = None,
     ) -> dict[str, Any]:
         """流式排空输出，取消时终止完整进程树。"""
 
@@ -643,6 +642,10 @@ class ModelToolExecutor:
                 if capture_limit.done():
                     # 触顶后只排空管道，避免终止子进程时因无人消费输出而死锁。
                     continue
+                if read_page is not None and target is stdout:
+                    # 仅固定提交的结构化只读请求分页，命令和补丁仍须完整捕获。
+                    read_page.feed(chunk)
+                    continue
                 if len(stdout) + len(stderr) + len(chunk) > TOOL_CAPTURE_LIMIT_BYTES:
                     capture_limit.set_result(None)
                     continue
@@ -663,9 +666,12 @@ class ModelToolExecutor:
                     with suppress(BrokenPipeError, ConnectionResetError):
                         await process.stdin.wait_closed()
 
-        def capture_error() -> ToolResultError:
+        def capture_error() -> ToolResultError | ValueError:
             """保护触发不代表工具成功，禁止自动重复执行副作用。"""
 
+            if read_page is not None:
+                # 只读请求的标准错误也不能无限累积，允许模型改用更窄的查询。
+                return ValueError("Git 标准错误输出过大，请缩小读取范围")
             return ToolResultError(
                 "命令输出超过单次 16MiB 捕获保护上限，已中止；结果不完整，不能视为成功，也不会自动重跑命令",
                 error_code="tool_output_capture_limit",
@@ -689,7 +695,7 @@ class ModelToolExecutor:
         except asyncio.CancelledError:
             await _terminate_process(process)
             raise
-        except ToolResultError:
+        except (ToolResultError, ValueError):
             await _terminate_process(process)
             raise
         finally:
