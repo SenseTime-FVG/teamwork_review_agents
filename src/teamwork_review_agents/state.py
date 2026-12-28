@@ -701,6 +701,7 @@ class StateStore:
                 self._recover_legacy_shutdown_cancellations(connection)
             run_retention.initialize_run_retention(connection)
             self._ensure_column(connection, "preflight_receipts", "remote_status_target", "TEXT")
+            self._ensure_column(connection, "preflight_receipts", "attempts", "INTEGER NOT NULL DEFAULT 1")
             # 只记录 GitHub 已实际发布的终态位置摘要，运行过期后沿用精简凭据。
             for table in ("preflight_runs", "preflight_receipts"):
                 self._ensure_column(connection, table, "github_terminal_key", "TEXT")
@@ -2515,6 +2516,17 @@ class StateStore:
                 (idempotency_key,),
             ).fetchone()
             if row is None:
+                # 查询缓存后旧运行可能刚被清理。持有写锁复查，只有手动重开才可消费耗尽凭据。
+                receipt = connection.execute(
+                    "SELECT status FROM preflight_receipts WHERE idempotency_key=?", (idempotency_key,),
+                ).fetchone()
+                if receipt is not None:
+                    if receipt["status"] != "error" or not restart_exhausted_error:
+                        self._restore_preflight_receipt(
+                            connection, idempotency_key, event_id, repository_id, number, head_sha,
+                        )
+                        return None
+                    connection.execute("DELETE FROM preflight_receipts WHERE idempotency_key=?", (idempotency_key,))
                 connection.execute(
                     """
                     INSERT INTO preflight_runs (
@@ -2936,29 +2948,45 @@ class StateStore:
         """仅真实事件命中同一门禁键时恢复结论，并在同一事务中建立新引用。"""
 
         with self.connect() as connection:
-            cursor = connection.execute("""
-                INSERT OR IGNORE INTO preflight_runs (
-                    run_id, idempotency_key, event_id, repository_id, number, head_sha,
-                    source_generation, config_revision, phase, status, failed_step, exit_code,
-                    started_at, finished_at, status_published, remote_status_target, github_terminal_key, performance
-                )
-                SELECT run_id, idempotency_key, :event, repository_id, number, head_sha,
-                       source_generation, config_revision, 'finished', status, failed_step, exit_code,
-                       started_at, finished_at, status_published, remote_status_target, github_terminal_key,
-                       '{"history_expired":true}'
-                FROM preflight_receipts
-                WHERE idempotency_key=:key AND repository_id=:repository AND number=:number AND head_sha=:head
-                  AND EXISTS (SELECT 1 FROM event_inbox WHERE event_id=:event)
-            """, {"key": key, "event": event.id, "repository": event.repository_id,
-                  "number": event.number, "head": event.current_snapshot.head_sha})
-            if cursor.rowcount:
-                run_id = connection.execute(
-                    "SELECT run_id FROM preflight_receipts WHERE idempotency_key=?", (key,),
-                ).fetchone()[0]
-                self._link_events_to_preflight(connection, (event.id,), run_id, reused=True, linked_at=time.time())
-                # 本次恢复后由运行行保存补发进度，下一次归档再按最新发布状态生成凭据。
-                connection.execute("DELETE FROM preflight_receipts WHERE idempotency_key=?", (key,))
-        return self.load_preflight_result(key) if cursor.rowcount else None
+            restored = self._restore_preflight_receipt(
+                connection, key, event.id, event.repository_id, event.number, event.current_snapshot.head_sha,
+                manual=event.origin == "manual",
+            )
+        return self.load_preflight_result(key) if restored else None
+
+    def _restore_preflight_receipt(
+        self, connection: sqlite3.Connection, key: str, event_id: str, repository_id: str,
+        number: int, head_sha: str, *, manual: bool = False,
+    ) -> bool:
+        """沿用查询或领取事务。手动重开只应关联新运行，不先恢复已耗尽的历史异常。"""
+
+        cursor = connection.execute("""
+            INSERT OR IGNORE INTO preflight_runs (
+                run_id, idempotency_key, event_id, repository_id, number, head_sha,
+                source_generation, config_revision, phase, status, failed_step, exit_code,
+                started_at, finished_at, status_published, remote_status_target, github_terminal_key,
+                attempts, error, performance
+            )
+            SELECT run_id, idempotency_key, :event, repository_id, number, head_sha,
+                   source_generation, config_revision, 'finished', status, failed_step, exit_code,
+                   started_at, finished_at, status_published, remote_status_target, github_terminal_key,
+                   attempts, CASE WHEN status='error' THEN '本地 CI 基础设施异常已耗尽重试额度，历史详情已过期，可手动重新触发' END,
+                   '{"history_expired":true}'
+            FROM preflight_receipts
+            WHERE idempotency_key=:key AND repository_id=:repository AND number=:number AND head_sha=:head
+              AND (status!='error' OR :manual=0)
+              AND EXISTS (SELECT 1 FROM event_inbox WHERE event_id=:event)
+        """, {"key": key, "event": event_id, "repository": repository_id,
+              "number": number, "head": head_sha, "manual": manual})
+        if not cursor.rowcount:
+            return False
+        run_id = connection.execute(
+            "SELECT run_id FROM preflight_receipts WHERE idempotency_key=?", (key,),
+        ).fetchone()[0]
+        self._link_events_to_preflight(connection, (event_id,), run_id, reused=True, linked_at=time.time())
+        # 当前运行接管补发进度和尝试次数，下次归档使用最新状态。
+        connection.execute("DELETE FROM preflight_receipts WHERE idempotency_key=?", (key,))
+        return True
 
     def load_preflight_result(self, idempotency_key: str) -> PreflightResult | None:
         """按幂等键读取当前 CI 结果。"""
@@ -3215,6 +3243,7 @@ class StateStore:
                        SELECT repository_id, number, source_generation, github_terminal_key, status_published,
                               config_revision, idempotency_key, finished_at
                        FROM preflight_receipts WHERE head_sha=:sha COLLATE NOCASE AND number!=:number
+                           AND status IN ('success','failure','timed_out')
                    )
                    SELECT p.number, p.source_generation, p.idempotency_key FROM published AS p
                    JOIN change_request_source_generations AS g
