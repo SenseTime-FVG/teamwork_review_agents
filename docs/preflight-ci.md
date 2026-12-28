@@ -187,7 +187,7 @@ GitHub 同一仓库的多个 PR 可能共享提交 SHA 及 `status_context`。TR
 - `success`：写入平台 `success`，继续启动要求 CI 的 Review Agent。
 - `failure`：GitHub 写入 `failure`、GitLab 写入 `failed`，正常结束要求 CI 的规则路径；不影响同批次未要求 CI 的 Agent。
 - `timed_out`：按代码失败处理并写入平台失败状态，只阻断要求 CI 的规则。
-- `error` 表示基础设施异常，按 `event_retry_count` 重试。没有固定状态位置时不猜测回写目标。已发布终态的 GitHub 异常在重试耗尽后才上传报告。开启失败诊断后，诊断结果可按失败评论设置同步。
+- `error` 表示基础设施异常，按 `event_retry_count` 重试。没有固定状态位置时不猜测回写目标。GitHub 的基础设施异常在重试耗尽后才上传报告。如果本次为保留另一 PR 的有效终态而跳过等待状态，仍在当前 PR 发布日志，按配置发布失败评论和诊断。关闭评论时可从当前 PR 的 Artifacts 查看，上传和补链都不会覆盖共享门禁。
 
 启用门禁的仓库会自动产生首次 `change_request.discovered` 事件，不受全局 `scanner.emit_initial_events` 开关影响。GitHub 可在 Ruleset 中把 `status_context`（默认 `teamwork/local-ci`）设为 required status check。GitLab 状态以同名外部作业参与源提交的流水线；若需在平台阻止失败合并，可启用项目的“Pipelines must succeed”。GitLab 若同时产生分支与 MR 流水线，应检查状态是否关联到目标 MR 显示的流水线，避免平台选择其他流水线导致门禁未生效。
 

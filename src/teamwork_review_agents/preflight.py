@@ -1322,8 +1322,11 @@ class PreflightExecutor:
             return "obsolete"
         provider_config = self.config.providers[repository.provider]
         github = provider_config.kind == "github"
+        report_only = run["github_report_only"]
+        if report_only and (not github or run["status"] != "error"):
+            return "obsolete"
         if github and (
-            run["trigger_source"] != "event" or run["number"] is None or not run["status_published"]
+            run["trigger_source"] != "event" or run["number"] is None or not (run["status_published"] or report_only)
             or run["status"] not in {"success", "failure", "timed_out", "error"}
             or (run["status"] == "error" and run["attempts"] <= self.config.runtime.event_retry_count)
         ):
@@ -1359,7 +1362,8 @@ class PreflightExecutor:
                 await self._sync_failure_comment(
                     repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
                 )
-                if not await self._link_log_status(repository, result, ci_attempt):
+                # 报告和评论只属于本 PR，补链接也不能改写另一 PR 的共享门禁。
+                if not report_only and not await self._link_log_status(repository, result, ci_attempt):
                     return "obsolete"
                 if delivery:
                     await asyncio.to_thread(
@@ -1484,6 +1488,7 @@ class PreflightExecutor:
         result: PreflightResult,
         *,
         replace_existing: bool = True,
+        ci_attempt: int | None = None,
     ) -> None:
         """隔离评论写回错误，确保平台权限问题不篡改 CI 真实终态。"""
 
@@ -1492,6 +1497,8 @@ class PreflightExecutor:
                 repository,
                 result,
                 replace_existing=replace_existing,
+                update_existing=result.github_report_only,
+                ci_attempt=ci_attempt,
             )
         except Exception as exc:
             provider_config = self.config.providers[repository.provider]
@@ -1971,6 +1978,12 @@ class PreflightExecutor:
                 result = result.model_copy(update={
                     "status": "waiting_for_space", "disk_wait": wait.model_dump(),
                 })
+        # 已经走过状态发布阶段但被共享终态保护，区别于检出失败或实际写回失败。
+        # 仅当最终重试也失败才允许单独发布报告，不能伪造 status_published。
+        if (provider_config.kind == "github" and result.status == "error"
+                and remote_status_started and remote_status_target is None
+                and reservation.attempts > self.config.runtime.event_retry_count):
+            result = result.model_copy(update={"github_report_only": True})
         await asyncio.to_thread(self.store.finish_preflight_run, result, performance=performance)
         try:
             await self._append_log(
@@ -2016,6 +2029,12 @@ class PreflightExecutor:
                     )
                 except Exception:
                     LOGGER.exception("旧版 CI %s 取消状态回写失败", reservation.run_id)
+            return result
+        if result.github_report_only:
+            await self._sync_failure_comment_safely(
+                repository, result, replace_existing=False, ci_attempt=reservation.attempts,
+            )
+            await self._queue_log_delivery(repository, result)
             return result
         return await self._publish_terminal_result(
             repository,

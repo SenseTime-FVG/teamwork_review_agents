@@ -655,6 +655,8 @@ class StateStore:
             self._ensure_column(connection, "preflight_runs", "cache_path", "TEXT")
             self._ensure_column(connection, "preflight_runs", "performance", "TEXT")
             self._ensure_column(connection, "preflight_runs", "remote_status_target", "TEXT")
+            # 与提交状态是否发布分开记录，旧运行不会因升级被重新投递。
+            self._ensure_column(connection, "preflight_runs", "github_report_only", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(
                 connection,
                 "preflight_runs",
@@ -959,7 +961,7 @@ class StateStore:
                        JOIN preflight_runs r ON r.run_id=d.preflight_run_id
                        JOIN managed_comments c ON c.repository_id=r.repository_id AND c.number=r.number
                            AND c.namespace='preflight' AND c.source_head_sha=r.head_sha
-                       WHERE d.status='running' AND r.status_published=1
+                       WHERE d.status='running' AND (r.status_published=1 OR r.github_report_only=1)
                            AND r.status IN ('failure','timed_out','error')
                    )"""
             )
@@ -2162,13 +2164,13 @@ class StateStore:
     def enqueue_preflight_log_delivery(
         self, run_id: str, *, refresh: bool = False, cleanup_only: bool = False,
     ) -> None:
-        """只把已发布终态的自动 CI 放入附件队列，重复事件不能重置已完成任务。"""
+        """仅允许已发布的自动 CI 和明确保留共享门禁的异常报告入队。"""
 
         with self.connect() as connection:
             connection.execute(
                 """INSERT OR IGNORE INTO preflight_log_deliveries (run_id, ci_attempt, cleanup_only)
                 SELECT run_id, attempts, ? FROM preflight_runs WHERE run_id=?
-                AND trigger_source='event' AND status_published=1
+                AND trigger_source='event' AND (status_published=1 OR (github_report_only=1 AND status='error'))
                 AND status IN ('success', 'failure', 'timed_out', 'error', 'cancelled')""",
                 (cleanup_only, run_id),
             )
@@ -2198,7 +2200,8 @@ class StateStore:
                 """SELECT job.*, run.repository_id FROM preflight_log_deliveries AS job
                 JOIN preflight_runs AS run ON run.run_id=job.run_id AND run.attempts=job.ci_attempt
                 WHERE job.status IN ('queued', 'running') AND job.next_attempt_at<=?
-                AND run.status_published=1 AND run.status NOT IN ('running', 'waiting_for_space')
+                AND (run.status_published=1 OR (run.github_report_only=1 AND run.status='error'))
+                AND run.status NOT IN ('running', 'waiting_for_space')
                 ORDER BY run.started_at LIMIT 32""", (time.time(),),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -2490,7 +2493,7 @@ class StateStore:
                     trigger_source = 'event', phase = 'preparing',
                     branch = NULL, cache_path = NULL, cancel_requested = 0,
                     performance = json_object('queue_only_seconds', 0),
-                    remote_status_target = NULL, status_published = 0,
+                    remote_status_target = NULL, status_published = 0, github_report_only = 0,
                     failed_step = NULL, exit_code = NULL, output = '', error = NULL,
                     started_at = ?, finished_at = NULL
                 WHERE run_id = ?
@@ -2852,7 +2855,7 @@ class StateStore:
                 """
                 SELECT run_id, repository_id, number, head_sha, status,
                        source_generation, failed_step, exit_code, output, error,
-                       status_published, remote_status_target, json_extract(performance,'$.history_expired') AS expired,
+                       status_published, github_report_only, remote_status_target, json_extract(performance,'$.history_expired') AS expired,
                        (SELECT payload FROM preflight_disk_waits WHERE run_id = preflight_runs.run_id) AS disk_wait
                 FROM preflight_runs WHERE idempotency_key = ?
                 """,
@@ -2873,6 +2876,7 @@ class StateStore:
             history_expired=bool(row["expired"]),
             error=row["error"],
             status_published=bool(row["status_published"]),
+            github_report_only=bool(row["github_report_only"]),
             disk_wait=json.loads(row["disk_wait"]) if row["disk_wait"] else None,
             remote_status_target=(
                 CommitStatusTarget.model_validate_json(row["remote_status_target"])
@@ -2901,7 +2905,7 @@ class StateStore:
                 """
                 UPDATE preflight_runs
                 SET status = ?, failed_step = ?, exit_code = ?, output = ?,
-                    error = ?, status_published = ?, phase = 'finished',
+                    error = ?, status_published = ?, github_report_only = ?, phase = 'finished',
                     finished_at = ?, performance = COALESCE(?, performance),
                     remote_status_target = COALESCE(?, remote_status_target)
                 WHERE run_id = ?
@@ -2913,6 +2917,7 @@ class StateStore:
                     result.output,
                     result.error,
                     int(result.status_published),
+                    int(result.github_report_only),
                     finished_at,
                     json.dumps(performance) if performance else None,
                     result.remote_status_target.model_dump_json() if result.remote_status_target else None,
@@ -5165,7 +5170,7 @@ class StateStore:
                        preflight.failed_step, preflight.exit_code,
                        preflight.output, preflight.error,
                        preflight.source_generation, preflight.remote_status_target,
-                       preflight.status_published, preflight.started_at,
+                       preflight.status_published, preflight.github_report_only, preflight.started_at,
                        preflight.finished_at,
                        COALESCE(event.event_type, receipt.event_type) AS event_type,
                        json_extract(snapshot.payload, '$.title')
