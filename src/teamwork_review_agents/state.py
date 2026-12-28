@@ -3072,33 +3072,51 @@ class StateStore:
                 (key, run_id),
             )
 
-    def other_pr_has_github_terminal(
+    def other_pr_github_terminal(
         self, key: str, number: int, sha: str, repository_id: str, config_revision: str,
-    ) -> bool:
-        """只保护同一远端状态位置上其他 PR 仍在使用的提交，排除已关闭或换代的 PR。"""
+    ) -> tuple[int, int, str] | None:
+        """取其他打开 PR 的最近终态，由调用方用当前执行配置复核该 PR 的幂等键。"""
 
         with self.connect() as connection:
-            # 旧版没有位置摘要，仅当仓库、SHA 和完整配置相同且终态已发布时才认定为共享。
-            return connection.execute(
+            # 旧版没有位置摘要，额外要求完整配置相同且终态已发布。
+            row = connection.execute(
                 """WITH published AS (
-                       SELECT repository_id, number, source_generation, github_terminal_key, status_published, config_revision
+                       SELECT repository_id, number, source_generation, github_terminal_key, status_published,
+                              config_revision, idempotency_key, finished_at
                        FROM preflight_runs WHERE head_sha=:sha COLLATE NOCASE AND number!=:number
                            AND trigger_source='event' AND status IN ('success','failure','timed_out')
                        UNION ALL
-                       SELECT repository_id, number, source_generation, github_terminal_key, status_published, config_revision
+                       SELECT repository_id, number, source_generation, github_terminal_key, status_published,
+                              config_revision, idempotency_key, finished_at
                        FROM preflight_receipts WHERE head_sha=:sha COLLATE NOCASE AND number!=:number
                    )
-                   SELECT 1 FROM published AS p
-                   LEFT JOIN change_request_source_generations AS g
+                   SELECT p.number, p.source_generation, p.idempotency_key FROM published AS p
+                   JOIN change_request_source_generations AS g
                      ON g.repository_id=p.repository_id AND g.number=p.number
-                   LEFT JOIN snapshots AS s ON s.snapshot_key=p.repository_id || ':' || p.number
-                   WHERE (p.github_terminal_key=:key OR (
-                         p.github_terminal_key IS NULL AND p.status_published=1
-                         AND p.repository_id=:repo AND p.config_revision=:revision))
-                     AND (g.generation IS NULL OR g.generation=p.source_generation)
-                     AND (s.snapshot_key IS NULL OR json_extract(s.payload, '$.state')='opened')
-                   LIMIT 1""",
+                   JOIN snapshots AS s ON s.snapshot_key=p.repository_id || ':' || p.number
+                   WHERE p.repository_id=:repo AND (p.github_terminal_key=:key OR (
+                         p.github_terminal_key IS NULL AND p.status_published=1 AND p.config_revision=:revision))
+                     AND g.generation=p.source_generation AND g.head_sha=:sha COLLATE NOCASE
+                     AND json_extract(s.payload, '$.state')='opened'
+                   ORDER BY p.finished_at DESC LIMIT 1""",
                 {"key": key, "number": number, "sha": sha, "repo": repository_id, "revision": config_revision},
+            ).fetchone()
+        return (row["number"], row["source_generation"], row["idempotency_key"]) if row else None
+
+    def github_head_in_use(self, repository_id: str, sha: str) -> bool:
+        """检查当前打开的 PR（含强推回原提交）和未完成的自动 CI，避免取消共享状态。"""
+
+        with self.connect() as connection:
+            return connection.execute(
+                """SELECT 1 FROM change_request_source_generations g
+                   JOIN snapshots s ON s.snapshot_key=g.repository_id || ':' || g.number
+                   WHERE g.repository_id=:repo AND g.head_sha=:sha COLLATE NOCASE
+                     AND json_extract(s.payload, '$.state')='opened'
+                   UNION ALL
+                   SELECT 1 FROM preflight_runs WHERE repository_id=:repo AND head_sha=:sha COLLATE NOCASE
+                     AND trigger_source='event' AND status IN ('running','waiting_for_space','queued','preparing')
+                   LIMIT 1""",
+                {"repo": repository_id, "sha": sha},
             ).fetchone() is not None
 
     def mark_preflight_status_published(self, run_id: str) -> None:

@@ -45,6 +45,7 @@ from .preflight_cache import (
 from .preflight_log_uploads import ensure_gitlab_log_upload
 from .process_control import process_group_options, terminate_process
 from .providers import create_provider
+from .providers.github import GitHubProvider
 from .state import StateStore
 from .subprocess_utils import (
     ProcessLaunch,
@@ -907,16 +908,25 @@ def preflight_idempotency_key(
 ) -> str:
     """按批次最终 Head 与有效 CI 配置返回幂等键。"""
 
+    return _preflight_head_key(
+        config, event.repository_id, event.number, event.current_snapshot.head_sha,
+        event.source_generation, include_generation=include_generation,
+    )
+
+
+def _preflight_head_key(
+    config: AppConfig, repository_id: str, number: int, sha: str, generation: int,
+    *, include_generation: bool | None = None,
+) -> str:
+    """本地复用与共享状态校验采用同一执行指纹，仍按各自 PR 和代次建键。"""
+
     if include_generation is None:
-        include_generation = config.repository_map()[event.repository_id].preflight.cancel_superseded
+        include_generation = config.repository_map()[repository_id].preflight.cancel_superseded
     return stable_hash(
         "preflight-execution-v1",
-        event.repository_id,
-        event.number,
-        event.current_snapshot.head_sha,
-        _preflight_execution_fingerprint(config, event.repository_id),
+        repository_id, number, sha, _preflight_execution_fingerprint(config, repository_id),
         # 强推回同一 SHA 时不能复用曾被新提交取消的那次运行。
-        *([event.source_generation] if include_generation else []),
+        *([generation] if include_generation else []),
     )
 
 
@@ -1199,6 +1209,7 @@ class PreflightExecutor:
         number: int | None = None,
         target: CommitStatusTarget | None = None,
         attachment_attempt: int | None = None,
+        superseded: bool = False,
     ) -> CommitStatusTarget | None:
         """状态回写不执行上传，补链接与正常回写共用锁并核对运行版本。"""
 
@@ -1217,13 +1228,16 @@ class PreflightExecutor:
             self.store, [lock_key],
             f"preflight-status:{uuid.uuid4()}", ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
-        ):
+        ) as lease:
             if github_key and number is not None and state in {"pending", "running"}:
-                if await asyncio.to_thread(
-                    self.store.other_pr_has_github_terminal, github_key, number, sha, repository.id, self.config.revision,
-                ):
-                    # 后启动的 PR 仍独立执行本地 CI，只省略会覆盖其他 PR 结论的中间状态。
-                    return CommitStatusTarget(project=repository.project, sha=sha, ref=ref)
+                evidence = await asyncio.to_thread(
+                    self.store.other_pr_github_terminal, github_key, number, sha, repository.id, self.config.revision,
+                )
+                if evidence:
+                    other_number, generation, previous_key = evidence
+                    # 同名检查可能更换过命令。只有当前配置仍能复用那次结论时才省略等待状态。
+                    if previous_key == _preflight_head_key(self.config, repository.id, other_number, sha, generation):
+                        return None
             if attachment_attempt is not None:
                 current = await asyncio.to_thread(self.store.get_preflight_run, run_id)
                 latest = await asyncio.to_thread(self.store.latest_preflight_run_id, repository.id, number)
@@ -1242,6 +1256,19 @@ class PreflightExecutor:
                 repository.provider, provider_config, self.config.scanner,
                 token=resolve_provider_token(self.config, provider_config, repository),
             ) as remote:
+                if github_key and superseded:
+                    # 仅允许结束本次运行实际发布的等待状态，避免为已有使用者发起远端查询。
+                    if not isinstance(remote, GitHubProvider) or not target or not target.github_status_id:
+                        return None
+                    if await asyncio.to_thread(self.store.github_head_in_use, repository.id, sha):
+                        return None
+                    # 限制分页与网络重试的总等待时间，不能长期占用共享状态租约。
+                    async with asyncio.timeout(provider_config.request_timeout_seconds):
+                        if not await remote.can_cancel_pending_status(repository, sha, context, target.github_status_id):
+                            return None
+                    # 远端查询期间扫描器可能已发现新的 PR，或原 PR 已强推回来。
+                    if await asyncio.to_thread(self.store.github_head_in_use, repository.id, sha) or lease.lost:
+                        return None
                 if (provider_config.kind == "github" and attachment_attempt is not None
                     and state in {"failure", "error"} and repository.preflight.publish_failure_comment):
                     records = await asyncio.to_thread(
@@ -1829,12 +1856,15 @@ class PreflightExecutor:
                 with temporary_directory(
                     prefix="teamwork-preflight-home-"
                 ) as home:
-                    await self._set_remote_status(
+                    running_target = await self._set_remote_status(
                         repository, snapshot.head_sha, state="running", description="本地 CI 正在运行",
                         run_id=reservation.run_id,
                         ref=snapshot.source_branch, source_project=snapshot.source_project,
                         number=event.number, target=remote_status_target,
                     )
+                    if provider_config.kind == "github":
+                        # running 在 GitHub 会创建另一条 pending，收尾时必须匹配最新一次 POST。
+                        remote_status_target = running_target
                     performance["setup_seconds"] = time.monotonic() - started
                     outcome = await run_ci_pipeline(
                         self.config, repository,
@@ -1972,15 +2002,17 @@ class PreflightExecutor:
                     LOGGER.exception("CI %s 磁盘等待状态回写失败，保留本地等待", reservation.run_id)
             return result
         if result.status == "superseded":
-            # GitHub 的旧提交可能仍被其他 PR 使用，不能将单个 PR 的取消写成共享状态错误。
-            # GitLab 仍收尾原流水线，强推回原 SHA 时不覆盖新代次。
-            if (provider_config.kind == "gitlab" and remote_status_started
-                    and newer_head and newer_head != snapshot.head_sha):
+            # GitLab 收尾原流水线，GitHub 还须在共享租约内确认旧状态无人使用。
+            github = provider_config.kind == "github"
+            if github and (not remote_status_target or not remote_status_target.github_status_id):
+                return result
+            if remote_status_started and newer_head and newer_head != snapshot.head_sha:
                 try:
                     await self._set_remote_status(
-                        repository, snapshot.head_sha, state="cancelled", description="已有新提交，旧版 CI 已停止",
+                        repository, snapshot.head_sha, state="cancelled",
+                        description="源分支已有新提交，旧版 CI 已取消" if github else "已有新提交，旧版 CI 已停止",
                         run_id=reservation.run_id, ref=snapshot.source_branch, source_project=snapshot.source_project,
-                        number=event.number, target=remote_status_target,
+                        number=event.number, target=remote_status_target, superseded=True,
                     )
                 except Exception:
                     LOGGER.exception("旧版 CI %s 取消状态回写失败", reservation.run_id)
