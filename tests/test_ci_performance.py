@@ -1,6 +1,7 @@
 """验证 CI 提速路径不跳过检查、不跨请求复用未受信的准备产物。"""
 
 import asyncio
+import os
 import sys
 from contextlib import contextmanager
 from unittest.mock import AsyncMock
@@ -103,6 +104,42 @@ async def test_ci_snapshot_scope_fallback_and_secret(tmp_path, monkeypatch):
     await run(9, None, lock="2", script="v2", expected="hit")
     monkeypatch.setenv("HOST_TEST_KEY", "other-secret")
     await run(10, None, lock="2", script="v2")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅 POSIX 文件系统支持独立执行位")
+@pytest.mark.parametrize("direct", [True, False])
+async def test_snapshot_checks_script_permissions_in_checkout(tmp_path, direct):
+    """同一脚本只改执行位，直接调用必须重新验证，解释器读取仍可命中。"""
+
+    command = ["./scripts/prepare"] if direct else ["/bin/sh", "./scripts/prepare"]
+    config = configuration(
+        tmp_path, snapshot_enabled=True, snapshot_paths=["deps"],
+        prepare_steps=[{"name": "准备", "command": command}],
+    )
+
+    async def run(name, mode):
+        """每次使用干净检出，复用同一份预热缓存。"""
+
+        cwd = tmp_path / name
+        (cwd / "scripts").mkdir(parents=True)
+        (cwd / "requirements.txt").write_text("demo")
+        script = cwd / "scripts/prepare"
+        script.write_text("#!/bin/sh\nmkdir deps\necho ready > deps/ok\n")
+        script.chmod(mode)
+        stats = {}
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=cwd, environment=build_preflight_environment(),
+            on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(),
+        )
+        return result.status, stats["snapshot"], (cwd / "deps/ok").exists()
+
+    assert await run("warm", 0o755) == ("success", "miss", True)
+    assert await run("same", 0o755) == ("success", "hit", True)
+    if direct:
+        assert await run("no-exec", 0o644) == ("error", "fallback", False)
+        assert await run("owner-only", 0o700) == ("success", "miss", True)
+    else:
+        assert await run("readable", 0o644) == ("success", "hit", True)
 
 
 @pytest.mark.parametrize("by_bytes", [True, False])

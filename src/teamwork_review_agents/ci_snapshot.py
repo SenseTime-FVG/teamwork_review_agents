@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -11,6 +12,7 @@ from .config import AgentWorkspaceConfig, AgentWorkspacePrepareStepConfig, AppCo
 from .filesystem import temporary_directory
 from .models import stable_hash
 from .preflight_cache import repository_cache_root
+from .subprocess_utils import resolve_ci_executable
 from .workspace_python import relocate_python_script_paths
 from .workspace_snapshot import (
     WorkspaceSnapshotCancelled, WorkspaceSnapshotError, _dependency_descriptors, _hash_file, _read_metadata,
@@ -69,18 +71,34 @@ class CISnapshot:
             inputs.update(ci.snapshot_inputs)
         if not descriptors and not inputs:
             raise WorkspaceSnapshotError("未发现依赖清单，请指定快照输入文件")
-        # 命令参数直接引用的安装脚本也参与失效判断，内嵌 shell 依赖可通过额外输入声明。
+        # 只有依赖快照会跳过准备命令。可执行文件按实际启动路径定位，不受普通参数长度限制。
+        programs = set()
         for step in steps:
+            if not runtime:
+                program = Path(resolve_ci_executable(step.command[0], workspace, environment))
+                if not program.is_absolute() or not program.is_file() or not os.access(program, os.X_OK):
+                    raise WorkspaceSnapshotError("无法确认准备程序可执行")
+                if program.is_relative_to(workspace):
+                    programs.add(program.relative_to(workspace).as_posix())
+            # 解释器读取的脚本只需参与内容校验，内嵌 shell 依赖可通过额外输入声明。
             for arg in step.command:
                 path = Path(arg)
                 if not path.is_absolute() and ".." not in path.parts and len(arg) < 240 and (workspace / path).is_file():
                     inputs.add(path.as_posix())
         extra = {}
-        for name in sorted(inputs):
+        for name in sorted(inputs | programs):
             path = workspace / name
             if path.resolve() != path or not path.is_file():
                 raise WorkspaceSnapshotError("快照输入文件缺失或经过符号链接")
-            extra[name] = _hash_file(path, cancelled)
+            digest = _hash_file(path, cancelled)
+            if name in programs:
+                # 不能用 Windows 模拟的 POSIX 权限位证明仓库程序可启动。
+                mode = path.stat().st_mode
+                if os.name != "posix" or not stat.S_ISREG(mode) or not mode & 0o111:
+                    raise WorkspaceSnapshotError("无法确认仓库准备程序的执行权限")
+                extra[name] = (digest, stat.S_IFMT(mode), mode & 0o111)
+            else:
+                extra[name] = digest
         # 使用归档器已有的 Python 入口白名单和脚本重定位校验。
         venv = next((name for name in paths if Path(name).name in {".venv", "venv"}), None)
         preparation = AgentWorkspaceConfig(
@@ -89,7 +107,7 @@ class CISnapshot:
         )
         source = repository.model_copy(update={"workspace": workspace, "agent_workspace": preparation})
         signature = stable_hash(
-            "ci-runtime-v1" if runtime else "ci-snapshot-v1",
+            "ci-runtime-v1" if runtime else "ci-snapshot-v2",
             workspace_preparation_signature(source, environment), paths, variables,
         )
         common = stable_hash(signature, descriptors, extra)

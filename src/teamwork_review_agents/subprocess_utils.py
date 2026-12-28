@@ -83,3 +83,11 @@ def resolve_executable(
         # 跨平台测试会模拟 sys.platform；非 Windows 解释器没有 _winapi。
         resolved = None
     return resolved or command
+
+
+def resolve_ci_executable(command: str, cwd: Path, environment: Mapping[str, str]) -> str:
+    """快照和执行共用检出目录。保留虚拟环境解释器的符号链接，避免误用宿主解释器。"""
+
+    if os.path.dirname(command):
+        return str(cwd / Path(command).expanduser())
+    return resolve_executable(command, environment)
