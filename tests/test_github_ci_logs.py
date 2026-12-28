@@ -6,13 +6,14 @@ import asyncio
 import html
 import io
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from teamwork_review_agents.config import EnvironmentVariable
+from teamwork_review_agents.config import EnvironmentVariable, PreflightConfig
 from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
 from teamwork_review_agents.events import detect_events
 from teamwork_review_agents.github_ci_logs import ARTIFACT_LAYOUT, _escaped_log_parts, _reports
@@ -20,7 +21,7 @@ from teamwork_review_agents.managed_comments import (
     GITHUB_COMMENT_BODY_BYTES, ManagedCommentService, comment_body_byte_limit,
 )
 from teamwork_review_agents.models import AgentResult, CommitStatusTarget, PreflightResult
-from teamwork_review_agents.preflight import PreflightExecutor
+from teamwork_review_agents.preflight import PreflightExecutor, StepExecutionOutcome
 from teamwork_review_agents.preflight_log_worker import PreflightLogWorker
 from teamwork_review_agents.providers.base import ProviderCommentTooLong, ProviderError
 from teamwork_review_agents.providers.github import GitHubProvider
@@ -112,6 +113,75 @@ def github_logs(configured_app_factory, snapshot_factory, monkeypatch):
         web_url=web_url, comments=comments, created=created, full_output=full_output,
         artifacts=artifacts, put=put, event=event,
     )
+
+
+@pytest.mark.parametrize("mode", ["comments", "artifacts", "new-head", "diagnosis"])
+async def test_shared_status_reports_only_this_pr_after_last_error(github_logs, monkeypatch, mode):
+    """PR 8 已成功，PR 7 同提交无法启动命令。报告按当前尝试发布，不改写 PR 8 的门禁。"""
+
+    case = github_logs
+    case.config.runtime.event_retry_count = 1
+    case.repository.preflight = PreflightConfig(
+        enabled=True, cache_enabled=False, publish_failure_comment=mode != "artifacts",
+        failure_diagnosis_enabled=mode == "diagnosis", steps=[{"name": "检查", "command": ["test-ci"]}],
+    )
+    snap = case.event.current_snapshot
+    other = snap.model_copy(update={"number": 8, "web_url": "https://github.com/owner/demo/pull/8"})
+    event = detect_events(None, other, emit_initial=True)[0]
+    case.store.save_snapshot_and_events(other, [event])
+    executor = PreflightExecutor(case.config, case.store)
+
+    async def run(*args, scope, **kwargs):
+        """运行前已完成共享状态判定，模拟只有当前 PR 的进程启动失败。"""
+
+        if scope[0] == 8:
+            return StepExecutionOutcome(status="success")
+        raise FileNotFoundError("命令无法启动 provider-secret")
+
+    monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree",
+                        lambda *args, **kwargs: nullcontext(case.repository.workspace))
+    monkeypatch.setattr("teamwork_review_agents.preflight.run_ci_pipeline", run)
+    assert (await executor.ensure_passed(event)).status == "success"
+    assert case.remote.set_commit_status.await_args.kwargs["state"] == "success"
+    case.remote.set_commit_status.reset_mock()
+
+    retry = await executor.ensure_passed(case.event)
+    assert retry.status == "error" and not retry.github_report_only
+    assert not case.store.get_preflight_log_delivery(retry.run_id) and not case.created
+    result = await executor.ensure_passed(case.event)
+    assert result.status == "error" and result.run_id == retry.run_id and result.github_report_only
+    assert not result.status_published and result.remote_status_target is None
+    assert case.store.get_preflight_log_delivery(result.run_id)["ci_attempt"] == 2
+    assert case.created == ([] if mode == "artifacts" else ["1"])
+    if mode == "new-head":
+        case.store.save_snapshot_and_events(snap.model_copy(update={"head_sha": "c" * 40}), [])
+    # 重建工作器，不能依赖创建 CI 的进程内标记。
+    store = StateStore(case.config.database.path)
+    store.initialize()
+    worker = PreflightLogWorker(lambda: case.config, store)
+    await worker.drain()
+    if mode == "diagnosis":
+        diagnosis = SimpleNamespace(execute=AsyncMock(return_value=AgentResult(
+            run_id="diagnosis", root_run_id="diagnosis", agent_name="ci-failure-diagnoser",
+            status="completed", final_message="诊断结果：缺少运行工具",
+        )))
+        assert await diagnose_ci_failure(case.config, store, diagnosis, case.event, result)
+        assert "缺少运行工具" in case.comments["1"]
+    current = store.get_preflight_run(result.run_id)
+    assert current["status"] == "error" and not current["status_published"]
+    case.remote.set_commit_status.assert_not_awaited()
+    if mode == "new-head":
+        assert current["log_delivery"]["status"] == "obsolete" and not case.artifacts
+        return
+    assert current["log_delivery"]["status"] == "completed"
+    case.remote.put_ci_artifact.assert_awaited_once()
+    assert "provider-secret" not in next(iter(case.artifacts.values()))
+    if mode == "artifacts":
+        assert not case.created
+    else:
+        assert case.created == ["1"] and case.remote.create_change_request_comment.await_args.args[1] == 7
+        assert "命令无法启动" in case.comments["1"] and "provider-secret" not in case.comments["1"]
+        assert case.web_url + "/artifacts/1" in case.comments["1"]
 
 
 @pytest.mark.parametrize("status", ["failure", "timed_out"])
@@ -407,6 +477,7 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
         connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN comment_body_bytes")
         connection.execute("ALTER TABLE preflight_log_deliveries DROP COLUMN revision")
         connection.execute("ALTER TABLE preflight_log_deliveries DROP COLUMN cleanup_only")
+        connection.execute("ALTER TABLE preflight_runs DROP COLUMN github_report_only")
         connection.execute(
             "INSERT INTO preflight_log_uploads (run_id, ci_attempt, status, attempts, url, updated_at) VALUES (?, 1, 'completed', 1, ?, 0)",
             (case.result.run_id, case.web_url + "#issuecomment-3"),
@@ -417,6 +488,10 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
     assert record["inline_body"] == ""
     assert record["layout_key"] == ""
     assert record["comment_body_bytes"] == 0
+    # 升级不能把普通未发布的历史运行解释为共享门禁下已获准的异常报告。
+    assert not case.store.get_preflight_run(case.result.run_id)["github_report_only"]
+    case.store.enqueue_preflight_log_delivery(case.result.run_id)
+    assert not case.store.get_preflight_log_delivery(case.result.run_id)
     case.store.mark_preflight_status_published(case.result.run_id)
     case.store.enqueue_preflight_log_delivery(case.result.run_id)
     assert case.store.get_preflight_log_delivery(case.result.run_id)["revision"] == 0

@@ -158,7 +158,9 @@ def _is_current(store: StateStore, repository: RepositoryConfig, run: dict) -> b
     generation = store.source_generation(repository.id, run["number"])
     return bool(
         current and current["attempts"] == run["attempts"]
-        and current["status"] == run["status"] and current["status_published"]
+        and current["status"] == run["status"]
+        # 报告可独立于共享提交状态投递，但必须仍是同一次已获准的异常报告。
+        and (current["status_published"] or (current["github_report_only"] and current["status"] == "error"))
         and store.latest_preflight_run_id(repository.id, run["number"]) == run["run_id"]
         and generation in (None, run["source_generation"])
     )

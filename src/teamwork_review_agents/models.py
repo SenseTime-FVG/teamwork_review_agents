@@ -170,6 +170,8 @@ class PreflightResult(BaseModel):
     output: str = ""
     error: str | None = None
     status_published: bool = False
+    # 共享门禁下重试耗尽的基础设施异常，只发布当前 PR 的证据。
+    github_report_only: bool = False
     remote_status_target: CommitStatusTarget | None = None
     reused: bool = False
     # 已过期的历史只复用门禁结论，不再发布日志或触发失败诊断。
