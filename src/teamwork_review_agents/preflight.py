@@ -14,7 +14,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Awaitable, Callable, Coroutine, Literal, TypeVar
 
 import yaml
 
@@ -44,7 +44,10 @@ from .preflight_cache import (
     repository_cache_root,
 )
 from .preflight_log_uploads import ensure_gitlab_log_upload
-from .process_control import process_group_options, terminate_process
+from .process_control import (
+    ProcessIdentity, process_group_alive, process_group_options, process_identity_exited,
+    terminate_process, terminate_process_identities,
+)
 from .providers import create_provider
 from .providers.github import GitHubProvider
 from .state import StateStore
@@ -190,13 +193,70 @@ def _append_bounded_output(current: str, addition: bytes, limit: int) -> str:
 
 
 async def _terminate_process(process: asyncio.subprocess.Process) -> None:
-    """请求终止超时步骤及其子进程组，不在此处无界等待退出。"""
+    """直到主进程、独立进程组和已识别的后代退出，步骤仍占用原名额和工作区。"""
 
-    try:
-        # 主进程可能已退出，但继承输出管道的后代仍必须被完整回收。
-        terminate_process(process.pid, force=True, tree=True)
-    except (ProcessLookupError, PermissionError):
-        pass
+    descendants: set[ProcessIdentity] = set()
+    retry_after = 0.5
+    group_active = True
+    while True:
+        try:
+            if group_active:
+                await asyncio.to_thread(terminate_process, process.pid, force=True, tree=True, tracked=descendants)
+            elif descendants:
+                # 组已消失后只核对剩余后代的启动身份，不再向旧组号发送信号。
+                await asyncio.to_thread(terminate_process_identities, tuple(descendants), force=True)
+        except (ProcessLookupError, PermissionError):
+            # 组信号失败时仍可通过持有的进程句柄尝试回收主进程。
+            if process.returncode is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    process.kill()
+
+        deadline = time.monotonic() + retry_after
+        while True:
+            # asyncio 的 wait 还可能在等输出管道关闭，returncode 由子进程退出通知设置。
+            if process.returncode is not None:
+                group_active = group_active and await asyncio.to_thread(process_group_alive, process.pid)
+                if not group_active:
+                    descendants = {child for child in descendants if not process_identity_exited(child)}
+                    if not descendants:
+                        return
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        LOGGER.warning("CI 命令 PID %s 尚未确认退出，保留名额和工作区并重试回收", process.pid)
+        retry_after = min(5, retry_after * 2)
+
+
+_StepResult = TypeVar("_StepResult")
+
+
+async def _finish_step_operation(operation: Coroutine[Any, Any, _StepResult]) -> tuple[_StepResult, bool]:
+    """延后传播取消，直至取得新进程句柄或确认退出，防止中途失去回收责任。"""
+
+    task = asyncio.create_task(operation)
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+    return task.result(), interrupted
+
+
+async def _stop_step(
+    process: asyncio.subprocess.Process, waiter: asyncio.Task[int], reader: asyncio.Task[str],
+) -> None:
+    """只有已退出命令的管道收尾允许限时等待。"""
+
+    await _terminate_process(process)
+    _, pending = await asyncio.wait({waiter, reader}, timeout=1)
+    if pending:
+        transport = getattr(process.stdout, "_transport", None)
+        if transport is not None:
+            transport.close()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _read_bounded_stream(
@@ -554,7 +614,7 @@ async def _execute_serial_steps(
                 command_wrapper(command, step_cwd)
                 if command_wrapper is not None else ProcessLaunch(command, dict(environment))
             )
-            process = await asyncio.create_subprocess_exec(
+            process, launch_cancelled = await _finish_step_operation(asyncio.create_subprocess_exec(
                 *launch.command,
                 cwd=step_cwd,
                 env=launch.environment,
@@ -562,7 +622,7 @@ async def _execute_serial_steps(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 **process_group_options(),
-            )
+            ))
         except (OSError, ValueError) as exc:
             await _emit_step_update(
                 on_step_update,
@@ -617,51 +677,46 @@ async def _execute_serial_steps(
         remaining = clock.remaining()
         if remaining is not None and step_deadline is not None:
             step_deadline = min(loop.time() + remaining, step_deadline)
-        while not (process_waiter.done() and output_reader.done()):
-            if cancel_check is not None and cancel_check():
-                cancelled = True
-                break
-            if step_deadline is not None and loop.time() >= step_deadline:
-                timed_out = True
-                break
-            wait_seconds = 0.25
-            if step_deadline is not None:
-                wait_seconds = min(
-                    wait_seconds,
-                    max(0.01, step_deadline - loop.time()),
+        try:
+            if launch_cancelled:
+                raise asyncio.CancelledError
+            while not (process_waiter.done() and output_reader.done()):
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+                    break
+                if step_deadline is not None and loop.time() >= step_deadline:
+                    timed_out = True
+                    break
+                wait_seconds = 0.25
+                if step_deadline is not None:
+                    wait_seconds = min(
+                        wait_seconds,
+                        max(0.01, step_deadline - loop.time()),
+                    )
+                # 只等待尚未完成的任务，避免 stdout 已关闭但进程仍收尾时空转。
+                pending_tasks = {
+                    task
+                    for task in (process_waiter, output_reader)
+                    if not task.done()
+                }
+                await asyncio.wait(
+                    pending_tasks,
+                    timeout=wait_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-            # 只等待尚未完成的任务，避免 stdout 已关闭但进程仍收尾时空转。
-            pending_tasks = {
-                task
-                for task in (process_waiter, output_reader)
-                if not task.done()
-            }
-            await asyncio.wait(
-                pending_tasks,
-                timeout=wait_seconds,
-                return_when=asyncio.FIRST_COMPLETED,
+        except BaseException:
+            # 外层协程取消或检查回调异常时，同样不能留下仍在写入工作区的命令。
+            await _finish_step_operation(_stop_step(process, process_waiter, output_reader))
+            await _emit_step_update(
+                on_step_update, PreflightStepUpdate(step_index, "cancelled", error="执行任务已中断"),
             )
+            raise
         if timed_out or cancelled:
-            await _terminate_process(process)
-            cleanup_done, cleanup_pending = await asyncio.wait(
-                {process_waiter, output_reader},
-                timeout=1,
-                return_when=asyncio.ALL_COMPLETED,
-            )
+            _, interrupted = await _finish_step_operation(_stop_step(process, process_waiter, output_reader))
             step_output = (
-                output_reader.result()
-                if output_reader in cleanup_done
-                else latest_step_output.decode("utf-8", errors="ignore")
+                latest_step_output.decode("utf-8", errors="ignore")
+                if output_reader.cancelled() else output_reader.result()
             )
-            if cleanup_pending:
-                stdout_transport = getattr(process.stdout, "_transport", None)
-                if stdout_transport is not None:
-                    stdout_transport.close()
-            for task in cleanup_pending:
-                task.cancel()
-            if cleanup_pending:
-                await asyncio.gather(*cleanup_pending, return_exceptions=True)
-                await asyncio.sleep(0)
             if tracker:
                 tracker.finish()
             output = _append_bounded_output(
@@ -684,6 +739,8 @@ async def _execute_serial_steps(
                     error=error,
                 ),
             )
+            if interrupted:
+                raise asyncio.CancelledError
             return StepExecutionOutcome(
                 status=terminal_status,
                 failed_step=step.name,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -139,6 +140,19 @@ def process_identity_exists(identity: ProcessIdentity) -> bool:
     )
 
 
+def process_identity_exited(identity: ProcessIdentity) -> bool:
+    """只有原进程消失、已退出或 PID 已重用才能确认退出，权限不足时继续等待。"""
+
+    try:
+        process = psutil.Process(identity.pid)
+        return (f"{process.create_time():.6f}" != identity.started_at
+                or process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD})
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return True
+    except (psutil.AccessDenied, PermissionError):
+        return False
+
+
 def terminate_process_identities(
     identities: tuple[ProcessIdentity, ...],
     *,
@@ -206,13 +220,21 @@ def terminate_process(
     *,
     force: bool = False,
     tree: bool = True,
+    tracked: set[ProcessIdentity] | None = None,
 ) -> None:
-    """终止指定进程；需要时同时覆盖完整后代进程树。"""
+    """发送终止信号，需要确认退出的调用方可同时收集已发现的后代身份。"""
 
     if pid <= 0:
         return
     if os.name != "nt":
-        descendants = descendant_process_identities(pid) if tree else ()
+        descendants = ()
+        if tree:
+            # 枚举只是为了补收自行脱离进程组的后代。系统可能拒绝枚举却允许给本组发信号。
+            with suppress(OSError, psutil.Error):
+                descendants = descendant_process_identities(pid)
+            if tracked is not None:
+                # 先记录再发信号，部分进程拒绝终止时仍能复核已脱离进程组的后代。
+                tracked.update(descendants)
         target_signal = signal.SIGKILL if force else signal.SIGTERM
         try:
             if tree:
@@ -228,6 +250,9 @@ def terminate_process(
     denied: list[int] = []
     for process in targets:
         try:
+            if tracked is not None and process.pid != pid:
+                with suppress(OSError, psutil.Error):
+                    tracked.add(ProcessIdentity(process.pid, f"{process.create_time():.6f}"))
             if force:
                 process.kill()
             else:
@@ -239,6 +264,37 @@ def terminate_process(
     if denied:
         joined = ", ".join(str(item) for item in denied)
         raise PermissionError(f"无权结束进程 PID {joined}")
+
+
+def process_group_alive(group: int) -> bool:
+    """仅探测已创建的 POSIX 进程组。无权发送信号不能当作退出。"""
+
+    if os.name == "nt" or group <= 0:
+        return False
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if sys.platform.startswith("linux"):
+        # 容器的 PID 1 可能不回收孤儿进程。只有确认组内全是僵尸才忽略仍存在的组。
+        found = False
+        try:
+            for pid in psutil.pids():
+                try:
+                    if os.getpgid(pid) != group:
+                        continue
+                except ProcessLookupError:
+                    continue
+                if pid_exists(pid):
+                    return True
+                found = True
+        except (OSError, psutil.Error):
+            return True
+        if found:
+            return False
+    return True
 
 
 def reap_child(pid: int) -> None:

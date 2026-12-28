@@ -1,6 +1,8 @@
 """并行 CI 用真实子进程验证依赖顺序、取消、超时、容量与步骤追踪。"""
 
 import asyncio
+import os
+import signal
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from teamwork_review_agents.config import PreflightConfig
+from teamwork_review_agents import process_control
 from teamwork_review_agents.environment import SecretRedactor
 from teamwork_review_agents.models import PreflightResult
 from teamwork_review_agents.preflight import build_preflight_environment, execute_preflight_steps
@@ -152,6 +155,143 @@ async def test_cancellation_reaps_children(tmp_path):
             (tmp_path / f"start{i}").unlink()
     await asyncio.sleep(0.85)
     assert not (tmp_path / "orphan").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="验证 POSIX 独立进程组")
+@pytest.mark.parametrize("stop", ["fail_fast", "cancel", "timeout", "task"])
+async def test_stop_without_descendant_enumeration(tmp_path, monkeypatch, stop):
+    """只拒绝读取后代，真实组信号必须仍能阻止步骤在结算后写文件。"""
+
+    def denied(_pid):
+        """模拟受限环境的原生权限错误。"""
+
+        raise PermissionError("无权枚举进程")
+
+    monkeypatch.setattr(process_control, "descendant_process_identities", denied)
+    marker = tmp_path / "started"
+    slow = step("长命令", "import os; Path('started').write_text(str(os.getpid())); "
+                "time.sleep(1.6); Path('late').touch()", [], timeout_seconds=1 if stop == "timeout" else 5)
+    config = pipeline([slow])
+    if stop == "fail_fast":
+        config = pipeline([slow, step("首错", "\nwhile not Path('started').exists(): time.sleep(0.01)\n"
+                                    "raise SystemExit(7)", [])])
+    if stop == "task":
+        # 直接取消串行任务也必须等回收，不能只依赖并行调度器的停止标志。
+        config.parallel_enabled = False
+    cancel = asyncio.Event()
+    task = asyncio.create_task(execute(config, tmp_path, cancel_check=cancel.is_set))
+    async with asyncio.timeout(5):
+        while not marker.exists() or not marker.read_text():
+            await asyncio.sleep(0.01)
+        pid = int(marker.read_text())
+        if stop == "task":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            if stop == "cancel":
+                cancel.set()
+            outcome = await task
+            assert outcome.status == {"fail_fast": "failure", "cancel": "cancelled", "timeout": "timed_out"}[stop]
+            if stop == "fail_fast":
+                assert outcome.failed_step == "首错" and outcome.exit_code == 7
+    try:
+        assert not process_control.pid_exists(pid)
+        assert not (tmp_path / "late").exists()
+    finally:
+        # 回归时也只回收本测试创建的进程组。
+        if process_control.pid_exists(pid):
+            os.killpg(pid, signal.SIGKILL)
+
+
+async def test_cancel_during_process_launch_still_reaps_command(tmp_path, monkeypatch):
+    """在系统已创建命令、协程尚未拿到句柄时取消，仍要等到退出再结算。"""
+
+    launch = asyncio.create_subprocess_exec
+    started, resume = asyncio.Event(), asyncio.Event()
+    processes = []
+    updates = []
+
+    async def delayed_launch(*args, **kwargs):
+        """控制句柄交付时机，无需依赖系统的进程启动速度。"""
+
+        processes.append(await launch(*args, **kwargs))
+        started.set()
+        await resume.wait()
+        return processes[0]
+
+    async def record(update):
+        """在步骤写入终态时检查真实退出码。"""
+
+        updates.append((update.status, processes[0].returncode if processes else None))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_launch)
+    config = PreflightConfig(enabled=True, steps=[step("启动", "time.sleep(5)")])
+    task = asyncio.create_task(execute(config, tmp_path, on_step_update=record))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert [status for status, _ in updates] == ["running", "cancelled"]
+        assert updates[-1][1] is not None and processes[0].returncode != 0
+    finally:
+        resume.set()
+        for process in processes:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="验证 POSIX 独立进程组")
+async def test_cancellation_waits_for_group_even_when_parent_and_pipe_exit(tmp_path, monkeypatch):
+    """父进程和管道先结束，组内子进程仍存活时不得释放名额。"""
+
+    killpg = os.killpg
+    loop = asyncio.get_running_loop()
+    blocked = asyncio.Event()
+    released = asyncio.Event()
+    updates = []
+
+    def delayed_kill(group, sig):
+        """允许探测进程组，模拟停止请求暂时未生效。"""
+
+        if sig == signal.SIGKILL and not released.is_set():
+            (tmp_path / "stop").touch()
+            loop.call_soon_threadsafe(blocked.set)
+            return
+        killpg(group, sig)
+
+    async def record(update):
+        """终态写入会同时释放全局名额。"""
+
+        updates.append(update.status)
+
+    monkeypatch.setattr(process_control.os, "killpg", delayed_kill)
+    monkeypatch.setattr(process_control, "descendant_process_identities", lambda _pid: ())
+    # 子进程继承进程组但关闭输出，父进程在第一次停止请求后自行退出。
+    child = "import os,time; os.close(1); os.close(2); time.sleep(5)"
+    config = pipeline([step("父命令", "import os,subprocess,sys; "
+                            f"p=subprocess.Popen([sys.executable,'-c',{child!r}]); "
+                            "Path('child').write_text(str(p.pid)); "
+                            "\nwhile not Path('stop').exists(): time.sleep(0.01)", [])])
+    cancel = asyncio.Event()
+    task = asyncio.create_task(execute(config, tmp_path, on_step_update=record, cancel_check=cancel.is_set))
+    try:
+        async with asyncio.timeout(5):
+            while not (tmp_path / "child").exists():
+                await asyncio.sleep(0.01)
+            cancel.set()
+            await blocked.wait()
+            await asyncio.sleep(1.1)
+            assert not task.done() and updates == ["running"]
+    finally:
+        released.set()
+        result = await asyncio.wait_for(task, 6)
+    assert result.status == "cancelled" and updates == ["running", "cancelled"]
+    assert not process_control.pid_exists(int((tmp_path / "child").read_text()))
 
 
 async def test_atomic_capacity_and_history(tmp_path):
