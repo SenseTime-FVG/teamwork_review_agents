@@ -1063,3 +1063,48 @@ async def test_manual_retry_updates_only_existing_current_comment(diagnosis_comm
         assert case.remote.update_change_request_comment.call_args.args[2].count(COPY_HEADING) == 1
     else:
         case.remote.update_change_request_comment.assert_not_called()
+
+
+def test_excerpt_limits_long_lines_without_changing_full_log(diagnosis_case, monkeypatch):
+    """同一行跨越多块并在凭据中间达到上限，后面的错误行号与完整日志保持一致。"""
+
+    from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
+
+    case = diagnosis_case
+    run_id = case.result.run_id
+    prefix = "ValueError: 开头 "
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_LINE_CHARS", len(prefix) + 9)
+    long_line = prefix + "sensitive-value" + "大" * 100_000
+    for chunk in ["准备\n" + prefix + "sens", "itive-value", "大" * 50000, "大" * 50000 + "\n", "FAILED 用例一"]:
+        case.store.append_preflight_log(run_id, stream="stdout", event_type="output", payload=chunk)
+    excerpt = failure_excerpt(case.store, run_id, SecretRedactor(["sensitive-value"]))
+    assert "sens" not in str(excerpt)
+    assert any(item["line"] == 2 and item.get("truncated") for item in excerpt)
+    assert {"line": 3, "text": "FAILED 用例一"} in excerpt
+    page = execute_ci_diagnosis_tool(case.config, diagnosis_context(case), "read_ci_log", {"offset": 1}, None)
+    assert page["lines"] == [{"line": 2, "text": long_line}, {"line": 3, "text": "FAILED 用例一"}]
+
+
+def test_excerpt_stops_at_scan_budget_and_closes_log(monkeypatch):
+    """预算耗尽后即刻关闭迭代器，不拉取剩余日志，也不展示截断的凭据。"""
+
+    from teamwork_review_agents.ci_diagnosis_tools import failure_excerpt
+
+    prefix = "准备\nValueError: first\n第二条消息 sensitive"
+    monkeypatch.setattr("teamwork_review_agents.ci_diagnosis_tools._EXCERPT_SCAN_CHARS", len(prefix))
+    closed = []
+
+    def chunks(run_id):
+        """用预算外的行验证自动摘要会主动停止读取。"""
+
+        try:
+            yield prefix[:8]
+            yield prefix[8:] + "-value\n后续日志"
+            pytest.fail("不应继续查询预算之外的日志")
+        finally:
+            closed.append(run_id)
+
+    excerpt = failure_excerpt(SimpleNamespace(iter_preflight_output=chunks), "run", SecretRedactor(["sensitive-value"]))
+    assert closed == ["run"] and "sensitive" not in str(excerpt)
+    assert {"line": 2, "text": "ValueError: first"} in excerpt
+    assert excerpt[-1]["line"] == 3 and excerpt[-1]["truncated"] and "read_ci_log" in excerpt[-1]["text"]
