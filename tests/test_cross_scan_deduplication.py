@@ -18,11 +18,15 @@ from teamwork_review_agents.orchestrator import (
     plan_rule_invocations,
 )
 from teamwork_review_agents.preflight import run_ci_pipeline
+from teamwork_review_agents.state import StateStore
 
 
 def event(snapshot_factory, index, *, batch=None, action="commits_changed", **changes):
     """同源批次可以有多条平台活动，用不同批次复现排队。"""
 
+    # 默认模拟同仓库，缺失来源的场景显式传空原始数据。
+    if not changes.get("source_project"):
+        changes.setdefault("raw", {"pull_request": {"head": {"repo": {"id": 1}}, "base": {"repo": {"id": 1}}}})
     snapshot = snapshot_factory(provider="github-main", **changes)
     return ChangeEvent(
         id=f"event-{index}", type=f"change_request.{action}", batch_id=batch or f"scan-{index}",
@@ -57,6 +61,63 @@ def test_scope_and_manual_boundaries(snapshot_factory, key):
               create_manual_replay_event(old, batch_id="manual:again")]
     winners = plan_rule_invocations([rule], records + manual)
     assert [item.events[0].id for item in winners] == [other.id, last.id, manual[1].id, manual[2].id]
+
+
+@pytest.mark.parametrize("first,second,merge", [
+    ({"source_project": "alice/demo"}, {"source_project": "bob/demo"}, False),
+    ({"source_project": "alice/demo"}, {"source_project": "alice/demo"}, True),
+    ({"source_project": "alice/demo"}, {"source_project": "alice/demo", "source_branch": "Feature/demo"}, False),
+    ({"raw": {"pull_request": {"head": {"repo": {"id": 10}}}}},
+     {"raw": {"pull_request": {"head": {"repo": {"id": 20}}}}}, False),
+    ({"raw": {"pull_request": {"head": {"repo": {"full_name": "Alice/demo"}}}}},
+     {"raw": {"pull_request": {"head": {"repo": {"full_name": "alice/demo"}}}}}, True),
+    ({"raw": {"pull_request": {"head": {"repo": None}}}}, {}, False),
+    ({"raw": {}}, {"raw": {}}, False),
+    ({"raw": {"merge_request": {"source_project_id": 7, "target_project_id": 1}}},
+     {"raw": {"merge_request": {"source_project_id": 8, "target_project_id": 1}}}, False),
+    ({"raw": {"merge_request": {"source_project_id": 7}}, "source_project": "fork/demo"},
+     {"raw": {"merge_request": {"source_project_id": 7}}, "source_project": "7"}, True),
+])
+def test_source_project_boundary_at_all_queue_checks(tmp_path, snapshot_factory, first, second, merge):
+    """同名分支在初次排队、CI 后复查、Agent 准备前及手动批次都按源项目隔离。"""
+
+    rule = review(deduplicate_source_branch_per_scan="across_scans")
+    current = event(snapshot_factory, 1, number=7, **first)
+    newer = event(snapshot_factory, 2, number=8, **second)
+    check = _post_ci_check(rule, current)
+    assert check is not None
+    manual = [create_manual_replay_event(item, batch_id="manual:one") for item in (current, newer)]
+    for batch in ([current, newer], [current, newer.model_copy(update={"batch_id": current.batch_id})], manual):
+        assert [item.events[0].number for item in plan_rule_invocations([rule], batch)] == (
+            [8] if merge else [7, 8]
+        )
+
+    # 两个独立状态库分别复现新事件在 CI 期间和 Agent 排队期间入队。
+    store = StateStore(tmp_path / "ci.db")
+    store.initialize()
+    store.enqueue_events([current, newer])
+    assert store.claim_event(current.id, 2)
+    skipped = store.record_event_dispatches(
+        [current.id], [(current.id, "key", rule.name, rule.agents[0])],
+        post_ci_checks={(current.id, rule.name): check},
+    )
+    assert bool(skipped) == merge
+    store = StateStore(tmp_path / "agent.db")
+    store.initialize()
+    queued_review(store, current)
+    store.enqueue_events([newer])
+    assert store.mark_agent_run_preparing(current.id, queue_check=check) is (None if merge else True)
+    assert store.get_event_detail(current.id)["post_ci_skipped_rules"] == (["review"] if merge else [])
+
+
+def test_target_branch_can_still_merge_different_forks(snapshot_factory):
+    """启用多个维度时，同目标分支仍能独立合并来自不同 Fork 的请求。"""
+
+    current = event(snapshot_factory, 1, number=7, source_project="alice/demo")
+    newer = event(snapshot_factory, 2, number=8, source_project="bob/demo")
+    rule = review(deduplicate_source_branch_per_scan="across_scans", deduplicate_target_branch_per_scan="across_scans")
+    assert [item.events for item in plan_rule_invocations([rule], [current, newer])] == [(newer,)]
+    assert _post_ci_check(rule, current)(newer)
 
 
 def test_mixed_scopes_and_late_activity(snapshot_factory):

@@ -677,6 +677,7 @@ async def test_source_branch_dedup_suppresses_older_change_request(
         repository_id="demo",
         number=7,
         source_branch="feature/shared",
+        raw={"pull_request": {"head": {"repo": {"id": 1}}, "base": {"repo": {"id": 1}}}},
         head_sha="a" * 40,
     )
     old_two = old_one.model_copy(update={"number": 8, "head_sha": "c" * 40})
