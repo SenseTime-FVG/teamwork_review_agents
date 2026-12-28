@@ -627,6 +627,12 @@ class StateStore:
             """)
             self._ensure_column(connection, "event_inbox", "queue_reason", "TEXT")
             self._ensure_column(connection, "event_inbox", "unmatched_reason", "TEXT")
+            # 旧库无法证明扫描是否完整。存量事件仍可执行，但不能替代其他请求的审核。
+            self._ensure_column(connection, "event_inbox", "scan_status", "TEXT NOT NULL DEFAULT 'unknown'")
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_event_writing_scan ON event_inbox(repository_id)
+                WHERE scan_status='writing'
+            """)
             for table in ("agent_runs", "event_inbox"):
                 # 历史记录默认仍可重试；迁移不改变旧任务的调度语义。
                 self._ensure_column(connection, table, "retryable", "INTEGER NOT NULL DEFAULT 1")
@@ -905,6 +911,8 @@ class StateStore:
         now = time.time()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            # 服务中断前已提交的单条事件仍有效，仓库批次未完成则不能用于去重。
+            connection.execute("UPDATE event_inbox SET scan_status='failed' WHERE scan_status='writing'")
             connection.execute(
                 """
                 UPDATE event_inbox
@@ -1143,6 +1151,8 @@ class StateStore:
         connection: sqlite3.Connection,
         events: Iterable[ChangeEvent],
         now: float,
+        *,
+        scanning: bool = False,
     ) -> int:
         """在已有事务中幂等写入事件并返回新增数量。"""
 
@@ -1156,8 +1166,8 @@ class StateStore:
                 """
                 INSERT OR IGNORE INTO event_inbox (
                     event_id, event_type, repository_id, number, payload,
-                    status, attempts, created_at, updated_at
-                ) SELECT ?, ?, ?, ?, ?, 'pending', 0, ?, ?
+                    status, attempts, created_at, updated_at, scan_status
+                ) SELECT ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?
                   WHERE NOT EXISTS (SELECT 1 FROM event_receipts WHERE event_id = ?)
                 """,
                 (
@@ -1168,6 +1178,7 @@ class StateStore:
                     payload,
                     now,
                     now,
+                    "writing" if scanning else "completed",
                     event.id,
                 ),
             )
@@ -1529,6 +1540,7 @@ class StateStore:
         events: Iterable[ChangeEvent],
         *,
         activity_cursor: dict[str, Any] | None = None,
+        scanning: bool = False,
     ) -> int:
         """在一个事务中更新快照、事件和可选 Provider 活动游标。"""
 
@@ -1548,7 +1560,7 @@ class StateStore:
                 event.model_copy(update={"source_generation": generation})
                 for event in pending
             ]
-            inserted = self._insert_events(connection, annotated, now)
+            inserted = self._insert_events(connection, annotated, now, scanning=scanning)
             connection.execute(
                 """
                 INSERT INTO snapshots (snapshot_key, payload, updated_at)
@@ -1579,6 +1591,20 @@ class StateStore:
                 )
             connection.commit()
         return inserted
+
+    def finish_scan_batch(
+        self, repository_id: str, batch_id: str, *, watermark: dict[str, str] | None = None,
+    ) -> None:
+        """仅整仓成功才同时确认批次和推进水位，失败保留已写入的事件供独立调度。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """UPDATE event_inbox SET scan_status=?
+                   WHERE repository_id=? AND scan_status='writing' AND json_extract(payload, '$.batch_id')=?""",
+                ("completed" if watermark is not None else "failed", repository_id, batch_id),
+            )
+            if watermark is not None:
+                self._write_service_state(connection, f"repository_scan:{repository_id}", watermark)
 
     def newer_source_head(self, repository_id: str, number: int, generation: int) -> str | None:
         """只返回同一变更请求中代次更高的提交，忽略同一提交上的状态或标签变化。"""
@@ -1644,7 +1670,7 @@ class StateStore:
                 (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
                  WHERE s.event_id = e.event_id) AS suppressed
             FROM event_inbox e
-            WHERE status = 'pending' AND attempts = 0
+            WHERE status = 'pending' AND attempts = 0 AND scan_status = 'completed'
               AND (:repo IS NULL OR e.repository_id = :repo)
               AND COALESCE(json_extract(payload, '$.origin'), 'scanner') = 'scanner'
               AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id = e.event_id)
@@ -5479,16 +5505,17 @@ class StateStore:
         """更新后台服务心跳或控制状态。"""
 
         with self.connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO service_state (state_key, payload, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(state_key) DO UPDATE SET
-                    payload = excluded.payload,
-                    updated_at = excluded.updated_at
-                """,
-                (key, json.dumps(payload, ensure_ascii=False), time.time()),
-            )
+            self._write_service_state(connection, key, payload)
+
+    @staticmethod
+    def _write_service_state(connection: sqlite3.Connection, key: str, payload: dict[str, Any]) -> None:
+        """复用调用方的事务，保证扫描水位与事件的去重资格一致。"""
+
+        connection.execute(
+            """INSERT INTO service_state (state_key, payload, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(state_key) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at""",
+            (key, json.dumps(payload, ensure_ascii=False), time.time()),
+        )
 
     def get_service_state(self, key: str) -> dict[str, Any] | None:
         """读取后台服务状态。"""
