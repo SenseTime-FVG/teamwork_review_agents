@@ -112,7 +112,14 @@ class GitHubProvider(BaseProvider):
                 break
             page += 1
 
-        # 同一 SHA 上可以有很多其他检查，不能把本次较早的 pending 当成最新记录。
+        return await self.owns_commit_status(repository, sha, context, status_id, "pending")
+
+    async def owns_commit_status(
+        self, repository: RepositoryConfig, sha: str, context: str, status_id: int, state: str,
+    ) -> bool:
+        """按最新优先分页，只认首条同名状态，避免取消或补链覆盖其他运行。"""
+
+        path = f"repos/{repository.project}"
         page = 1
         while True:
             statuses = await self.get_json(
@@ -124,7 +131,7 @@ class GitHubProvider(BaseProvider):
                 if not isinstance(status, dict) or not isinstance(status.get("context"), str):
                     return False
                 if status["context"].casefold() == context.casefold():
-                    return (status.get("state") == "pending" and type(status.get("id")) is int
+                    return (status.get("state") == state and type(status.get("id")) is int
                             and status["id"] == status_id)
             if len(statuses) < 100:
                 return False

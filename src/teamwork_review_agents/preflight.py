@@ -1310,8 +1310,11 @@ class PreflightExecutor:
                     # 远端查询期间扫描器可能已发现新的 PR，或原 PR 已强推回来。
                     if await asyncio.to_thread(self.store.github_head_in_use, repository.id, sha) or lease.lost:
                         return None
-                if (provider_config.kind == "github" and attachment_attempt is not None
-                    and state in {"failure", "error"} and repository.preflight.publish_failure_comment):
+                github_link = github_key is not None and attachment_attempt is not None
+                if github_link and (not target or not target.github_status_id):
+                    # 旧记录缺少可核验的状态 ID，保留已发布的 PR 报告并继续本 PR 的清理。
+                    return target
+                if github_link and state in {"failure", "error"} and repository.preflight.publish_failure_comment:
                     records = await asyncio.to_thread(
                         self.store.list_managed_comments, repository_id=repository.id, number=number,
                         namespace="preflight", slot=repository.preflight.status_context,
@@ -1321,12 +1324,26 @@ class PreflightExecutor:
                             repository, number, str(records[-1]["remote_comment_id"]),
                         )
                         target_url = report_url or target_url
+                if github_link:
+                    # GitHub 补链会新增状态。在同一把共享锁内，最后核对该位置仍属于本次终态。
+                    async with asyncio.timeout(provider_config.request_timeout_seconds):
+                        owned = await remote.owns_commit_status(
+                            repository, sha, context, target.github_status_id, state,
+                        )
+                    if lease.lost:
+                        raise RuntimeError("核对 GitHub 补链权限期间共享状态租约失效")
+                    if owned is not True:
+                        # 门禁已易主。原目标仍代表本次已发布的终态，报告和评论照常生效。
+                        return target
                 published = await remote.set_commit_status(
                     repository, sha, state=state, context=context,
                     description=description, target_url=target_url, ref=ref,
                     source_project=source_project, number=number, target=target,
                 )
-                if github_key and run_id and state in {"success", "failure"}:
+                if github_link and run_id and published is not None:
+                    # 诊断完成后可能再次补链，届时只允许更新刚刚写入的新 ID。
+                    await asyncio.to_thread(self.store.set_preflight_status_target, run_id, published)
+                elif github_key and run_id and state in {"success", "failure"}:
                     await asyncio.to_thread(self.store.remember_github_terminal, run_id, github_key)
                 return published
 
@@ -1404,7 +1421,8 @@ class PreflightExecutor:
                     repository, result, replace_existing=False, update_existing=True, ci_attempt=ci_attempt,
                 )
                 # 报告和评论只属于本 PR，补链接也不能改写另一 PR 的共享门禁。
-                if not report_only and not await self._link_log_status(repository, result, ci_attempt):
+                if (not report_only and result.remote_status_target is not None
+                        and not await self._link_log_status(repository, result, ci_attempt)):
                     return "obsolete"
                 if delivery:
                     await asyncio.to_thread(
