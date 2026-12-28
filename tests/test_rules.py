@@ -88,8 +88,10 @@ def test_rule_can_deduplicate_different_change_requests_by_source_branch(
 ) -> None:
     """源分支去重应跨 MR / PR 选择最新匹配事件。"""
 
-    old_one = snapshot_factory(number=1, source_branch="feature/shared", head_sha="a" * 40)
-    old_two = snapshot_factory(number=2, source_branch="feature/shared", head_sha="c" * 40)
+    # 两个请求明确来自同一 GitLab 项目。
+    raw = {"merge_request": {"source_project_id": 1, "target_project_id": 1}}
+    old_one = snapshot_factory(number=1, source_branch="feature/shared", head_sha="a" * 40, raw=raw)
+    old_two = snapshot_factory(number=2, source_branch="feature/shared", head_sha="c" * 40, raw=raw)
     event_one = next(
         event
         for event in detect_events(
@@ -146,6 +148,7 @@ def test_rule_can_deduplicate_by_any_enabled_branch_dimension(snapshot_factory) 
             number=number,
             source_branch=source,
             target_branch=target,
+            raw={"merge_request": {"source_project_id": 1, "target_project_id": 1}},
             head_sha=head,
         )
         current = old.model_copy(

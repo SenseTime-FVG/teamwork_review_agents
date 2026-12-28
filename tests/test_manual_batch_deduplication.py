@@ -17,7 +17,10 @@ from teamwork_review_agents.webapp import create_app
 def source_event(snapshot_factory, index=0, **overrides):
     """构造时间可比较、可调整分支和仓库的原始事件。"""
 
-    snapshot = snapshot_factory(provider="github-main", **overrides)
+    # 这些手动重放都来自同一项目，保留可确认的仓库身份。
+    snapshot = snapshot_factory(provider="github-main", raw={
+        "pull_request": {"head": {"repo": {"id": 1}}, "base": {"repo": {"id": 1}}},
+    }, **overrides)
     return ChangeEvent(
         id=f"source-{index}", type="change_request.commits_changed",
         provider=snapshot.provider, repository_id=snapshot.repository_id,

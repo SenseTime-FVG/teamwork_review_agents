@@ -608,7 +608,7 @@ rules:
     # 三项独立选择 false（关闭）、true（单轮）、across_scans（跨轮合并排队事件）。
     # 审核按 MR / PR 跨轮去重。CI 通过后有更新的匹配事件时，跳过本轮审核。
     deduplicate_per_scan: across_scans
-    # 同一仓库内按源分支合并，可能覆盖不同 MR / PR。
+    # 同一仓库内按源项目和完整源分支名合并。来源不明时仅合并同一 MR / PR。
     deduplicate_source_branch_per_scan: false
     # 同一仓库内按目标分支合并，可能覆盖不同 MR / PR。
     deduplicate_target_branch_per_scan: false
