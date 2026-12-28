@@ -25,7 +25,7 @@ def initialize_run_retention(db: sqlite3.Connection) -> None:
         number INTEGER NOT NULL, head_sha TEXT NOT NULL, source_generation INTEGER NOT NULL,
         status TEXT NOT NULL, failed_step TEXT, exit_code INTEGER, config_revision TEXT NOT NULL,
         started_at REAL NOT NULL, finished_at REAL NOT NULL, status_published INTEGER NOT NULL,
-        remote_status_target TEXT
+        remote_status_target TEXT, attempts INTEGER NOT NULL DEFAULT 1
     )""")
     # 临时检出的归属判断不应依赖尚未过期的运行详情。
     db.execute("""CREATE TABLE IF NOT EXISTS preflight_checkout_history (
@@ -74,21 +74,24 @@ _AGENT = """
 """
 
 
-def _delete_ci(db: sqlite3.Connection, key: str) -> None:
+def _delete_ci(db: sqlite3.Connection, key: str, max_attempts: int) -> None:
     """回收详情，保留已验证的门禁结果及工作区回收所需的提交依据。"""
 
+    # 只保留当前键已耗尽的异常。被手动重开替换的历史键不再参与调度。
     db.execute("""
         INSERT OR REPLACE INTO preflight_receipts (
             idempotency_key, run_id, repository_id, number, head_sha, source_generation, status,
             failed_step, exit_code, config_revision, started_at, finished_at, status_published,
-            remote_status_target, github_terminal_key
+            remote_status_target, github_terminal_key, attempts
         )
         SELECT idempotency_key, run_id, repository_id, number, head_sha, source_generation, status,
                failed_step, exit_code, config_revision, started_at, finished_at, status_published,
-               CASE WHEN status_published=0 THEN remote_status_target END, github_terminal_key
+               CASE WHEN status!='error' AND status_published=0 THEN remote_status_target END,
+               CASE WHEN status!='error' THEN github_terminal_key END, attempts
         FROM preflight_runs WHERE run_id=? AND trigger_source='event' AND number IS NOT NULL
-             AND status IN ('success','failure','timed_out')
-    """, (key,))
+             AND (status IN ('success','failure','timed_out')
+                  OR (status='error' AND attempts>=? AND instr(idempotency_key, ':exhausted:')=0))
+    """, (key, max_attempts))
     db.execute("""
         INSERT INTO preflight_checkout_history
         SELECT repository_id, head_sha, finished_at FROM preflight_runs
@@ -126,7 +129,7 @@ def _prune(db: sqlite3.Connection, *, ci: bool, cutoff: float, limit: int, attem
                 if current is None or tuple(current) != tuple(row):
                     continue
                 if ci:
-                    _delete_ci(db, key)
+                    _delete_ci(db, key, attempts)
                 else:
                     db.execute("DELETE FROM agent_runs WHERE root_run_id=?", (key,))
                 removed += row["size"]

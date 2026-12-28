@@ -4,14 +4,16 @@ import json
 import sqlite3
 import sys
 import time
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
 from teamwork_review_agents.cli import main
-from teamwork_review_agents.config import WebConfig
-from teamwork_review_agents.events import detect_events
+from teamwork_review_agents.config import PreflightConfig, WebConfig
+from teamwork_review_agents.events import create_manual_replay_event, detect_events, detect_target_branch_event
 from teamwork_review_agents.models import CommitStatusTarget
 from teamwork_review_agents.preflight import PreflightExecutor, preflight_idempotency_key
 from teamwork_review_agents.state import StateStore
@@ -210,13 +212,115 @@ async def test_old_gitlab_receipt_never_guesses_pipeline(store, configured_app_f
     assert prune(store) == (1, 0)
     with store.connect() as db:
         db.execute("ALTER TABLE preflight_receipts DROP COLUMN remote_status_target")
+        db.execute("ALTER TABLE preflight_receipts DROP COLUMN attempts")
     store.initialize()
     store.save_snapshot_and_events(snap, [event])
     executor = PreflightExecutor(config, store)
     executor._set_remote_status = AsyncMock()
     result = await executor.ensure_passed(event)
     assert result.reused and result.status == "error" and "缺少原 GitLab" in result.error
+    assert store.get_preflight_run(key)["attempts"] == 1
     executor._set_remote_status.assert_not_awaited()
+
+
+@pytest.mark.parametrize("rearchive", [False, True])
+async def test_exhausted_ci_survives_cleanup_until_manual_restart(
+    store, configured_app_factory, snapshot_factory, tmp_path, monkeypatch, rearchive,
+):
+    """同源目标更新不能重置额度，手动重开在恢复前后均只关联新运行。"""
+
+    config = configured_app_factory()
+    config.runtime.event_retry_count = 2
+    config.repositories[0].preflight = PreflightConfig(
+        enabled=True, steps=[{"name": "单测", "command": [sys.executable, "-c", "print('ok')"]}],
+    )
+    monkeypatch.setenv("GITHUB_TOKEN", "test-only")
+    initial = snapshot_factory(provider="github-main", target_head_sha="b" * 40)
+    changed = initial.model_copy(update={"target_head_sha": "c" * 40})
+    first = detect_events(None, initial, emit_initial=True)[0]
+    followup, = detect_target_branch_event(initial, changed, batch_id="next", occurred_at=datetime.now(UTC))
+    key = preflight_idempotency_key(config, first)
+    assert preflight_idempotency_key(config, followup) == key
+    store.save_snapshot_and_events(initial, [first])
+    executor = PreflightExecutor(config, store)
+    executor._set_remote_status = AsyncMock(return_value=None)
+    executor._sync_failure_comment_safely = AsyncMock()
+    executor._queue_log_delivery = AsyncMock()
+    checkouts = 0
+
+    @contextmanager
+    def checkout(*_args, **_kwargs):
+        """前三次检出失败，之后允许手动检查执行真实命令。"""
+
+        nonlocal checkouts
+        checkouts += 1
+        if checkouts <= 3:
+            raise OSError("临时检出异常")
+        yield tmp_path
+
+    def expire():
+        """过期最后一个实际关联事件后回收详情。"""
+
+        with store.connect() as db:
+            db.execute("UPDATE event_inbox SET status='completed', updated_at=1")
+        assert store.prune_events(older_than=10, unmatched_older_than=10, max_events=10, max_attempts=3) == 1
+        assert prune(store) == (1, 0)
+        assert store.get_preflight_run(failed.run_id) is None
+        assert not store.list_preflight_logs(failed.run_id)
+
+    monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", checkout)
+    for _ in range(3):
+        failed = await executor.ensure_passed(first)
+        assert failed.status == "error" and not failed.reused
+    assert (await executor.ensure_passed(first)).reused
+    expire()
+    store.initialize()
+    store.save_snapshot_and_events(changed, [followup])
+    cached = await executor.ensure_passed(followup)
+    assert checkouts == 3
+    assert cached.run_id == failed.run_id and cached.status == "error" and cached.history_expired and cached.reused
+    assert not cached.output and "临时检出异常" not in str(cached.error)
+    assert store.get_preflight_run(cached.run_id)["attempts"] == 3
+    executor._set_remote_status.assert_not_awaited()
+    executor._sync_failure_comment_safely.assert_not_awaited()
+    executor._queue_log_delivery.assert_not_awaited()
+    if rearchive:
+        expire()
+    manual = create_manual_replay_event(followup)
+    store.enqueue_events([manual])
+    recovered = await executor.ensure_passed(manual)
+    assert recovered.run_id != failed.run_id and recovered.status == "success" and not recovered.reused
+    assert store.get_preflight_run(recovered.run_id)["attempts"] == 1
+    assert (await executor.ensure_passed(manual)).reused and checkouts == 4
+    with store.connect() as db:
+        assert [row[0] for row in db.execute(
+            "SELECT run_id FROM event_preflight_links WHERE event_id=?", (manual.id,),
+        )] == [recovered.run_id]
+        assert not db.execute("SELECT 1 FROM preflight_receipts WHERE idempotency_key=?", (key,)).fetchone()
+
+
+def test_claim_rechecks_archived_error_in_transaction(store, snapshot_factory):
+    """模拟缓存读取与正式领取之间发生清理，且手动重开失败时必须回滚凭据。"""
+
+    snap = snapshot_factory(provider="github-main", number=1, head_sha="head")
+    event = detect_events(None, snap, emit_initial=True)[0]
+    store.save_snapshot_and_events(snap, [event])
+    with store.connect() as db:
+        ci(db, "exhausted", event="gone", status="error")
+        db.execute("UPDATE preflight_runs SET attempts=3,status_published=1,github_terminal_key='context'")
+    assert prune(store) == (1, 0)
+    assert store.other_pr_github_terminal("context", 2, "head", "demo", "config") is None
+    args = dict(proposed_run_id="new", idempotency_key="exhausted", event_id=event.id, repository_id="demo",
+                number=1, head_sha="head", config_revision="config", max_attempts=3)
+    with store.connect() as db:
+        db.execute("""CREATE TRIGGER reject_new BEFORE INSERT ON preflight_runs WHEN NEW.run_id='new'
+                      BEGIN SELECT RAISE(ABORT,'模拟写入异常'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.begin_preflight_run(**args, restart_exhausted_error=True)
+    with store.connect() as db:
+        db.execute("DROP TRIGGER reject_new")
+    assert store.begin_preflight_run(**args) is None
+    assert store.get_preflight_run("exhausted")["attempts"] == 3
 
 
 def test_independent_limits_and_expiry(store):

@@ -1761,7 +1761,8 @@ class PreflightExecutor:
             reused = result.model_copy(update={"reused": True, "source_generation": event.source_generation})
             if superseded.is_set():
                 return reused.model_copy(update={"status": "superseded"})
-            if result.status_published:
+            # 耗尽凭据只用于维持本地重试上限，不能将基础设施异常补发为测试失败。
+            if result.status == "error" or result.status_published:
                 return reused
             # 关闭自动取消时幂等键不区分代次，强推回原 SHA 也不能补写旧流水线。
             generation = await asyncio.to_thread(self.store.source_generation, repository.id, event.number)
