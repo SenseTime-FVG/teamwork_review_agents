@@ -26,6 +26,7 @@ import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, wo
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { remoteChange } from "./repositoryRemote";
+import { useOperationError } from "./useOperationError";
 import { UpdateGuard, useBrowserUpdates, useUpdateGuard } from "./browserUpdates";
 import { followsLogEnd, useDrawerPosition, usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
@@ -4636,6 +4637,7 @@ function RepositoryConnectionsEditor(props: {
   }
 
   function clearDraft() {
+    props.onError("");
     setEditingName(null);
     setCreating(false);
     setDraftName("");
@@ -6046,6 +6048,7 @@ function RepositoriesView(props: {
   useEffect(() => () => props.onDirtyChange(false), [props.onDirtyChange]);
 
   function clearDraft() {
+    props.onError("");
     setCreating(false);
     setEditing(false);
     setDraftDocument(null);
@@ -7551,6 +7554,7 @@ function AgentsView(props: {
   useEffect(() => () => props.onDirtyChange(false), [props.onDirtyChange]);
 
   function clearDraft() {
+    props.onError("");
     setCreating(false);
     setEditing(false);
     setDraftDocument(null);
@@ -8026,6 +8030,7 @@ function EventRulesView(props: {
   useEffect(() => () => props.onDirtyChange(false), [props.onDirtyChange]);
 
   function clearDraft() {
+    props.onError("");
     setCreating(false);
     setEditing(false);
     setDraftDocument(null);
@@ -8400,6 +8405,7 @@ function ScheduledRulesView(props: {
   useEffect(() => () => props.onDirtyChange(false), [props.onDirtyChange]);
 
   function clearDraft() {
+    props.onError("");
     setCreating(false);
     setEditing(false);
     setDraftRule(null);
@@ -8785,6 +8791,8 @@ function RulesView(props: {
 }) {
   const [kind, setKind] = usePageLocation<"event" | "schedule">("ruleKind", "event");
   const [dirty, setDirty] = useState(false);
+  // 事件规则与定时规则共用同一个侧栏入口，切换列表时也结束上个页面的提示。
+  useLayoutEffect(() => props.onError(""), [kind, props.onError]);
 
   return (
     <div className="rules-page-stack">
@@ -10964,13 +10972,14 @@ export default function App() {
   const [requestedRunId, setRequestedRunId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
   const [token, setToken] = useState(getToken());
   // 正在输入管理 Token 时保留焦点和内容，离开输入框再按新凭据加载。
   const [tokenEditing, setTokenEditing] = useState(false);
   // 冻结向导打开时的配置与版本，后台变更由保存时的版本校验阻止覆盖。
   const [setupDraft, setSetupDraft] = useState<{ document: ConfigDocument; revision: string } | null>(null);
+  const [error, setError] = useOperationError(tab, detail.backButton, !!setupDraft);
 
   const refreshOperationalData = useCallback(async () => {
     const requestSequence = operationalRequestSequence.current + 1;
@@ -11040,7 +11049,7 @@ export default function App() {
 
   const load = useCallback(async () => {
     setLoading(true);
-    setError("");
+    setLoadError("");
     try {
       // 数据库请求可能长时间等待锁，首屏不能等待执行列表才展示健康告警。
       void refreshOperationalData().catch(() => undefined);
@@ -11058,9 +11067,9 @@ export default function App() {
       setAgentDetailDirty(false);
       setRuleDetailDirty(false);
       setRepositoryDetailDirty(false);
-      if (config.error) setError(config.error);
+      if (config.error) setLoadError(config.error);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "加载失败");
+      setLoadError(reason instanceof Error ? reason.message : "加载失败");
     } finally {
       setLoading(false);
     }
@@ -11126,6 +11135,7 @@ export default function App() {
   // 本地保存后丢弃保存前发出的状态请求，避免把自己的提交误报为外部修改。
   function acknowledgeRevision(nextRevision: string) {
     operationalRequestSequence.current += 1;
+    setLoadError("");
     setRevision(nextRevision);
     setStatus(current => ({ ...current, saved_config_revision: nextRevision }));
   }
@@ -11675,7 +11685,10 @@ export default function App() {
                 if (!tokenEditing) return;
                 setTokenEditing(false);
                 persistToken(token);
-                if (!updates.blockedByForm) void load();
+                if (!updates.blockedByForm) {
+                  setError("");
+                  void load();
+                }
               }} /></label>
             {tab === "overview" && (
               <button
@@ -11704,7 +11717,8 @@ export default function App() {
         </header>
         {!setupDraft && updates.banner}
         <div className="content">
-          {error && <div className="alert error"><span>{error}</span><button onClick={() => setError("")}>×</button></div>}
+          {loadError && <div role="alert" className="alert error"><span>{loadError}</span><button aria-label="关闭加载错误" onClick={() => setLoadError("")}>×</button></div>}
+          {error && <div role="alert" className="alert error"><span>{error}</span><button aria-label="关闭操作错误" onClick={() => setError("")}>×</button></div>}
           {notice && <div className="alert success">{notice}</div>}
           {loading && <div className="loading-screen"><span className="spinner" />正在连接后台服务…</div>}
           {!loading && document && (

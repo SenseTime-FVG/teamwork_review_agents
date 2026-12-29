@@ -7,7 +7,6 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 
@@ -15,6 +14,7 @@ from .config import AppConfig, RepositoryConfig
 from .environment import resolve_provider_token
 from .git_auth import git_credential_context
 from .process_control import hidden_process_options
+from .project_access import project_read_error, project_request
 from .quick_setup import validate_repository_address
 from .workspace import _run_git, repository_clone_url
 
@@ -64,21 +64,16 @@ def _verify_api(config: AppConfig, repo: RepositoryConfig, token: str) -> None:
     provider = config.providers[repo.provider]
     if not token:
         raise ValueError("未解析到目标平台 Token，请检查新连接的仓库凭据")
-    if provider.kind == "github":
-        path = "repos/" + quote(repo.project, safe="/")
-        headers = {"Authorization": f"Bearer {token}"}
-    else:
-        path = "projects/" + quote(repo.project, safe="")
-        headers = {"PRIVATE-TOKEN": token}
+    url, headers = project_request(provider, repo.project, token)
     try:
-        response = httpx.get(f"{provider.base_url.rstrip('/')}/{path}", headers=headers,
+        response = httpx.get(url, headers=headers,
                              timeout=min(provider.request_timeout_seconds, 15), follow_redirects=False)
-        response.raise_for_status()
-        payload = response.json()
-    except (httpx.HTTPError, ValueError):
-        raise ValueError("无法读取目标平台项目，请检查连接、路径和 Token 权限") from None
-    if not isinstance(payload, dict) or not payload.get("id"):
-        raise ValueError("目标平台未返回有效项目，已停止切换")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        error = project_read_error(provider, exc)
+    else:
+        error = project_read_error(provider, response)
+    if error:
+        raise ValueError(error)
 
 
 def _refs(workspace: Path) -> dict[str, str]:

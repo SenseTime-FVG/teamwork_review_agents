@@ -8,7 +8,7 @@ import hashlib
 import re
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field, SecretStr
@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, SecretStr
 from .config import AppConfig, PreflightConfig, RepositoryConfig, SkillPolicy, explicit_skill_ids
 from .environment import MASK, resolve_provider_token
 from .git_auth import git_credential_context, safe_git_error_detail
+from .project_access import project_read_error, project_request
 from .workspace import WorkspaceError, _run_git
 
 
@@ -334,17 +335,16 @@ async def check_setup_connection(config: AppConfig, repository_id: str) -> list[
     token = resolve_provider_token(config, provider, repository=repository)
     if not token:
         return [{"name": "平台 API", "ok": False, "detail": "未解析到 Token，请检查宿主机变量或仓库凭据"}]
-    path = f"repos/{quote(repository.project, safe='/')}" if provider.kind == "github" else f"projects/{quote(repository.project, safe='')}"
-    headers = {"Authorization": f"Bearer {token}"} if provider.kind == "github" else {"PRIVATE-TOKEN": token}
+    url, headers = project_request(provider, repository.project, token)
     results: list[dict[str, Any]] = []
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            response = await client.get(f"{provider.base_url.rstrip('/')}/{path}", headers=headers)
-        ok = response.status_code == 200 and isinstance(response.json(), dict) and bool(response.json().get("id"))
-        results.append({"name": "平台 API", "ok": ok, "detail": "仓库读取成功（不代表写权限）" if ok else f"仓库读取失败：HTTP {response.status_code}"})
-    except Exception:
-        # 网络及上游异常不可直接展示，防止响应、代理地址或请求头泄露凭据。
-        results.append({"name": "平台 API", "ok": False, "detail": "无法读取平台仓库，请检查 API 地址、Token、代理与 TLS"})
+            response = await client.get(url, headers=headers)
+    except Exception as exc:
+        error = project_read_error(provider, exc)
+    else:
+        error = project_read_error(provider, response)
+    results.append({"name": "平台 API", "ok": error is None, "detail": error or "仓库读取成功（不代表写权限）"})
 
     def check_git() -> bool:
         """使用短超时及非交互 SSH，避免向导被密码或主机确认阻塞。"""
