@@ -79,6 +79,10 @@ class PreflightReservation:
     started_at: float
 
 
+class PreflightRerunConflict(ValueError):
+    """重跑目标已变化，自动重试无法恢复用户确认时的状态。"""
+
+
 class StateStore:
     """每个方法使用独立连接，以支持主进程和 MCP 子进程共享。"""
 
@@ -1268,6 +1272,69 @@ class StateStore:
                 raise ValueError("手动批次未能完整写入，请重新操作")
             connection.commit()
         return inserted
+
+    @staticmethod
+    def _check_preflight_rerun_target(
+        db: sqlite3.Connection, run_id: str, repository_id: str, number: int, sha: str, generation: int,
+    ) -> None:
+        """入队和实际领取都在写锁内复查，防止排队时源版本或最新结果发生变化。"""
+
+        if not db.execute(
+            """SELECT 1 FROM snapshots s JOIN change_request_source_generations g
+               ON s.snapshot_key=g.repository_id || ':' || g.number
+               WHERE g.repository_id=? AND g.number=? AND g.head_sha=?
+                 AND g.generation=? AND json_extract(s.payload,'$.state')='opened'""",
+            (repository_id, number, sha, generation),
+        ).fetchone():
+            raise PreflightRerunConflict("MR / PR 已关闭或源提交已变化，请查看最新事件")
+        latest = db.execute(
+            """SELECT p.run_id, p.status, d.status AS diagnosis_status
+               FROM preflight_runs p LEFT JOIN preflight_diagnoses d ON d.preflight_run_id=p.run_id
+               WHERE p.repository_id=? AND p.number=? AND p.trigger_source='event'
+               ORDER BY p.started_at DESC, p.rowid DESC LIMIT 1""",
+            (repository_id, number),
+        ).fetchone()
+        if (not latest or latest["run_id"] != run_id
+                or latest["status"] not in {"success", "failure", "timed_out", "error"}
+                or latest["diagnosis_status"] in {"queued", "running"}):
+            raise PreflightRerunConflict("CI 正在执行或记录已变化，请打开最新的已结束事件")
+
+    def enqueue_preflight_rerun(self, event: ChangeEvent, *, max_attempts: int) -> None:
+        """在同一写事务核实页面看到的终态和当前源版本，防止多次点击或并发入队。"""
+
+        snapshot = event.current_snapshot
+        if event.origin != "manual" or not event.source_event_id or not event.preflight_rerun_of:
+            raise ValueError("缺少重新运行 CI 的来源事件或运行记录")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            params = {
+                "source": event.source_event_id, "run": event.preflight_rerun_of,
+                "repo": event.repository_id, "number": event.number, "sha": snapshot.head_sha,
+                "attempts": max_attempts,
+            }
+            current = db.execute(
+                """SELECT 1 FROM event_preflight_links l
+                   JOIN preflight_runs p ON p.run_id=l.run_id
+                   JOIN event_inbox e ON e.event_id=l.event_id
+                   WHERE l.event_id=:source AND l.run_id=:run AND p.trigger_source='event'
+                     AND p.repository_id=:repo AND p.number=:number AND p.head_sha=:sha
+                     AND (e.status='completed' OR (e.status='failed' AND (e.retryable=0 OR e.attempts>=:attempts)))""",
+                params,
+            ).fetchone()
+            if not current:
+                raise ValueError("CI 正在执行或记录已变化，请打开最新的已结束事件")
+            self._check_preflight_rerun_target(
+                db, event.preflight_rerun_of, event.repository_id, event.number, snapshot.head_sha, event.source_generation,
+            )
+            if db.execute(
+                """SELECT 1 FROM event_inbox WHERE repository_id=:repo AND number=:number
+                   AND (status IN ('pending','processing','waiting_for_space')
+                        OR (status='failed' AND retryable=1 AND attempts<:attempts))
+                   AND json_extract(payload,'$.preflight_rerun_of')=:run""", params,
+            ).fetchone():
+                raise ValueError("该 CI 已提交重跑，请查看最新事件")
+            if self._insert_events(db, [event], time.time()) != 1:
+                raise ValueError("重跑事件已存在")
 
     def manual_events_for_batch(self, batch_id: str) -> list[ChangeEvent]:
         """读取完整手动批次，保留已结束候选，防止旧事件在重试或分页时补触发。"""
@@ -2544,6 +2611,14 @@ class StateStore:
                 line += 1
             yield (PreflightOutputWindow(head()), PreflightOutputWindow(chain((block,), blocks), line, skipped))
 
+    def preflight_rerun_pending(self, event: ChangeEvent) -> bool:
+        """只在重跑事件首次领取 CI 时绕过缓存，重试审核或补发状态不再重跑。"""
+
+        with self.connect() as db:
+            return not db.execute(
+                "SELECT 1 FROM event_preflight_links WHERE event_id=?", (event.id,),
+            ).fetchone()
+
     def begin_preflight_run(
         self,
         *,
@@ -2557,6 +2632,7 @@ class StateStore:
         config_revision: str,
         max_attempts: int,
         restart_exhausted_error: bool = False,
+        rerun_of: str | None = None,
         event_ids: Iterable[str] | None = None,
     ) -> PreflightReservation | None:
         """幂等创建 CI 运行，并允许手动事件换代已耗尽的异常记录。"""
@@ -2572,13 +2648,30 @@ class StateStore:
                 """,
                 (idempotency_key,),
             ).fetchone()
+            if rerun_of:
+                # 领取、替换复用键和关联新事件必须同事务完成。另一执行者抢先领取时不能重复替换。
+                if connection.execute(
+                    "SELECT 1 FROM event_preflight_links WHERE event_id=?", (event_id,),
+                ).fetchone():
+                    return None
+                self._check_preflight_rerun_target(
+                    connection, rerun_of, repository_id, number, head_sha, source_generation,
+                )
+                if row and row["status"] not in {"success", "failure", "timed_out", "error"}:
+                    raise PreflightRerunConflict("当前 CI 尚未结束或已被新提交替代")
+                if row:
+                    connection.execute(
+                        "UPDATE preflight_runs SET idempotency_key=? WHERE run_id=?",
+                        (f"{idempotency_key}:replaced:{row['run_id']}", row["run_id"]),
+                    )
+                    row = None
             if row is None:
                 # 查询缓存后旧运行可能刚被清理。持有写锁复查，只有手动重开才可消费耗尽凭据。
                 receipt = connection.execute(
                     "SELECT status FROM preflight_receipts WHERE idempotency_key=?", (idempotency_key,),
                 ).fetchone()
                 if receipt is not None:
-                    if receipt["status"] != "error" or not restart_exhausted_error:
+                    if not rerun_of and (receipt["status"] != "error" or not restart_exhausted_error):
                         self._restore_preflight_receipt(
                             connection, idempotency_key, event_id, repository_id, number, head_sha,
                         )
@@ -2800,7 +2893,11 @@ class StateStore:
                 SELECT 1 FROM preflight_runs WHERE run_id = ?
             )
             ON CONFLICT(event_id, run_id) DO UPDATE SET
-                reused = excluded.reused,
+                -- 强制重跑后仅重试审核时，保留本次新执行标记，普通事件沿用原逻辑。
+                reused = CASE WHEN event_preflight_links.reused=0 AND excluded.reused=1 AND EXISTS (
+                    SELECT 1 FROM event_inbox WHERE event_id=excluded.event_id
+                    AND json_extract(payload, '$.preflight_rerun_of') IS NOT NULL
+                ) THEN 0 ELSE excluded.reused END,
                 linked_at = excluded.linked_at
             """,
             [(event_id, run_id, int(reused), linked_at, event_id, run_id) for event_id in event_ids],
@@ -5178,6 +5275,12 @@ class StateStore:
             return "manual"
         if run["attempts"] > 1:
             return "retry"
+        # 同一运行后续被普通事件复用时，首次执行原因仍属于强制重跑。
+        if connection.execute(
+            """SELECT 1 FROM event_inbox WHERE event_id=?
+               AND json_extract(payload, '$.preflight_rerun_of') IS NOT NULL""", (run["event_id"],),
+        ).fetchone():
+            return "forced"
         prior = connection.execute(
             """
             SELECT head_sha, source_generation, config_revision, status
@@ -5216,7 +5319,8 @@ class StateStore:
                            NULLIF(json_extract(event.payload, '$.new.web_url'), ''),
                            NULLIF(json_extract(event.payload, '$.old.web_url'), ''),
                            NULLIF(json_extract(snapshot.payload, '$.web_url'), '')
-                       ) AS change_request_url
+                       ) AS change_request_url,
+                       COALESCE(json_extract(event.payload, '$.source_generation'), 1) AS generation
                 FROM event_inbox AS event
                 LEFT JOIN snapshots AS snapshot
                     ON snapshot.snapshot_key = (
@@ -5267,7 +5371,7 @@ class StateStore:
             # 失败诊断不属于普通规则调度树，事件计时只需它的状态和起止时间。
             preflight_rows = connection.execute(
                 """
-                SELECT preflight.run_id, preflight.repository_id,
+                SELECT preflight.run_id, preflight.event_id, preflight.repository_id,
                        preflight.number, preflight.head_sha,
                        preflight.source_generation, preflight.trigger_source,
                        preflight.config_revision, preflight.status,
@@ -5301,6 +5405,16 @@ class StateStore:
                 {**dict(row), "reuse_reason": "reused" if row["reused"] else self._preflight_reason(connection, row)}
                 for row in preflight_rows
             ]
+            # 提前说明历史页面为什么不可重跑。真正提交时仍需在写事务中复核。
+            if preflights and change_request_row and records[0]["status"] in {"completed", "failed"}:
+                target = preflights[0]
+                try:
+                    self._check_preflight_rerun_target(
+                        connection, target["run_id"], target["repository_id"], target["number"],
+                        target["head_sha"], change_request_row["generation"],
+                    )
+                except PreflightRerunConflict as exc:
+                    target["rerun_blocked_reason"] = str(exc)
         return {
             **records[0],
             "change_request_url": (

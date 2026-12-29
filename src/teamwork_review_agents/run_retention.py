@@ -89,6 +89,7 @@ def _delete_ci(db: sqlite3.Connection, key: str, max_attempts: int) -> None:
                CASE WHEN status!='error' AND status_published=0 THEN remote_status_target END,
                CASE WHEN status!='error' THEN github_terminal_key END, attempts
         FROM preflight_runs WHERE run_id=? AND trigger_source='event' AND number IS NOT NULL
+             AND instr(idempotency_key, ':replaced:')=0
              AND (status IN ('success','failure','timed_out')
                   OR (status='error' AND attempts>=? AND instr(idempotency_key, ':exhausted:')=0))
     """, (key, max_attempts))

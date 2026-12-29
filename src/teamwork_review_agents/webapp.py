@@ -60,6 +60,7 @@ from .models import ChangeEvent
 from .preflight_manager import ManualPreflightManager
 from .providers.base import provider_class
 from .repository_initialization import RepositoryInitializationManager
+from .rules import rule_matches
 from .runtime import BackgroundRuntime
 from .workspace_cleanup import CleanupSkipped
 from .skill_files import (
@@ -118,6 +119,12 @@ def _expand_execution_status_groups(
             for status in mappings[status_group]
         )
     )
+
+
+class PreflightRerunRequest(BaseModel):
+    """只接收所见运行编号，提交和命令由服务端确定。"""
+
+    run_id: str = Field(min_length=1, max_length=128)
 
 
 class DiagnosisRetryRequest(BaseModel):
@@ -2053,6 +2060,29 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         runtime.dispatch_events_now()
         return inserted
+
+    @app.post("/api/events/{event_id}/preflight/rerun", status_code=202)
+    async def rerun_event_preflight(event_id: str, request: PreflightRerunRequest):
+        """为当前源提交新建一次门禁事件，保持原事件和普通重放语义不变。"""
+
+        event, source = await create_manual_event_replay(event_id)
+        config = manager.config
+        repository = config.repository_map()[source.repository_id]
+        if not repository.preflight.enabled or not repository.preflight.steps:
+            raise HTTPException(status_code=409, detail="仓库未启用本地 CI 或未配置检查步骤")
+        if source.provider != repository.provider or source.current_snapshot.state != "opened":
+            raise HTTPException(status_code=409, detail="原事件已关闭或仓库连接已变更")
+        event = event.model_copy(update={"preflight_rerun_of": request.run_id})
+        if not any(rule.run_preflight and rule.agents and rule_matches(rule, event) for rule in config.rules):
+            raise HTTPException(status_code=409, detail="当前已没有要求本地 CI 的规则匹配该事件")
+        try:
+            await asyncio.to_thread(
+                manager.store.enqueue_preflight_rerun, event, max_attempts=config.runtime.event_retry_count + 1,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        runtime.dispatch_events_now()
+        return {"event_id": event.id, "source_event_id": source.id, "rerun_of": request.run_id}
 
     @app.post("/api/events/{event_id}/replay")
     async def replay_event(event_id: str):

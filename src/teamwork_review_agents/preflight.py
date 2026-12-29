@@ -1752,7 +1752,9 @@ class PreflightExecutor:
         provider_config = self.config.providers[repository.provider]
         snapshot = event.current_snapshot
         key = preflight_idempotency_key(self.config, event)
-        watch_head = repository.preflight.cancel_superseded and event.origin == "scanner"
+        # 普通手动回放可以检查历史快照。强制重跑只针对当前源版本。
+        rerun_of = event.preflight_rerun_of if event.origin == "manual" else None
+        watch_head = repository.preflight.cancel_superseded and (event.origin == "scanner" or bool(rerun_of))
         superseded = asyncio.Event()
         newer_head: str | None = None
 
@@ -1800,7 +1802,10 @@ class PreflightExecutor:
 
         await asyncio.to_thread(self.store.recover_deferred_preflights)
         await check_head()
-        cached = await asyncio.to_thread(_load_reusable_preflight, self.config, self.store, event, key)
+        force = rerun_of and await asyncio.to_thread(self.store.preflight_rerun_pending, event)
+        cached = None if force else await asyncio.to_thread(
+            _load_reusable_preflight, self.config, self.store, event, key,
+        )
         if cached is not None and cached.status != "error":
             # 状态回写和评论同步也可能耗时，复用关系必须先对当前事件可见。
             await asyncio.to_thread(
@@ -1851,6 +1856,7 @@ class PreflightExecutor:
             config_revision=self.config.revision,
             max_attempts=self.config.runtime.event_retry_count + 1,
             restart_exhausted_error=event.origin == "manual",
+            rerun_of=rerun_of if force else None,
             event_ids=linked_event_ids,
         )
         if reservation is None:
