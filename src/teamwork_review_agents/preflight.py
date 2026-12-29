@@ -1464,9 +1464,10 @@ class PreflightExecutor:
         kind = self.config.providers[repository.provider].kind
         try:
             if kind == "github" and result.status not in {"failure", "timed_out", "error"}:
-                # 成功时只为遗留分卷或旧版日志评论排队，取消不触发清理。
+                # 前台删评失败时，即使没有附件也要让后台继续清理当前检查的评论。
                 if result.status != "success" or result.number is None or not await asyncio.to_thread(
                     self.store.needs_github_log_cleanup, repository.id, result.number, ARTIFACT_LAYOUT,
+                    status_context=repository.preflight.status_context,
                 ):
                     return
             await asyncio.to_thread(
@@ -1503,6 +1504,7 @@ class PreflightExecutor:
             return "obsolete"
         if github and run["status"] == "success" and not await asyncio.to_thread(
             self.store.needs_github_log_cleanup, repository.id, run["number"], ARTIFACT_LAYOUT,
+            status_context=repository.preflight.status_context,
         ):
             return "obsolete"
         result = PreflightResult.model_validate(run)

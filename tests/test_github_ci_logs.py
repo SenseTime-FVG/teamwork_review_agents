@@ -1086,6 +1086,38 @@ async def _publish_next_ci(case, run_id, status, *, new_head=False):
     await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, result)
 
 
+@pytest.mark.parametrize("delete_fails", [False, True])
+async def test_success_cleans_failure_comment_without_artifacts(github_logs, delete_fails):
+    """无附件时只重试当前检查未删掉的评论，其他 PR、检查名和人工评论都不触发清理。"""
+
+    case = github_logs
+    slot = case.repository.preflight.status_context
+    for cid, number, context in (("11", 7, slot), ("12", 7, "other-check"), ("13", 8, slot)):
+        case.store.save_managed_comment(
+            repository_id="demo", number=number, namespace="preflight", slot=context, source_generation=1,
+            remote_comment_id=cid, source_head_sha=case.result.head_sha, content_hash="old",
+        )
+        case.comments[cid] = "旧失败"
+    case.comments["user"] = "人工评论"
+    delete = case.remote.delete_change_request_comment.side_effect
+    if delete_fails:
+        case.remote.delete_change_request_comment.side_effect = ProviderError("模拟首次删除失败")
+    await _publish_next_ci(case, "passed", "success")
+    delivery = case.store.get_preflight_log_delivery("passed")
+    if delete_fails:
+        assert "11" in case.comments and delivery["cleanup_only"]
+        case.remote.delete_change_request_comment.side_effect = delete
+        await PreflightLogWorker(lambda: case.config, case.store).drain()
+        assert case.store.get_preflight_log_delivery("passed")["status"] == "completed"
+    else:
+        assert delivery is None
+    assert set(case.comments) == {"12", "13", "user"}
+    assert not case.store.needs_github_log_cleanup("demo", 7, ARTIFACT_LAYOUT, status_context=slot)
+    assert not case.created and not case.artifacts
+    case.remote.put_ci_artifact.assert_not_awaited()
+    case.remote.set_commit_status.assert_awaited_once()
+
+
 async def test_success_cleans_only_registered_legacy_logs_and_resumes(github_logs):
     """旧运行已清理且没有分卷时，成功仍能回收本 PR 的旧日志，删除中断后只重试余项。"""
 

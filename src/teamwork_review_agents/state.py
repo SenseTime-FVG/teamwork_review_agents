@@ -2468,8 +2468,10 @@ class StateStore:
                 (run_id, ci_attempt, part, digest, url),
             )
 
-    def needs_github_log_cleanup(self, repository_id: str, number: int, layout_key: str) -> bool:
-        """成功时检查历史分卷、在途上传和仅剩旧版日志评论的 PR。"""
+    def needs_github_log_cleanup(
+        self, repository_id: str, number: int, layout_key: str, *, status_context: str | None = None,
+    ) -> bool:
+        """检查历史日志及当前检查名下尚未删除的失败评论，后者可能从未生成附件。"""
 
         with self.connect() as connection:
             return connection.execute(
@@ -2482,8 +2484,9 @@ class StateStore:
                 ))
                 UNION ALL
                 SELECT 1 FROM managed_comments
-                WHERE repository_id=? AND number=? AND namespace='preflight-log'
-                LIMIT 1""", (repository_id, number, layout_key, repository_id, number),
+                WHERE repository_id=? AND number=?
+                AND (namespace='preflight-log' OR (namespace='preflight' AND slot=?))
+                LIMIT 1""", (repository_id, number, layout_key, repository_id, number, status_context),
             ).fetchone() is not None
 
     def obsolete_preflight_artifacts(self, run: dict, layout_key: str) -> list[dict[str, Any]]:
