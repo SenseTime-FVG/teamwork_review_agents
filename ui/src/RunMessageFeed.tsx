@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { RunLog } from "./types";
-import { followsLogEnd } from "./browserNavigation";
+import { followsLogEnd, restoreMessagePosition } from "./browserNavigation";
+import type { MessagePosition } from "./browserNavigation";
 import { codexVersionProbeWaitText, runMessageRepeatLabel } from "./runLogPresentation";
 import type { RunMessage } from "./runLogPresentation";
 import { filterTimeline, isIssue, roundInfo, toolSummary } from "./runTimeline";
@@ -32,12 +33,27 @@ export function MarkdownMessage(props: { children: string }) {
   );
 }
 
-// 原始内容可能很长，用户展开时才创建对应的文本节点。
+// 每个抽屉单独提供初始状态。异常默认展开，但更新前已手动收起的异常要等新异常到达才展开。
+const InitialPanels = createContext<MessagePosition["panels"] | undefined>(undefined);
+
+function usePanel(key: string, issues = 0) {
+  const initial = useContext(InitialPanels);
+  const [open, setOpen] = useState(() => initial?.[key] ?? (issues > 0));
+  const previous = useRef(issues);
+  useEffect(() => {
+    if (issues && previous.current !== issues) setOpen(true);
+    previous.current = issues;
+  }, [issues]);
+  return { open, setOpen, marker: open !== (issues > 0) ? key : undefined };
+}
+
+// 原始内容可能很长，用户展开时才创建对应的文本节点。合并后的每条原始记录仍单独定位。
 function RawRecords({ message }: { message: RunMessage }) {
-  const [open, setOpen] = useState(false);
-  return <details className="run-message-raw" onToggle={event => setOpen(event.currentTarget.open)}>
+  const { open, setOpen, marker } = usePanel(`raw:${message.id}`);
+  return <details className="run-message-raw" data-message-panel={marker}
+    open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>查看原始数据{message.sources.length > 1 && `（${message.sources.length} 条）`}</summary>
-    {open && message.sources.map(source => <pre key={source.id}>
+    {open && message.sources.map(source => <pre key={source.id} data-message-scroll={`raw:${source.id}`}>
       {messageTime(source.created_at)} · {source.event_type} · {source.stream}{"\n"}{source.payload}
     </pre>)}
   </details>;
@@ -48,8 +64,8 @@ function MessageContent({ message }: { message: RunMessage }) {
   return <>
     {message.body && (message.kind === "agent"
       ? <MarkdownMessage>{message.body}</MarkdownMessage>
-      : <pre className="run-message-body">{message.body}</pre>)}
-    {message.detail && <pre className="run-message-detail">{message.detail}</pre>}
+      : <pre className="run-message-body" data-message-scroll={`body:${message.id}`}>{message.body}</pre>)}
+    {message.detail && <pre className="run-message-detail" data-message-scroll={`detail:${message.id}`}>{message.detail}</pre>}
     <RawRecords message={message} />
   </>;
 }
@@ -71,14 +87,14 @@ type EntryProps = {
 // 合并过程中的卡片保持同一位置。失败到达时主动展开一次，后续刷新尊重手动折叠。
 function ToolEntry({ message, live, onOpenRun }: EntryProps) {
   const failed = isIssue(message);
-  const [open, setOpen] = useState(failed);
-  useEffect(() => { if (failed) setOpen(true); }, [failed]);
+  const { open, setOpen, marker } = usePanel(`tool:${message.id}`, Number(failed));
   const { label, preview } = toolSummary(message);
   const finished = message.eventType === "item.completed";
   const status = failed ? (message.exitCode ? `退出码 ${message.exitCode}` : "失败")
     : finished ? "已完成" : live ? "执行中" : "未记录结果";
-  return <article className={`timeline-tool${failed ? " has-error" : ""}`}>
-    <button className="timeline-tool-toggle" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+  return <article className={`timeline-tool${failed ? " has-error" : ""}`} data-message-anchor={message.id}>
+    <button className="timeline-tool-toggle" type="button" data-message-panel={marker}
+      aria-expanded={open} onClick={() => setOpen(!open)}>
       <span className="timeline-chevron" aria-hidden="true">›</span>
       <strong>{label}</strong>
       <code>{preview}</code>
@@ -101,7 +117,7 @@ function Entry(props: EntryProps) {
   const { message, finalId } = props;
   if (message.toolType) return <ToolEntry {...props} />;
   const title = message.kind !== "agent" ? message.title : message.id === finalId ? "Agent · 最终回复" : "Agent 回复";
-  return <article className={`run-message message-${message.kind}`}>
+  return <article className={`run-message message-${message.kind}`} data-message-anchor={message.id}>
     <div className="run-message-card">
       <header><strong>{title}</strong><MessageMeta message={message} /></header>
       <MessageContent message={message} />
@@ -117,12 +133,12 @@ type GroupProps = Omit<EntryProps, "message"> & {
 // 工作区和运行收尾各留一行。筛选异常时直接定位到匹配记录。
 function StageGroup({ group, children }: { group: TimelineGroup; children: React.ReactNode }) {
   const issues = group.entries.filter(isIssue).length;
-  const [open, setOpen] = useState(issues > 0);
-  useEffect(() => { if (issues) setOpen(true); }, [issues]);
+  const { open, setOpen, marker } = usePanel(`stage:${group.id}`, issues);
   const last = group.entries.at(-1)!;
   const summary = group.kind === "setup" && last.eventType === "turn.started" ? "准备完成" : last.title;
   return <section className="timeline-stage">
-    <button type="button" className="timeline-stage-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button type="button" className="timeline-stage-toggle" data-message-anchor={`stage:${group.id}`}
+      data-message-panel={marker} aria-expanded={open} onClick={() => setOpen(!open)}>
       <span className="timeline-chevron" aria-hidden="true">›</span>
       <strong>{group.kind === "setup" ? "工作区准备" : "运行收尾"}</strong>
       <span>{issues ? `${issues} 条异常` : summary}</span>
@@ -132,8 +148,23 @@ function StageGroup({ group, children }: { group: TimelineGroup; children: React
   </section>;
 }
 
+// 请求列表和其中的每个请求可以分别折叠，首帧就要恢复内外两层。
+function RequestEntry({ message }: { message: RunMessage }) {
+  const { open, setOpen, marker } = usePanel(`request:${message.id}`);
+  return <details className="timeline-request" data-message-anchor={message.id} data-message-panel={marker}
+    open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>
+      {message.eventType === "model.request_stage" && message.body ? message.body : message.title}
+      {message.request?.phase === "compaction" && " · 上下文压缩"}
+      {message.request?.elapsed != null && ` · ${durationLabel(message.request.elapsed)}`}
+      <time>{messageTime(message.lastCreatedAt)}</time>
+    </summary>
+    <MessageContent message={message} />
+  </details>;
+}
+
 function MessageGroup({ group, filter, ...props }: GroupProps) {
-  const [details, setDetails] = useState(false);
+  const { open: details, setOpen: setDetails, marker } = usePanel(`round:${group.id}`);
   const entries = group.entries.map(message => <Entry {...props} key={message.id} message={message} />);
   if (group.kind !== "round") {
     return group.kind === "other" || filter !== "all" ? <>{entries}</> : <StageGroup group={group}>{entries}</StageGroup>;
@@ -141,7 +172,7 @@ function MessageGroup({ group, filter, ...props }: GroupProps) {
   const info = roundInfo(group);
   const first = group.requests[0] ?? group.entries[0];
   return <section className="timeline-round">
-    <div className="timeline-round-head">
+    <div className="timeline-round-head" data-message-anchor={`round:${group.id}`}>
       <strong>{group.round != null ? `第 ${group.round} 轮` : "模型请求"}</strong>
       {info.model && <span className="timeline-model" title={info.provider}>{info.model}</span>}
       {info.elapsed != null && <span>请求 {durationLabel(info.elapsed)}</span>}
@@ -150,21 +181,13 @@ function MessageGroup({ group, filter, ...props }: GroupProps) {
       {info.tools > 0 && <span>{info.tools} 次工具调用</span>}
       <time>{messageTime(first.createdAt)}</time>
       {filter === "all" && group.requests.length > 0 && (
-        <button type="button" aria-expanded={details} onClick={() => setDetails(!details)}>
+        <button type="button" data-message-panel={marker} aria-expanded={details} onClick={() => setDetails(!details)}>
           {details ? "收起请求详情" : "请求详情"} <span className="timeline-chevron" aria-hidden="true">›</span>
         </button>
       )}
     </div>
     {details && filter === "all" && <div className="timeline-requests">
-      {group.requests.map(message => <details key={message.id} className="timeline-request">
-        <summary>
-          {message.eventType === "model.request_stage" && message.body ? message.body : message.title}
-          {message.request?.phase === "compaction" && " · 上下文压缩"}
-          {message.request?.elapsed != null && ` · ${durationLabel(message.request.elapsed)}`}
-          <time>{messageTime(message.lastCreatedAt)}</time>
-        </summary>
-        <MessageContent message={message} />
-      </details>)}
+      {group.requests.map(message => <RequestEntry key={message.id} message={message} />)}
     </div>}
     {entries}
   </section>;
@@ -182,6 +205,7 @@ export function RunMessageFeed(props: {
   onFilter: (filter: MessageFilter) => void;
   live: boolean;
   initialScrollTop?: number;
+  initialPosition?: MessagePosition;
   active?: boolean;
   running?: boolean;
   onOpenRun?: (runId: string) => void;
@@ -225,15 +249,15 @@ export function RunMessageFeed(props: {
     if (!viewport) return;
     const before = previous.current;
     previous.current = { filter, latest };
-    if (!before && props.initialScrollTop != null) {
-      viewport.scrollTop = props.initialScrollTop;
-    } else if (!before || before.filter !== filter) {
+    if (!before) {
+      restoreMessagePosition(viewport, props.initialPosition, props.initialScrollTop);
+    } else if (before.filter !== filter) {
       scrollToLatest("auto");
     } else if (latest > before.latest) {
       if (following.current && props.active !== false) scrollToLatest("auto");
       else setHasNewMessages(true);
     }
-  }, [latest, filter, props.initialScrollTop, props.active]);
+  }, [latest, filter, props.initialScrollTop, props.initialPosition, props.active]);
 
   const noReply = live ? "暂未收到 Agent 文字回复" : "未记录 Agent 文字回复";
   const empty = filter === "agent" ? noReply
@@ -256,6 +280,7 @@ export function RunMessageFeed(props: {
       <div
         ref={viewportRef}
         className="run-message-viewport"
+        data-last-log-id={latestLog?.id}
         onScroll={() => {
           const viewport = viewportRef.current;
           if (!viewport) return;
@@ -264,8 +289,10 @@ export function RunMessageFeed(props: {
         }}
       >
         {versionWaitText && filter === "all" && <div className="alert run-version-wait-note" role="status">{versionWaitText}</div>}
-        {groups.map(group => <MessageGroup key={group.id} group={group} filter={filter}
-          finalId={finalId} live={live} onOpenRun={props.onOpenRun} />)}
+        <InitialPanels.Provider value={props.initialPosition?.panels}>
+          {groups.map(group => <MessageGroup key={group.id} group={group} filter={filter}
+            finalId={finalId} live={live} onOpenRun={props.onOpenRun} />)}
+        </InitialPanels.Provider>
         {groups.length === 0 && <div className="run-message-empty">{empty}</div>}
       </div>
       {hasNewMessages && (

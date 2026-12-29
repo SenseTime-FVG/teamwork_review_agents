@@ -8,7 +8,13 @@ type LocationKey = "tab" | "repository" | "agent" | "ruleKind" | "eventRule" | "
 type LocationValue = string | null | { kind: "agent" | "preflight"; id: string }
   | { repository_id: string; number: number; snapshot_key: string } | { event_id: string };
 type Locations = Partial<Record<LocationKey, LocationValue>>;
-type DrawerPosition = { key: string; top: number; logTop?: number };
+export type MessagePosition = {
+  lastId: number;
+  anchor?: { key: string; top: number };
+  panels: Record<string, boolean>;
+  scrolls: Record<string, number>;
+};
+type DrawerPosition = { key: string; top: number; logTop?: number; messages?: MessagePosition };
 type ReturnPoint = {
   locations: Locations;
   drawers?: DrawerPosition[];
@@ -44,14 +50,66 @@ export function followsLogEnd(log: HTMLElement) {
   return log.scrollHeight - log.scrollTop - log.clientHeight < 80;
 }
 
+// 仅在更新前读取一次布局。键由界面固定前缀和数字日志 ID 组成，不读取消息正文。
+function messagePosition(viewport: HTMLElement, following: boolean): MessagePosition | undefined {
+  const position: MessagePosition = { lastId: Number(viewport.dataset.lastLogId ?? 0), panels: {}, scrolls: {} };
+  if (!following) {
+    const bounds = viewport.getBoundingClientRect();
+    for (const entry of viewport.querySelectorAll<HTMLElement>("[data-message-anchor]")) {
+      const rect = entry.getBoundingClientRect();
+      if (rect.bottom > bounds.top && rect.top < bounds.bottom) {
+        position.anchor = { key: entry.dataset.messageAnchor!, top: rect.top - bounds.top };
+        break;
+      }
+    }
+  }
+  // 只登记偏离默认展开状态的面板，以及实际滚动过的命令、输出和原始记录。
+  for (const panel of viewport.querySelectorAll<HTMLElement>("[data-message-panel]")) {
+    position.panels[panel.dataset.messagePanel!] = panel instanceof HTMLDetailsElement
+      ? panel.open : panel.getAttribute("aria-expanded") === "true";
+  }
+  for (const part of viewport.querySelectorAll<HTMLElement>("[data-message-scroll]")) {
+    if (part.scrollTop) position.scrolls[part.dataset.messageScroll!] = part.scrollTop;
+  }
+  // 只跟随末尾且没有需要恢复的展开项时，沿用正常首屏加载和日志订阅。
+  if (following && !Object.keys(position.panels).length && !Object.keys(position.scrolls).length) return;
+  return position;
+}
+
+// 首次渲染已经按保存的展开状态创建内容。先恢复内部滚动，再按消息相对位置校正列表。
+export function restoreMessagePosition(viewport: HTMLElement, saved?: MessagePosition, logTop?: number) {
+  if (saved) {
+    for (const part of viewport.querySelectorAll<HTMLElement>("[data-message-scroll]")) {
+      const top = saved.scrolls[part.dataset.messageScroll!];
+      if (top != null) part.scrollTop = top;
+    }
+  }
+  if (logTop == null) {
+    viewport.scrollTop = viewport.scrollHeight;
+    return;
+  }
+  if (saved?.anchor) {
+    for (const entry of viewport.querySelectorAll<HTMLElement>("[data-message-anchor]")) {
+      if (entry.dataset.messageAnchor !== saved.anchor.key) continue;
+      const top = entry.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      viewport.scrollTop += top - saved.anchor.top;
+      return;
+    }
+  }
+  // 旧版记录没有消息标识，日志窗口移动后也可能找不到原记录。
+  viewport.scrollTop = logTop;
+}
+
 // 只记录可恢复抽屉的位置。已经跟随日志末尾时，新页面直接跟随最新输出。
 function drawerPositions(): DrawerPosition[] {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-update-drawer]"), drawer => {
     const log = drawer.querySelector<HTMLElement>(".run-message-viewport, .preflight-live-output");
+    const following = !log || followsLogEnd(log);
     return {
       key: drawer.dataset.updateDrawer!,
       top: drawer.querySelector(".run-drawer-body")?.scrollTop ?? 0,
-      logTop: log && !followsLogEnd(log) ? log.scrollTop : undefined,
+      logTop: following ? undefined : log.scrollTop,
+      messages: log?.matches(".run-message-viewport") ? messagePosition(log, following) : undefined,
     };
   });
 }
@@ -105,7 +163,11 @@ export function useDrawerPosition(key: string, ready: boolean) {
     for (const event of events) drawer.addEventListener(event, clear);
     return () => { for (const event of events) drawer.removeEventListener(event, clear); };
   }, [key, ready]);
-  return { attributes: { ref, "data-update-drawer": key }, logTop: pending.current?.logTop };
+  return {
+    attributes: { ref, "data-update-drawer": key },
+    logTop: pending.current?.logTop,
+    messages: pending.current?.messages,
+  };
 }
 
 export function useRestorePosition(ready: boolean, main: RefObject<HTMLElement | null>) {

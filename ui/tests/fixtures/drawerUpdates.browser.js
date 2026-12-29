@@ -32,9 +32,26 @@ async (page) => {
     diagnosis: { status: "completed", agent_name: "reviewer", agent_run_id: "root", report: "模拟诊断" },
   };
   const logs = Array.from({length: 45}, (_, id) => ({
-    id, created_at: 100 + id, stream: "system", event_type: "ci.wait.progress",
+    id: id + 1, created_at: 100 + id, stream: "system", event_type: "ci.wait.progress",
     payload: JSON.stringify({ number: id + 1, deadline: 1900, status: "pending", check_count: id }),
   }));
+  // 命令、输出和合并的两条原始记录分别滚动，末尾额外保留足够的消息供定位。
+  const log = (id, event_type, data) => ({
+    id, created_at: 100 + id, stream: "stdout", event_type, payload: JSON.stringify(data),
+  });
+  const command = { type: "command_execution", call_id: "cmd", command: "仅用于渲染的长命令\n".repeat(180) };
+  logs.push(
+    // 协议记录不生成卡片。前六条过期后，工具开始恰好是第 2,000 条，完成在下一页。
+    ...Array.from({ length: 1959 }, (_, index) => log(46 + index, "response.created", {})),
+    log(2005, "model.request_started", { request_round: 1, model: "test" }),
+    log(2006, "item.started", { item: command }),
+    log(2007, "item.completed", { item: { ...command, exit_code: 0, aggregated_output: "仅用于渲染的长输出\n".repeat(240) } }),
+    ...Array.from({ length: 24 }, (_, index) => log(2008 + index, "item.completed", {
+      item: { type: "agent_message", text: "后续消息 " + index },
+    })),
+    log(2032, "item.completed", { item: { type: "command_execution", command: "测试失败", exit_code: 1 } }),
+    log(2033, "turn.completed", {}),
+  );
   const list = items => ({ items, total: items.length, page: 1, page_size: 10, total_pages: 1 });
   const responses = {
     "/api/config": { revision: "test", document: { repositories: [], providers: {}, agents: {}, rules: [], scheduled_rules: [] } },
@@ -72,6 +89,7 @@ async (page) => {
     oldCI.diagnosis = { status, agent_name: "reviewer", agent_run_id: "child", error,
       report: status === "completed" ? "重试报告" : "", attempt: oldCheck.diagnosis_attempt };
   };
+  const cursors = [];
   await page.addInitScript(() => { window.__savedPosition = history.state?.teamworkUpdate; });
   await page.route("**/api/**", async route => {
     const request = route.request();
@@ -86,6 +104,19 @@ async (page) => {
       return route.fulfill({ status: 202, json: { accepted: true, attempt: oldCheck.diagnosis_attempt } });
     }
     if (request.method() !== "GET") { writes.push(path); return route.abort(); }
+    if (path === "/api/runs/root/logs" || path === "/api/runs/root/stream") {
+      const query = new URL(request.url()).searchParams;
+      const after = Number(query.get("after_id") ?? 0);
+      const remaining = responses["/api/runs/root/logs"].filter(item => item.id > after);
+      if (path.endsWith("/logs")) {
+        cursors.push(after);
+        return route.fulfill({ json: remaining.slice(0, Number(query.get("limit"))) });
+      }
+      // 普通首次打开只取第一页，其余记录和真实后台一样通过日志流送达。
+      cursors.push(`stream:${after}`);
+      const body = remaining.map(item => `event: log\ndata: ${JSON.stringify(item)}\n\n`).join("");
+      return route.fulfill({ contentType: "text/event-stream", body: body + "event: end\ndata: {}\n\n" });
+    }
     if (path.endsWith("/stream")) return route.fulfill({ contentType: "text/event-stream", body: "event: end\ndata: {}\n\n" });
     if (path === "/api/status") return route.fulfill({ json: {
       stats: { runs: {}, events: {}, change_requests: {} }, config_revision: "test", ui_version: version,
@@ -218,6 +249,48 @@ async (page) => {
     await publish();
     await messages.locator("article").first().waitFor();
     check(await top(messages) === 150, "阅读中的消息被滚动到底部");
+    // 阅读长工具输出时，更新后的日志窗口可能已不包含最早几条消息。
+    await messages.getByRole("button", { name: "请求详情" }).click();
+    await messages.locator(".timeline-request > summary").click();
+    const tool = messages.locator(".timeline-tool:not(.has-error)");
+    await tool.locator(".timeline-tool-toggle").click();
+    await tool.locator(".run-message-raw summary").click();
+    const raw = tool.locator(".run-message-raw pre");
+    await raw.nth(1).waitFor();
+    const parts = [tool.locator(".run-message-body"), tool.locator(".run-message-detail"), raw.first(), raw.nth(1)];
+    const positions = [101, 240, 81, 173];
+    for (const [i, part] of parts.entries()) await scroll(part, positions[i]);
+    const relativeTop = () => tool.evaluate(el =>
+      el.getBoundingClientRect().top - el.closest(".run-message-viewport").getBoundingClientRect().top);
+    await scroll(messages, Math.round(await top(messages) + await relativeTop() + 330));
+    const beforeTool = await relativeTop();
+    const beforeList = await top(messages);
+    responses["/api/runs/root/logs"] = logs.slice(6);
+    cursors.length = 0;
+    const resumed = page.waitForResponse(res => new URL(res.url()).pathname === "/api/runs/root/stream");
+    await publish();
+    await resumed;
+    await tool.waitFor();
+    check(cursors.join() === "0,2006,stream:2033", "未在定位前按游标补齐工具结果 " + cursors);
+    check(await tool.locator(".timeline-tool-toggle").getAttribute("aria-expanded") === "true", "工具输出被折叠");
+    check(await messages.locator(".timeline-request[open]").count() === 1, "请求详情被折叠");
+    check(await raw.count() === 2, "未恢复工具原始数据");
+    for (const [i, part] of parts.entries()) check(await top(part) === positions[i], "工具内部位置丢失 " + i);
+    check(await top(messages) < beforeList && Math.abs(await relativeTop() - beforeTool) <= 1, "消息位置未跟随前文变化");
+    // 连续发布时以最新的操作为准，已收起原始数据，不再复用第一次保存的展开状态。
+    await tool.locator(".run-message-raw summary").click();
+    await raw.first().waitFor({ state: "detached" });
+    await scroll(parts[1], 130);
+    await publish();
+    await parts[1].waitFor();
+    check(await raw.count() === 0 && await top(parts[1]) === 130, "连续更新时还原了旧的阅读状态");
+    // 本条工具记录不再可用时，只回退一次，不抢占后续滚动。
+    const fallback = await top(messages);
+    responses["/api/runs/root/logs"] = logs.slice(6).filter(item => item.id !== 2006 && item.id !== 2007);
+    await publish();
+    await messages.locator("article").first().waitFor();
+    check(await top(messages) === fallback, "记录缺失时未恢复列表偏移");
+    responses["/api/runs/root/logs"] = logs;
     await close(); await close(); await close();
     await page.locator(".sidebar nav button").filter({hasText:"运行与日志"}).click();
     await page.locator(".run-row").filter({hasText:"本地 Preflight"}).click();
@@ -234,8 +307,17 @@ async (page) => {
     await checkTabs(agents);
     await agents.getByRole("button", { name: /^消息/ }).click();
     await messages.locator("article").first().waitFor();
+    // 默认展开异常。手动收起后，即使视图跟随末尾，重载也应保留展开选择。
+    const issue = messages.locator(".timeline-tool.has-error .timeline-tool-toggle");
+    const stage = messages.locator(".timeline-stage-toggle");
+    check(await issue.getAttribute("aria-expanded") === "true", "失败工具默认应展开");
+    await issue.click();
+    await stage.click();
+    await messages.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await publish();
     await messages.locator("article").first().waitFor();
+    check(await issue.getAttribute("aria-expanded") === "false", "手动收起的失败工具再次展开");
+    check(await stage.getAttribute("aria-expanded") === "true", "运行收尾重新折叠");
     await page.waitForFunction(() => {
       const el = document.querySelector(".run-message-viewport");
       return el && el.scrollHeight > el.clientHeight && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
