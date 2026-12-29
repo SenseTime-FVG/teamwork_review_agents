@@ -791,6 +791,34 @@ def old_ci_checkout(config, store):
     return directory
 
 
+@pytest.mark.parametrize("archived", [False, True])
+async def test_superseded_checkout_recovery_preserves_active_ci(cleanup_world, archived):
+    """已替代的 CI 在归档前后都可证明目录归属，但同仓库活动任务仍阻止回收。"""
+
+    config, store, manager, _ = cleanup_world
+    directory = old_ci_checkout(config, store)
+    with store.connect() as db:
+        db.execute("UPDATE preflight_runs SET status='superseded', number=7 WHERE run_id='job'")
+    if archived:
+        assert store.prune_run_history(
+            ci_cutoff=time.time(), agent_cutoff=time.time(), ci_limit=5000, agent_limit=5000, max_attempts=3,
+        ) == (1, 0)
+        with store.connect() as db:
+            assert not db.execute("SELECT 1 FROM preflight_receipts WHERE run_id='job'").fetchone()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO preflight_runs (run_id,idempotency_key,repository_id,head_sha,config_revision,status,"
+            "started_at) VALUES ('busy','busy','demo','other','test','running',?)", (time.time(),),
+        )
+    await manager._storage_task("retry")
+    assert directory.exists()
+    with store.connect() as db:
+        db.execute("DELETE FROM preflight_runs WHERE run_id='busy'")
+    await manager._storage_task("retry")
+    assert not directory.exists() and manager.storage["last_recovery"]["ci_removed"] == 1
+    assert str(directory / "checkout") not in git(config.repositories[0].workspace, "worktree", "list", "--porcelain")
+
+
 @pytest.mark.parametrize("protection", ["active", "unknown", "extra", "locked", "recent", "mismatched", "disabled", "none"])
 async def test_preflight_recovery_requires_old_registered_inactive_checkout(cleanup_world, protection):
     """仅回收有完整登记和终态证据的旧 CI 临时工作树，保留手动锁和异常路径。"""
