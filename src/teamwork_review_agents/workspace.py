@@ -118,6 +118,9 @@ def repository_clone_url(
     host = urlparse(provider.base_url).hostname
     if not host:
         raise WorkspaceError("无法从平台 API 地址推导 Git 克隆主机")
+    # 公共 GitHub 的 Git 主机与 API 主机不同，项目简写同样要指向实际仓库。
+    if provider.kind == "github" and host == "api.github.com":
+        host = "github.com"
     return f"git@{host}:{repository.project}.git"
 
 

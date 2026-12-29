@@ -49,8 +49,14 @@ class SetupRequest(BaseModel):
 def normalized_connection(request: SetupRequest) -> tuple[str, str]:
     """只接受安全 HTTPS API 与 HTTPS/SSH Git 地址，避免凭据进入 URL。"""
 
-    base_url = request.base_url.strip().rstrip("/")
-    remote = request.remote.strip()
+    return validate_repository_address(request.base_url, request.remote)
+
+
+def validate_repository_address(base_url: str, remote: str) -> tuple[str, str]:
+    """向导与远端切换共用主机、协议和凭据边界。"""
+
+    base_url = base_url.strip().rstrip("/")
+    remote = remote.strip()
     for value in (base_url, remote):
         if any(char.isspace() or ord(char) < 32 for char in value):
             raise ValueError("连接地址不能包含空白或控制字符")

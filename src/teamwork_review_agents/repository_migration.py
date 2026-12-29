@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -17,6 +18,8 @@ from .config import AppConfig, RepositoryConfig
 from .filesystem import remove_tree
 from .models import stable_hash
 from .preflight_cache import repository_cache_root
+from .repository_archive import archive_repository
+from .repository_remote import checked_remote, project_identity, restore_remote, snapshot_remote, sync_remote
 from .state import StateStore
 from .workspace_snapshot import SNAPSHOT_DIRECTORY_NAME
 
@@ -91,18 +94,26 @@ def plan_repository_moves(
     old: RepositoryConfig,
     new: RepositoryConfig,
     config_path: Path,
+    *,
+    archive: Path | None = None,
 ) -> list[tuple[Path, Path]]:
     """规划基础仓库、运行目录和下载缓存，并拒绝覆盖或共享目录。"""
 
     data = config.database.path.parent.resolve()
+    worktrees = data / "worktrees" / stable_hash(old.id)[:16]
+    cache = repository_cache_root(config, old)
+    next_cache = repository_cache_root(config, new)
     candidates = [
         (old.workspace, new.workspace),
-        (
-            data / "worktrees" / stable_hash(old.id)[:16],
-            data / "worktrees" / stable_hash(new.id)[:16],
-        ),
-        (repository_cache_root(config, old), repository_cache_root(config, new)),
+        (worktrees, archive / "worktrees" if archive else data / "worktrees" / stable_hash(new.id)[:16]),
+        (cache, archive / "cache" if archive else next_cache),
     ]
+    if archive:
+        # 切回曾使用过的地址时，也不能恢复该目录遗留的依赖快照。
+        if archive.parent.is_symlink() or archive.exists() or archive.is_symlink():
+            raise ValueError("归档目录已存在或为链接，无法安全隔离旧项目")
+        if cache != next_cache and (next_cache.exists() or next_cache.is_symlink()):
+            candidates.append((next_cache, archive / "previous-target-cache"))
     for index, pair in enumerate(candidates):
         if any(
             _overlaps(a.resolve(), b.resolve())
@@ -302,8 +313,32 @@ def _validate_metadata_path(path: Path, root: Path) -> None:
             break
 
 
+def _archived_worktrees(store: StateStore, data: Path) -> list[Path]:
+    """只认可已提交的归档，避免把任意外部工作区当作可写目录。"""
+
+    root = data / "repository-archives"
+    if not root.is_dir() or root.is_symlink():
+        return []
+    with store.connect() as connection:
+        rows = connection.execute(
+            "SELECT payload FROM service_state WHERE state_key GLOB 'repository-migration:*'"
+        ).fetchall()
+    directories = []
+    for row in rows:
+        archive = json.loads(row[0]).get("archive")
+        if not archive:
+            continue
+        folder = Path(archive)
+        tree = folder / "worktrees"
+        if (folder.parent == root and not folder.is_symlink()
+                and tree.is_dir() and not tree.is_symlink()):
+            directories.append(tree)
+    return directories
+
+
 def _metadata_edits(
-    old: RepositoryConfig, moves: list[tuple[Path, Path]], data: Path, cache: Path
+    old: RepositoryConfig, moves: list[tuple[Path, Path]], data: Path, cache: Path,
+    archives: list[Path],
 ) -> list[dict[str, Any]]:
     """只修复 Git 管理文件、保留标记和快照元数据，不替换用户文件。"""
 
@@ -343,15 +378,14 @@ def _metadata_edits(
             # 已被外部删除的工作区只修正登记路径，不重新创建其文件。
             edits[gitdir] = (_mapped_path(str(pointer), moves) + "\n").encode()
             continue
-        if not pointer.is_relative_to(
-            worktrees.resolve()
-        ) and not pointer.is_relative_to(old.workspace):
+        # 归档后的 linked worktree 仍登记在基础仓库中，后续搬迁必须一起修复。
+        owner = next((root for root in (worktrees, old.workspace, *archives)
+                      if pointer.is_relative_to(root)), None)
+        if owner is None:
             raise ValueError(
                 f"基础仓库关联了外部 worktree，暂不能迁移：{pointer.parent}"
             )
-        _validate_metadata_path(
-            pointer, worktrees if pointer.is_relative_to(worktrees) else old.workspace
-        )
+        _validate_metadata_path(pointer, owner)
         if pointer.name != ".git" or not pointer.is_file():
             raise ValueError(f"Git worktree 登记没有指向有效的 .git 文件：{pointer}")
         entry = pointer.read_text(encoding="utf-8").strip()
@@ -367,21 +401,24 @@ def _metadata_edits(
         edits[pointer] = (
             "gitdir: " + _mapped_path(str(admin.resolve()), moves) + "\n"
         ).encode()
+    alternates = []
     for workspace in [old.workspace, *worktrees.glob("*")]:
         if workspace.is_symlink() or (workspace / ".git").is_symlink():
             raise ValueError("运行工作区及 Git 管理目录不能是符号链接")
-        alternate = workspace / ".git" / "objects" / "info" / "alternates"
+        alternates.append((workspace / ".git" / "objects" / "info" / "alternates", workspace))
+    if any(source == old.workspace for source, _ in moves):
+        # 归档的共享克隆可能仍从基础仓库读取 Git 对象，只处理引用本次搬迁路径的文件。
+        for root in archives:
+            alternates.extend((path, root) for path in root.glob("*/.git/objects/info/alternates"))
+    for alternate, workspace in alternates:
         if alternate.is_file():
             if alternate.is_symlink():
                 raise ValueError("Git 对象引用文件不能是符号链接")
             _validate_metadata_path(alternate, workspace)
-            edits[alternate] = (
-                "\n".join(
-                    _mapped_path(line, moves)
-                    for line in alternate.read_text(encoding="utf-8").splitlines()
-                )
-                + "\n"
-            ).encode()
+            lines = alternate.read_text(encoding="utf-8").splitlines()
+            mapped = [_mapped_path(line, moves) for line in lines]
+            if mapped != lines:
+                edits[alternate] = ("\n".join(mapped) + "\n").encode()
     if moves:
         # 快照中的虚拟环境可能含旧绝对路径，标记失效后让准备步骤重建。
         for path in (cache / SNAPSHOT_DIRECTORY_NAME).glob("*/metadata.json"):
@@ -425,6 +462,8 @@ def _finish_journal(
                     raise ValueError(f"迁移目标缺失或发生变化，保留原目录：{source}")
                 remove_tree(source)
     else:
+        if journal.get("remote"):
+            restore_remote(journal["remote"], _atomic_write)
         for move in reversed(journal["moves"]):
             source, target = Path(move["source"]), Path(move["target"])
             if not move["exists"]:
@@ -458,11 +497,19 @@ def _finish_journal(
             _atomic_write(
                 Path(edit["old_path"]), base64.b64decode(edit["before"]), edit["mode"]
             )
-        _atomic_write(
-            config_path,
-            base64.b64decode(journal["config_before"]),
-            journal["config_mode"],
-        )
+        # 远端抓取可能持续较久。仅恢复本次已发布的配置，保留并发的手工编辑。
+        if (not journal.get("remote") or not config_path.exists()
+                or hashlib.sha256(config_path.read_bytes()).hexdigest() == journal["config_after_digest"]):
+            _atomic_write(
+                config_path,
+                base64.b64decode(journal["config_before"]),
+                journal["config_mode"],
+            )
+        if journal.get("archive"):
+            # 旧目录、Git 和配置均已恢复，主库未提交，仅清理本次事务的归档文件。
+            archive = Path(journal["archive"])
+            for suffix in ("", "-journal"):
+                (archive / f"history.sqlite3{suffix}").unlink(missing_ok=True)
         for parent in reversed(journal["parents"]):
             try:
                 Path(parent).rmdir()
@@ -513,27 +560,45 @@ def migrate_repository(
     revision: str,
     masked_content: str,
     source: str,
+    remote_config: AppConfig | None = None,
 ) -> None:
     """在单个数据库事务与持久恢复日志保护下迁移仓库。"""
 
     if has_pending_repository_migration(config_path):
         raise ValueError("上一次仓库迁移尚未恢复，请重启服务完成恢复后再操作")
-    moves = plan_repository_moves(config, old, new, config_path)
+    data = config.database.path.parent.resolve()
+    archive = None
+    remote = None
+    if remote_config:
+        remote = checked_remote(remote_config, new, old)
+        if old.id != new.id or old.workspace != new.workspace:
+            raise ValueError("远端变更与仓库 ID 或目录迁移请分开保存")
+        if any(other.id != old.id and _overlaps(old.workspace, other.workspace) for other in config.repositories):
+            raise ValueError("基础仓库与其他仓库目录重叠，不能切换远端")
+        if project_identity(config, old) != project_identity(remote_config, new):
+            archive = data / "repository-archives" / f"{stable_hash(old.id)[:16]}-{uuid.uuid4().hex}"
+    moves = plan_repository_moves(config, old, new, config_path, archive=archive)
     edits = _metadata_edits(
         old,
         moves,
         config.database.path.parent.resolve(),
         repository_cache_root(config, old),
+        _archived_worktrees(store, data),
     )
     journal: dict[str, Any] = {
         "database": str(config.database.path),
         "marker": f"repository-migration:{uuid.uuid4().hex}",
         "config_before": base64.b64encode(config_path.read_bytes()).decode(),
+        "config_after_digest": hashlib.sha256(content).hexdigest(),
         "config_mode": config_path.stat().st_mode & 0o777,
         "moves": [],
         "edits": edits,
         "parents": [],
     }
+    if archive:
+        journal["archive"] = str(archive)
+    if remote_config and old.workspace.exists():
+        journal["remote"] = snapshot_remote(old.workspace)
     for origin, target in moves:
         parent = target.parent
         missing = []
@@ -558,14 +623,29 @@ def migrate_repository(
             }
         )
     committed = False
+
+    def persist_journal() -> None:
+        """仅在首次写入 Git 或文件之前建立恢复点。"""
+
+        if config_path.read_bytes() != base64.b64decode(journal["config_before"]):
+            raise ValueError("同步期间配置已被修改，请重新加载后再保存")
+        _atomic_write(_journal_path(config_path), json.dumps(journal, ensure_ascii=False).encode())
+
     try:
+        # 先持久化恢复信息，Git 网络访问期间不占用数据库写事务。
+        # 未启用且还没有工作区的仓库允许离线编辑，跨项目时仍归档已有记录。
+        if remote_config and remote and (old.enabled or new.enabled or old.workspace.exists()):
+            with store.connect() as connection:
+                _assert_idle(connection, old.id, new.id)
+            sync_remote(remote_config, new, remote, journal.get("remote"),
+                        isolate=archive is not None, prepare_write=persist_journal)
         with store.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             _assert_idle(connection, old.id, new.id)
-            _atomic_write(
-                _journal_path(config_path),
-                json.dumps(journal, ensure_ascii=False).encode(),
-            )
+            persist_journal()
+            if archive:
+                archive.mkdir(mode=0o700, parents=True)
+                archive_repository(connection, old, archive / "history.sqlite3")
             for move in journal["moves"]:
                 if not move["exists"]:
                     continue
@@ -594,7 +674,8 @@ def migrate_repository(
                     base64.b64decode(edit["after"]),
                     edit["mode"],
                 )
-            migrate_repository_state(connection, old, new, moves)
+            if not remote_config or (not archive and moves):
+                migrate_repository_state(connection, old, new, moves)
             _atomic_write(config_path, content, journal["config_mode"])
             connection.execute(
                 "INSERT OR IGNORE INTO config_versions(revision, content, source, created_at) VALUES (?,?,?,?)",
@@ -604,7 +685,7 @@ def migrate_repository(
                 "INSERT INTO service_state(state_key, payload, updated_at) VALUES (?, ?, ?)",
                 (
                     journal["marker"],
-                    json.dumps({"old_id": old.id, "new_id": new.id}),
+                    json.dumps({"old_id": old.id, "new_id": new.id, "archive": journal.get("archive")}),
                     time.time(),
                 ),
             )
