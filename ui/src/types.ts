@@ -84,6 +84,8 @@ export type Repository = {
 export type RepositoryWorkspaceStatus = {
   repository_id: string;
   workspace: string;
+  // 基础库与业务历史可能位于不同磁盘。
+  last_archive?: { workspace: string | null; archive: string; updated_at: number } | null;
   enabled: boolean;
   ready: boolean;
   status: "uninitialized" | "invalid" | "ready" | "waiting" | "initializing" | "updating" | "failed" | "cancelled";

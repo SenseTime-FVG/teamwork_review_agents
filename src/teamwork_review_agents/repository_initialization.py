@@ -202,6 +202,10 @@ class RepositoryInitializationManager:
         if operation is not None and operation.workspace != path:
             operation = None
         agent_run = await self._latest_agent_run(repository.id)
+        # 归档信息只从已提交的记录读取，进度轮询和迁移恢复中的暂存目录不参与展示。
+        last_archive = await asyncio.to_thread(
+            self.config_manager.store.get_service_state, f"repository_archive:{repository.id}",
+        )
         ready, inspection_error, size_bytes = await self._inspect(repository)
         operation_started_at = operation.started_at if operation is not None else 0
         agent_started_at = float(agent_run.get("started_at") or 0) if agent_run else 0
@@ -236,6 +240,7 @@ class RepositoryInitializationManager:
             return {
                 "repository_id": repository.id,
                 "workspace": path,
+                "last_archive": last_archive,
                 "enabled": repository.enabled,
                 "ready": ready,
                 "status": status,
@@ -266,6 +271,7 @@ class RepositoryInitializationManager:
         return {
             "repository_id": repository.id,
             "workspace": path,
+            "last_archive": last_archive,
             "enabled": repository.enabled,
             "ready": ready,
             "status": status,

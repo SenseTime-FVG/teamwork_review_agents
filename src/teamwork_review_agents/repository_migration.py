@@ -105,8 +105,18 @@ def plan_repository_moves(
     worktrees = data / "worktrees" / stable_hash(old.id)[:16]
     cache = repository_cache_root(config, old)
     next_cache = repository_cache_root(config, new)
+    workspace_target = new.workspace
+    if archive:
+        workspace_target = archive / "workspace"
+        # 复制工作文件时编辑器仍可保存，不能把可能过期的副本当成唯一归档。
+        parent = archive.parent if archive.parent.exists() else data
+        if old.workspace.exists() and _needs_copy(old.workspace, parent):
+            local_archive = old.workspace.parent / f".teamwork-archive-{archive.name}"
+            if local_archive.exists() or local_archive.is_symlink():
+                raise ValueError("来源盘的归档目录已存在或为链接，无法安全归档旧项目")
+            workspace_target = local_archive / "workspace"
     candidates = [
-        (old.workspace, archive / "workspace" if archive else new.workspace),
+        (old.workspace, workspace_target),
         (worktrees, archive / "worktrees" if archive else data / "worktrees" / stable_hash(new.id)[:16]),
         (cache, archive / "cache" if archive else next_cache),
     ]
@@ -255,10 +265,10 @@ def _assert_idle(
         ).fetchone():
             raise ValueError(f"仓库 ID {new_id} 已有 PR 快照，不能合并")
         if connection.execute(
-            "SELECT 1 FROM service_state WHERE state_key=?",
-            (f"repository_scan:{new_id}",),
+            "SELECT 1 FROM service_state WHERE state_key IN (?,?)",
+            (f"repository_scan:{new_id}", f"repository_archive:{new_id}"),
         ).fetchone():
-            raise ValueError(f"仓库 ID {new_id} 已有扫描历史，不能合并")
+            raise ValueError(f"仓库 ID {new_id} 已有扫描历史或归档，不能合并")
 
 
 def migrate_repository_state(
@@ -345,9 +355,9 @@ def migrate_repository_state(
             f"UPDATE {table} SET repository_id=? WHERE repository_id=?",
             (new.id, old.id),
         )
-    connection.execute(
+    connection.executemany(
         "UPDATE service_state SET state_key=? WHERE state_key=?",
-        (f"repository_scan:{new.id}", f"repository_scan:{old.id}"),
+        [(f"{prefix}:{new.id}", f"{prefix}:{old.id}") for prefix in ("repository_scan", "repository_archive")],
     )
 
 
@@ -549,8 +559,10 @@ def _finish_journal(
             return
     if committed:
         for move in journal["moves"]:
-            # 跨盘复制的旧基础库已经让出原路径，提交后只能清理移开的旧目录。
-            source = Path(move.get("retired", move["source"]))
+            # 升级时可能正在恢复旧版跨盘切换。移开的原件可能有复制后的写入，不能删除。
+            if move.get("retired"):
+                continue
+            source = Path(move["source"])
             if move["copy"] and source.exists():
                 if (
                     source.is_symlink()
@@ -639,12 +651,17 @@ def recover_repository_migration(config_path: Path) -> None:
         return
     journal = json.loads(path.read_text(encoding="utf-8"))
     with StateStore(journal["database"]).connect() as connection:
-        committed = (
-            connection.execute(
-                "SELECT 1 FROM service_state WHERE state_key=?", (journal["marker"],)
-            ).fetchone()
-            is not None
-        )
+        marker = connection.execute(
+            "SELECT payload FROM service_state WHERE state_key=?", (journal["marker"],)
+        ).fetchone()
+        committed = marker is not None
+        if marker and (original := journal.get("replacement", {}).get("retired")):
+            # 旧版已提交的跨盘迁移只在仍能确认目录归属时提示原件位置。
+            if Path(original).exists():
+                _check_directory(Path(original), journal["replacement"]["original_identity"])
+                repo_id = json.loads(marker[0])["new_id"]
+                StateStore._write_service_state(connection, f"repository_archive:{repo_id}",
+                                                {"workspace": original, "archive": journal["archive"]})
     _finish_journal(config_path, journal, committed=committed)
 
 
@@ -708,6 +725,10 @@ def migrate_repository(
         # 只有原地修改远端的操作才需要恢复 Git 配置，跨项目按目录整体恢复。
         journal["remote"] = before
     for origin, target in moves:
+        # 跨项目时只允许改名移动基础库。即使文件系统在规划后发生变化也不退回复制。
+        archive_workspace = archive is not None and origin == old.workspace
+        if archive_workspace and origin.exists():
+            journal["workspace_archive"] = str(target)
         parent = target.parent
         missing = []
         while not parent.exists():
@@ -724,7 +745,7 @@ def migrate_repository(
                 "source_identity": _directory_identity(origin)
                 if origin.exists()
                 else None,
-                "copy": _needs_copy(origin, parent),
+                "copy": not archive_workspace and _needs_copy(origin, parent),
                 "staging": str(
                     parent / f".{target.name}.migration-{uuid.uuid4().hex}"
                 ),
@@ -748,9 +769,6 @@ def migrate_repository(
             "workspace": str(old.workspace), "original_identity": move["source_identity"],
             "staging": str(staging), "identity": _directory_identity(staging),
         }
-        if move["copy"]:
-            # 原件保留到数据库提交成功，避免跨盘回滚依赖再复制整库。
-            move["retired"] = replacement["retired"] = str(staging.with_name(staging.name + ".old"))
         try:
             persist_journal()
         except BaseException:
@@ -807,18 +825,17 @@ def migrate_repository(
                     continue
                 origin, target = Path(move["source"]), Path(move["target"])
                 _check_directory(origin, move["source_identity"])
-                target.parent.mkdir(parents=True, exist_ok=True)
+                if archive and origin == old.workspace and target.parent != archive:
+                    # 来源盘的私有归档目录不得借用并发创建的目录或符号链接。
+                    target.parent.mkdir(mode=0o700)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists() or target.is_symlink():
                     raise ValueError(f"目标目录已存在，不能覆盖：{target}")
                 if move["copy"]:
                     staging = Path(move["staging"])
                     _check_directory(staging, move["target_identity"])
                     os.rename(staging, target)
-                    if move.get("retired"):
-                        retired = Path(move["retired"])
-                        if retired.exists() or retired.is_symlink():
-                            raise ValueError("原仓库暂存路径已被占用，已停止迁移")
-                        os.rename(origin, retired)
                 else:
                     os.rename(origin, target)
             for edit in edits:
@@ -837,6 +854,11 @@ def migrate_repository(
                 os.rename(staging, old.workspace)
             if not remote_config or (not archive and moves):
                 migrate_repository_state(connection, old, new, moves)
+            if archive:
+                # 与提交标记同事务发布，失败回滚时不显示尚未生效的归档地址。
+                StateStore._write_service_state(connection, f"repository_archive:{new.id}", {
+                    "archive": str(archive), "workspace": journal.get("workspace_archive"),
+                })
             _atomic_write(config_path, content, journal["config_mode"])
             connection.execute(
                 "INSERT OR IGNORE INTO config_versions(revision, content, source, created_at) VALUES (?,?,?,?)",

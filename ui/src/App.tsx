@@ -6470,12 +6470,19 @@ function RepositoriesView(props: {
           {migratingRepository
             ? <span>请将仓库 ID 或目录迁移与远端切换分开保存。</span>
             : switchingRemote.isolate
-            ? <span>本仓库空闲时校验目标权限，其他仓库可继续运行。已有基础仓库将整体归档，包括本地分支、标签、暂存区和未提交文件。原目录改用新项目的独立克隆。</span>
+            ? <span>已有基础仓库将整体归档，保留分支、标签、暂存区和本地修改。跨盘时旧库留在原磁盘，保存后可查看归档路径。原目录改用新项目的独立克隆。</span>
             : <span>本仓库空闲时校验目标权限，其他仓库可继续运行。已有仓库会更新 origin 和远端分支，保留当前分支、暂存区和本地修改。</span>}
           {switchingRemote.isolate && <span>旧 MR / PR、待处理任务、CI 日志和缓存将移至本地归档。新项目沿用当前仓库 ID 和规则，重新扫描。</span>}
         </div>
       )}
       {syncTicket && <RepositorySyncPanel ticket={syncTicket} onResolved={syncDetached ? finishDetachedSync : undefined} />}
+      {!editing && currentWorkspace?.last_archive && (
+        <div className="repository-last-archive">
+          <strong>最近一次项目归档 · {timeText(currentWorkspace.last_archive.updated_at)}</strong>
+          {currentWorkspace.last_archive.workspace && <span>旧基础仓库 <code>{currentWorkspace.last_archive.workspace}</code></span>}
+          <span>历史记录与缓存 <code>{currentWorkspace.last_archive.archive}</code></span>
+        </div>
+      )}
       {migratingRepository && !switchingRemote && originalRepository && draftRepository && (
         <div className="repository-reference-warning" role="status">
           <strong>保存时迁移仓库</strong>

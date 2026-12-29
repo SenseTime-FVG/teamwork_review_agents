@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -142,7 +143,10 @@ def test_cross_project_isolates_git_objects(case, monkeypatch, snapshot_factory,
     config = save(case.manager, provider="beijing", project=NEW)
     repo = config.repositories[0]
     archive, = (case.root / "repository-archives").iterdir()
-    assert_local_files(case, archive / "workspace")
+    location = case.manager.store.get_service_state("repository_archive:first")
+    expected = (case.base.parent / f".teamwork-archive-{archive.name}" if copy else archive) / "workspace"
+    assert Path(location["workspace"]) == expected and Path(location["archive"]) == archive
+    assert_local_files(case, expected)
     assert git(archive / "worktrees/linked", "show", "HEAD:tracked.txt") == "已提交"
     assert git(archive / "worktrees/clone", "show", "HEAD:tracked.txt") == "已提交"
     assert not list(case.root.glob(".first.new-*"))
@@ -159,6 +163,70 @@ def test_cross_project_isolates_git_objects(case, monkeypatch, snapshot_factory,
             assert not (path / "local.txt").exists()
             with pytest.raises(subprocess.CalledProcessError):
                 git(path, "cat-file", "-e", case.head)
+
+
+def test_cross_disk_keeps_edits_during_copy_and_reports_location(case, monkeypatch):
+    """复制其他目录期间编辑器保存、暂存和再次编辑，原件必须完整且重启后可定位。"""
+
+    identity = migration._directory_identity(case.base)
+    copytree = migration.shutil.copytree
+
+    def save_during_copy(source, target, *args, **kwargs):
+        """模拟本地编辑器在最后一批复制结束时继续写入。"""
+
+        assert source != case.base
+        result = copytree(source, target, *args, **kwargs)
+        if source == case.cache:
+            (case.base / "tracked.txt").write_text("新暂存", encoding="utf-8")
+            git(case.base, "add", "tracked.txt")
+            (case.base / "tracked.txt").write_text("新修改", encoding="utf-8")
+            (case.base / "new.txt").write_text("未跟踪", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(migration, "_needs_copy", lambda *_: True)
+    monkeypatch.setattr(migration.shutil, "copytree", save_during_copy)
+    save(case.manager, provider="beijing", project=NEW)
+    with TestClient(create_app(case.manager.path, start_scheduler=False)) as client:
+        info = client.get("/api/repositories/first/workspace").json()["last_archive"]
+        rows = client.get("/api/repositories/workspaces").json()
+        assert next(row for row in rows if row["repository_id"] == "first")["last_archive"] == info
+    original = Path(info["workspace"])
+    assert original.parent.parent == case.base.parent
+    assert migration._directory_identity(original) == identity
+    assert (Path(info["archive"]) / "history.sqlite3").exists()
+    assert git(original, "show", ":tracked.txt") == "新暂存"
+    assert (original / "tracked.txt").read_text(encoding="utf-8") == "新修改"
+    assert (original / "new.txt").read_text(encoding="utf-8") == "未跟踪"
+    assert not (case.base / "new.txt").exists()
+
+
+def test_restart_keeps_retired_workspace_from_committed_legacy_copy(case):
+    """旧版提交后中断时，重启不能再删除跨盘复制后移开的原件。"""
+
+    original = case.root / ".old-retired"
+    original.mkdir()
+    (original / "saved.txt").write_text("最后的保存", encoding="utf-8")
+    archive = case.root / "archive"
+    archive.mkdir()
+    store = case.manager.store
+    journal = {
+        "database": str(case.manager.config.database.path),
+        "marker": "repository-migration:old",
+        "archive": str(archive),
+        "replacement": {
+            "workspace": str(case.base), "staging": str(case.root / ".staging"),
+            "identity": migration._directory_identity(case.base), "prepared": True,
+            "retired": str(original), "original_identity": migration._directory_identity(original),
+        },
+        "moves": [{"retired": str(original), "source": str(case.base), "copy": True}],
+    }
+    store.set_service_state(journal["marker"], {"new_id": "first"})
+    path = migration._journal_path(case.manager.path)
+    path.write_text(json.dumps(journal), encoding="utf-8")
+    migration.recover_repository_migration(case.manager.path)
+    assert not path.exists()
+    assert store.get_service_state("repository_archive:first")["workspace"] == str(original)
+    assert (original / "saved.txt").read_text(encoding="utf-8") == "最后的保存"
 
 
 def test_github_case_only_update_preserves_history(case):
@@ -271,6 +339,8 @@ def test_rollback_after_archive(case, monkeypatch, restart, copy):
     assert git(case.linked, "rev-parse", "HEAD") == case.head
     assert not migration.has_pending_repository_migration(restored.path)
     assert not list(case.root.glob("repository-archives/*"))
+    assert not list(case.root.glob(".teamwork-archive-*"))
+    assert restored.store.get_service_state("repository_archive:first") is None
     assert not list(case.root.glob(".first.new-*"))
     assert_local_files(case)
 
@@ -505,6 +575,7 @@ def test_same_token_variable_and_restart_after_commit(case, monkeypatch, copy):
     assert git(case.base, "remote", "get-url", "origin") == NEW
     assert not recovered.store.load_event(case.event_id)
     assert list(case.root.glob("repository-archives/*/history.sqlite3"))
+    assert_local_files(case, Path(recovered.store.get_service_state("repository_archive:first")["workspace"]))
     assert not list(case.root.glob(".first.new-*"))
     assert git(case.base, "rev-parse", "HEAD") == git(case.incoming, "rev-parse", "HEAD")
     assert not migration.has_pending_repository_migration(manager.path)
