@@ -96,7 +96,7 @@ def _delete_ci(db: sqlite3.Connection, key: str, max_attempts: int) -> None:
     db.execute("""
         INSERT INTO preflight_checkout_history
         SELECT repository_id, head_sha, finished_at FROM preflight_runs
-        WHERE run_id=? AND status IN ('success','failure','error','timed_out','cancelled')
+        WHERE run_id=? AND status IN ('success','failure','error','timed_out','cancelled','superseded')
         ON CONFLICT(repository_id,head_sha) DO UPDATE SET finished_at=MIN(finished_at,excluded.finished_at)
     """, (key,))
     db.execute("DELETE FROM preflight_runs WHERE run_id=?", (key,))

@@ -4525,7 +4525,7 @@ class StateStore:
         with self.connect() as connection:
             return bool(connection.execute(
                 "SELECT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=?1 AND head_sha=?2 "
-                "AND status IN ('success','failure','error','timed_out','cancelled') AND finished_at < ?3 "
+                "AND status IN ('success','failure','error','timed_out','cancelled','superseded') AND finished_at < ?3 "
                 "UNION ALL SELECT 1 FROM preflight_checkout_history "
                 "WHERE repository_id=?1 AND head_sha=?2 AND finished_at < ?3) "
                 "AND NOT EXISTS(SELECT 1 FROM preflight_runs WHERE repository_id=?1 "
