@@ -52,6 +52,10 @@ def rerun_case(request, tmp_path, configured_app_factory, snapshot_factory, monk
 
     remote = AsyncMock()
     remote.__aenter__.return_value = remote
+    remote.get_json.return_value = (
+        {"state": "open", "head": {"sha": snapshot.head_sha}} if provider == "github-main"
+        else {"state": "opened", "sha": snapshot.head_sha}
+    )
     remote.set_commit_status.return_value = None
     monkeypatch.setattr("teamwork_review_agents.preflight.create_provider", lambda *a, **kw: remote)
     monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree", worktree)
@@ -112,6 +116,11 @@ async def test_force_preflight_once_and_reuse_new_result(rerun_case):
         result = await runner.preflight.ensure_passed(event)
         assert result.reused and result.run_id == ci["run_id"]
     assert case.counter.read_text() == "1"
+    # 只有真正检出重跑时才查询平台，复用和普通重放不受影响。
+    case.remote.get_json.assert_awaited_once_with(
+        "repos/owner/demo/pulls/7" if case.snapshot.provider == "github-main"
+        else "projects/owner%2Fdemo/merge_requests/7"
+    )
     assert case.store.get_event_detail(new_id)["preflight"]["reuse_reason"] == "forced"
     assert "已变化" in case.store.get_event_detail(case.manual.id)["preflight"]["rerun_blocked_reason"]
 
@@ -172,8 +181,56 @@ async def test_force_preflight_checks_fetched_head_before_publishing(rerun_case,
     assert not case.counter.exists() and case.store.get_preflight_run("old")["output"] == "旧日志"
     assert not case.store.get_preflight_log_delivery(ci["run_id"])
     runner._run_agent.assert_not_awaited()
+    case.remote.get_json.assert_not_awaited()
     case.remote.set_commit_status.assert_not_awaited()
     case.remote.create_change_request_comment.assert_not_awaited()
+
+
+@pytest.mark.parametrize("rerun_case", ["github-main", "gitlab-main"], indirect=True)
+@pytest.mark.parametrize("scenario", ["closed", "merged", "advanced", "invalid", "unavailable"])
+async def test_force_preflight_verifies_live_request_before_publishing(rerun_case, scenario):
+    """扫描快照和刚检出的引用均未变化时，平台仍可能已关闭请求或更新源提交。"""
+
+    case = rerun_case
+    github = case.snapshot.provider == "github-main"
+    case.config.repositories[0].preflight.cancel_superseded = github
+    response = case.client.post(case.url, json={"run_id": "old"})
+    assert response.status_code == 202
+    event_id = response.json()["event_id"]
+    detail = case.remote.get_json.return_value
+    if scenario == "unavailable":
+        # 第一次查询超时，调度器自动重试时请求已关闭。
+        case.remote.get_json.side_effect = [TimeoutError("平台查询超时"), {**detail, "state": "closed"}]
+    elif scenario in {"advanced", "invalid"}:
+        source = detail["head"] if github else detail
+        source["sha"] = "b" * 40 if scenario == "advanced" else "invalid"
+    elif scenario == "merged" and github:
+        detail.update(state="closed", merged=True)
+    else:
+        detail["state"] = scenario
+    runner = Orchestrator(case.config, recover_interrupted=False)
+    runner._run_agent = AsyncMock()
+    await runner.process_events(CycleSummary())
+    ci = case.store.get_event_detail(event_id)["preflight"]
+    assert ci["status"] == ("error" if scenario == "invalid" else "superseded")
+    if scenario in {"closed", "merged", "unavailable"}:
+        assert "已关闭或合并" in ci["error"]
+    attempts = {"invalid": case.config.runtime.event_retry_count + 1, "unavailable": 2}.get(scenario, 1)
+    assert case.remote.get_json.await_count == attempts
+    runner._run_agent.assert_not_awaited()
+    case.remote.set_commit_status.assert_not_awaited()
+    case.remote.create_change_request_comment.assert_not_awaited()
+    assert not case.counter.exists() and not case.store.get_preflight_log_delivery(ci["run_id"])
+
+    if scenario == "closed":
+        # 同一提交重新打开后，失效的重跑记录不能占住普通 CI 的复用键。
+        detail["state"] = "open" if github else "opened"
+        reopened = case.event.model_copy(update={"id": "reopened", "type": "change_request.reopened"})
+        case.store.enqueue_events([reopened])
+        result = await runner.preflight.ensure_passed(reopened)
+        assert result.status == "success" and not result.reused and case.counter.read_text() == "1"
+        assert case.store.get_event_detail(event_id)["preflight"]["status"] == "superseded"
+        case.remote.get_json.assert_awaited_once()
 
 
 async def test_force_preflight_rechecks_queued_target(rerun_case):

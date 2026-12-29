@@ -9064,7 +9064,7 @@ function preflightStatusLabel(status?: string | null): string {
     timed_out: "超时",
     error: "执行异常",
     cancelled: "已取消",
-    superseded: "Head 已更新，已跳过",
+    superseded: "已过期，已跳过",
     skipped: "已跳过",
     waiting_for_space: "等待磁盘空间恢复",
   };
@@ -9129,7 +9129,8 @@ function eventStatusExplanation(event: EventDetailRecord): string {
     return "本地 Preflight / CI 正在执行，检查通过后将按规则决定是否启动 Agent。";
   }
   if (event.preflight_status === "superseded") {
-    return "事件记录的 Head 已被后续提交取代且无法再获取，本次检查已跳过；同一 MR / PR 的后续事件会继续处理。";
+    // Git 引用仍可读取时，平台关闭请求同样会使强制重跑失效。
+    return event.preflight_error || "本次检查已过期，已跳过。";
   }
   if (["failure", "timed_out", "error"].includes(event.preflight_status ?? "")) {
     return event.preflight_reused
@@ -10133,9 +10134,9 @@ function PreflightRunDetailDrawer(props: {
                   <div><dt>开始时间</dt><dd>{timeText(detail.started_at)}</dd></div>
                   <div><dt>结束时间</dt><dd>{timeText(detail.finished_at)}</dd></div>
                   <div><dt>总耗时</dt><dd>{durationText(detail.started_at, detail.finished_at)}</dd></div>
-                  <div><dt>平台状态回写</dt><dd>{detail.trigger_source === "manual" ? "手动 CI 不回写" : detail.status === "superseded" ? "Head 已更新，无需回写" : detail.status_published ? "成功" : "未完成"}</dd></div>
+                  <div><dt>平台状态回写</dt><dd>{detail.trigger_source === "manual" ? "手动 CI 不回写" : detail.status === "superseded" ? "检查已过期" : detail.status_published ? "成功" : "未完成"}</dd></div>
                 </dl>
-                {detail.error && <><h4>错误信息</h4><pre className="detail-pre detail-error">{detail.error}</pre></>}
+                {detail.error && <><h4>{detail.status === "superseded" ? "跳过原因" : "错误信息"}</h4><pre className="detail-pre detail-error">{detail.error}</pre></>}
                 <h4>命令步骤</h4>
                 {slowest && detail.steps.length > 1 && <p className="muted">已结束步骤中用时最长的是 <strong>{slowest.name}</strong>，用时 {(slowest.finished_at! - slowest.started_at!).toFixed(2)} 秒。</p>}
                 {(detail.steps ?? []).length === 0 ? (
