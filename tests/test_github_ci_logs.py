@@ -7,6 +7,7 @@ import hashlib
 import html
 import io
 import json
+import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,7 +24,7 @@ from teamwork_review_agents.managed_comments import (
 )
 from teamwork_review_agents.models import AgentResult, CommitStatusTarget, PreflightResult, stable_hash
 from teamwork_review_agents.preflight import PreflightExecutor, StepExecutionOutcome
-from teamwork_review_agents.preflight_log_worker import PreflightLogWorker
+from teamwork_review_agents.preflight_log_worker import MAX_DELIVERY_ATTEMPTS, PreflightLogWorker
 from teamwork_review_agents.providers.base import ProviderCommentTooLong, ProviderError
 from teamwork_review_agents.providers.github import GitHubProvider
 from teamwork_review_agents.state import StateStore
@@ -381,6 +382,80 @@ async def test_github_partial_failure_resumes_without_duplicate_parts(github_log
     assert case.full_output in "".join(raw)
 
 
+@pytest.mark.parametrize("terminal", ["obsolete", "failed"])
+async def test_interrupted_upload_before_first_part_stops_protecting_logs(github_logs, monkeypatch, terminal):
+    """首卷登记前停机，恢复后被替代或达到上限的投递都应释放过期日志。"""
+
+    case = github_logs
+    run_id = case.result.run_id
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    if terminal == "failed":
+        case.store.update_preflight_log_delivery(run_id, 1, status="queued", attempts=MAX_DELIVERY_ATTEMPTS - 1)
+
+    def interrupt_export(*args, **kwargs):
+        """在上传状态已经提交、尚未登记任何分卷时模拟工作器取消。"""
+
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.export_ci_log", interrupt_export)
+    with pytest.raises(asyncio.CancelledError):
+        await PreflightLogWorker(lambda: case.config, case.store).drain()
+    assert case.store.get_preflight_log_upload(run_id)["status"] == "uploading"
+    assert case.store.get_preflight_log_delivery(run_id)["status"] == "running"
+    cutoff = time.time() + 1
+    assert case.store.prune_run_logs(cutoff) == 0
+
+    restarted = StateStore(case.config.database.path)
+    restarted.initialize()
+    restarted.recover_interrupted_work()
+    if terminal == "obsolete":
+        restarted.begin_preflight_run(
+            proposed_run_id="new", idempotency_key="new", event_id=case.event.id,
+            repository_id=case.repository.id, number=7, head_sha=case.result.head_sha,
+            config_revision=case.config.revision, max_attempts=3,
+        )
+    await PreflightLogWorker(lambda: case.config, restarted).drain()
+    delivery = restarted.get_preflight_log_delivery(run_id)
+    upload = restarted.get_preflight_log_upload(run_id)
+    assert delivery["status"] == upload["status"] == terminal
+    assert upload["attempts"] == 1 and upload["error"] == delivery["error"]
+    assert restarted.prune_run_logs(cutoff) > 0
+    case.remote.put_ci_artifact.assert_not_awaited()
+
+
+async def test_interrupted_upload_keeps_parts_and_rejects_expired_lease(github_logs, monkeypatch):
+    """失去投递租约的旧工作器不能结算上传，新工作器接管后保留已登记的卷。"""
+
+    case = github_logs
+    store, run_id = case.store, case.result.run_id
+    await PreflightExecutor(case.config, store)._publish_terminal_result(case.repository, case.result)
+    store.save_preflight_log_upload(run_id, 1, status="uploading", attempts=1, layout_key=ARTIFACT_LAYOUT)
+    url = await case.put(case.repository, 7, name="旧报告", body="旧日志", head_sha=case.result.head_sha)
+    store.save_preflight_log_artifact(run_id, 1, 1, "digest", url)
+
+    async def expire_lease(_executor, _run_id, _attempt):
+        """模拟网络请求结束时投递租约已过期，但没有收到新版本的投递请求。"""
+
+        with store.connect() as db:
+            db.execute("UPDATE resource_locks SET expires_at=0 WHERE resource_key=?",
+                       (store.preflight_log_delivery_key(run_id, 1),))
+        return "obsolete"
+
+    worker = PreflightLogWorker(lambda: case.config, store)
+    with monkeypatch.context() as patch:
+        patch.setattr(PreflightExecutor, "deliver_log_attachment", expire_lease)
+        await worker.drain()
+    assert store.get_preflight_log_delivery(run_id)["status"] == "running"
+    assert store.get_preflight_log_upload(run_id)["status"] == "uploading"
+    await _publish_next_ci(case, "next", "success")
+    await worker.deliver(next(job for job in store.pending_preflight_log_deliveries() if job["run_id"] == run_id))
+    assert store.get_preflight_log_upload(run_id)["status"] == "obsolete"
+    assert store.preflight_log_artifacts(run_id, 1) == {1: ("digest", url)}
+    assert store.needs_github_log_cleanup("demo", 7, ARTIFACT_LAYOUT)
+    await worker.drain()
+    assert not case.artifacts and not store.preflight_log_artifacts(run_id, 1)
+
+
 async def test_github_old_report_stops_without_overwriting_new_run(github_logs):
     """发布途中出现同 SHA 新运行时终止旧目录，不能再次写回旧终态。"""
 
@@ -631,6 +706,7 @@ async def test_github_refresh_during_delivery_survives_old_completion(github_log
     async def hold(_executor, _run_id, _attempt):
         """固定旧任务已取得版本号，但尚未写入完成状态的竞态窗口。"""
 
+        case.store.save_preflight_log_upload(_run_id, _attempt, status="uploading", attempts=1)
         entered.set()
         await release.wait()
         return "completed"
@@ -647,6 +723,7 @@ async def test_github_refresh_during_delivery_survives_old_completion(github_log
     job = case.store.get_preflight_log_delivery(case.result.run_id)
     assert job["status"] == "queued" and job["revision"] == requested["revision"]
     assert job["attempts"] == 0
+    assert case.store.get_preflight_log_upload(case.result.run_id)["status"] == "uploading"
 
 
 @pytest.mark.parametrize("outcome", ["failed", "skipped", "cancelled"])
