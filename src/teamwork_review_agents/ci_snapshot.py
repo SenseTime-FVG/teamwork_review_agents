@@ -106,10 +106,18 @@ class CISnapshot:
             python_venv=venv,
         )
         source = repository.model_copy(update={"workspace": workspace, "agent_workspace": preparation})
-        signature = stable_hash(
-            "ci-runtime-v1" if runtime else "ci-snapshot-v2",
-            workspace_preparation_signature(source, environment), paths, variables,
-        )
+        step_signature = workspace_preparation_signature(source, environment)
+        if runtime:
+            # 步骤签名已记录串行声明顺序。并行时还要按调度器的实际依赖区分工具安装顺序。
+            parallel = None
+            if ci.parallel_enabled:
+                parallel = {
+                    "max_parallel_steps": ci.max_parallel_steps,
+                    "dependencies": {name: sorted(required) for name, required in ci.check_dependencies().items()},
+                }
+            signature = stable_hash("ci-runtime-v2", step_signature, paths, variables, parallel)
+        else:
+            signature = stable_hash("ci-snapshot-v2", step_signature, paths, variables)
         common = stable_hash(signature, descriptors, extra)
         keys = (common, stable_hash(common, scope)) if scope else (common,)
         root = repository_cache_root(config, repository) / "ci-snapshots"
@@ -139,6 +147,8 @@ class CISnapshot:
         if matching_signature:
             return "现有缓存的依赖清单或脚本输入不同"
         if matching_kind:
+            if self.kind == "runtime":
+                return "现有缓存的命令、步骤调度、环境或目录配置不同"
             return "现有缓存的命令、环境或目录配置不同"
         return "没有可比对的同类缓存"
 
