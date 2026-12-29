@@ -64,6 +64,8 @@ type DetailTopbarProps = {
   canSave: boolean;
   editBlockedReason?: string;
   migrating?: boolean;
+  // 远端切换保留基础目录，和移动仓库目录分开提示。
+  syncingRemote?: boolean;
   onBack: () => void;
   onEdit: () => void;
   onCancel: () => void;
@@ -76,7 +78,9 @@ export function DetailTopbar(props: DetailTopbarProps) {
   const list = props.kind === "Agent" ? "Agent 列表" : props.kind + "列表";
   const item = props.kind === "Agent" ? " Agent" : props.kind === "定时规则" ? "规则" : props.kind;
   const name = props.name.trim() || "未命名" + item;
-  const saveLabel = props.migrating
+  const saveLabel = props.syncingRemote
+    ? (props.saving ? "同步中…" : "保存并同步远端")
+    : props.migrating
     ? (props.saving ? "迁移中…" : "保存并迁移")
     : (props.saving ? "保存中…" : "保存" + item);
 

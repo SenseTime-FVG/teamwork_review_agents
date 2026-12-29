@@ -25,6 +25,7 @@ import { createCodexCatalogRefresher, codexCatalogSourceLabel } from "./codexCat
 import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, workspaceCleanupSummary } from "./workspaceCleanup";
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
+import { remoteChange } from "./repositoryRemote";
 import { UpdateGuard, useBrowserUpdates, useUpdateGuard } from "./browserUpdates";
 import { followsLogEnd, useDrawerPosition, usePageLocation, useRestorePosition } from "./browserNavigation";
 import { ChoiceCards } from "./ChoiceCards";
@@ -5658,7 +5659,7 @@ function RepositoryDetailEditor(props: {
               value={repository.clone_url ?? repository.project}
               onChange={(project) => update({ project, clone_url: undefined })}
               placeholder="git@github.com:owner/repository.git"
-              help="支持 owner/repository、group/project、SSH 或 HTTPS Git 地址；保存后自动解析平台项目路径"
+              help="支持项目路径、SSH 或 HTTPS。保存时同步本地 origin 和远端分支。跨实例时请同时切换所属连接。"
             />
             <Field
               label="基础 Git 仓库目录（自动管理）"
@@ -6007,6 +6008,8 @@ function RepositoriesView(props: {
   const migratingRepository = Boolean(editing && !creating && originalRepository && draftRepository && (
     draftId.trim() !== originalRepository.id || draftRepository.workspace !== originalRepository.workspace
   ));
+  const switchingRemote = editing && !creating && originalRepository && draftRepository
+    ? remoteChange(originalRepository, draftRepository, props.document.providers) : null;
   const workspaceById = useMemo(
     () => new Map(workspaceItems.map((item) => [item.repository_id, item])),
     [workspaceItems],
@@ -6135,6 +6138,8 @@ function RepositoriesView(props: {
       void refreshWorkspaceItems();
       props.onNotice(creating ? `仓库 ${draftId} 已创建并热加载` : migratingRepository
         ? `仓库 ${draftId.trim()} 已迁移并热加载，旧目录不再保留`
+        : switchingRemote
+        ? `仓库 ${draftId} 的远端配置已更新${switchingRemote.isolate ? "，旧项目记录已归档" : ""}`
         : `仓库 ${draftId} 已保存并热加载`);
     } catch (reason) {
       props.onError(reason instanceof Error ? reason.message : "保存仓库失败");
@@ -6386,7 +6391,9 @@ function RepositoriesView(props: {
     <div className="agent-detail-page repository-detail-page">
       <DetailTopbar
         kind="仓库" name={activeRepository ? repositoryLabel(activeRepository) : activeId}
-        creating={creating} editing={editing} saving={saving} canSave={dirty && !!draftId.trim() && !gitActive}
+        creating={creating} editing={editing} saving={saving}
+        canSave={dirty && !!draftId.trim() && !gitActive && !(migratingRepository && switchingRemote)}
+        syncingRemote={!!switchingRemote}
         migrating={migratingRepository} editBlockedReason={gitActive ? "仓库正在执行 Git 操作" : undefined}
         onBack={requestList} onEdit={beginEdit} onCancel={cancelEdit} onSave={saveRepository}
       />
@@ -6410,7 +6417,18 @@ function RepositoriesView(props: {
           </div>
         )}
       </header>
-      {migratingRepository && originalRepository && draftRepository && (
+      {switchingRemote && originalRepository && draftRepository && (
+        <div className="repository-reference-warning" role="status">
+          <strong>{switchingRemote.isolate ? "切换项目并归档旧记录" : "同步仓库远端"}</strong>
+          <span>{originalRepository.provider} · {switchingRemote.from} → {draftRepository.provider} · {switchingRemote.to}</span>
+          {switchingRemote.tokenName && <span>跨实例迁移前，请在「仓库公共环境变量」中为 {switchingRemote.tokenName} 配置新实例的凭据。</span>}
+          {migratingRepository
+            ? <span>请将仓库 ID 或目录迁移与远端切换分开保存。</span>
+            : <span>后台空闲时校验目标权限。已有仓库会更新 origin 和远端分支，保留当前分支、暂存区和本地修改。</span>}
+          {switchingRemote.isolate && <span>旧 MR / PR、待处理任务、CI 日志和缓存将移至本地归档。新项目沿用当前仓库 ID 和规则，重新扫描。</span>}
+        </div>
+      )}
+      {migratingRepository && !switchingRemote && originalRepository && draftRepository && (
         <div className="repository-reference-warning" role="status">
           <strong>保存时迁移仓库</strong>
           {draftId.trim() !== originalRepository.id && <span>ID：{originalRepository.id} → {draftId.trim() || "待填写"}，同步更新规则与历史关联。</span>}

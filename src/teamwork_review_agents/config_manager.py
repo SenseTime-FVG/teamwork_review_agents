@@ -15,6 +15,7 @@ import yaml
 from .builtin_agents import CI_DIAGNOSIS_AGENT
 from .config import (
     AppConfig,
+    RepositoryConfig,
     BUILTIN_CODEX_CLI_PROVIDER_ID,
     document_environment_maps,
     load_config,
@@ -29,6 +30,7 @@ from .repository_migration import (
     migrate_repository,
     recover_repository_migration,
 )
+from .repository_remote import project_identity, remote_changed
 
 
 class ConfigRevisionConflict(ValueError):
@@ -198,8 +200,14 @@ class ConfigManager:
             )
             merged["builtin_agents_version"] = current_raw.get("builtin_agents_version", 1)
             # 全量保存没有原仓库身份和维护窗口，目录变更必须走单仓库迁移入口。
-            previous = parse_config_data(current_raw, self.path).repository_map()
-            following = parse_config_data(merged, self.path).repository_map()
+            old_config = parse_config_data(current_raw, self.path)
+            next_config = parse_config_data(merged, self.path)
+            previous = old_config.repository_map()
+            following = next_config.repository_map()
+            for key in previous.keys() & following.keys():
+                if (remote_changed(previous[key], following[key])
+                        or project_identity(old_config, previous[key]) != project_identity(next_config, following[key])):
+                    raise ValueError("修改仓库远端请进入仓库详情单独保存，以便同步 Git 和隔离旧项目")
             if any(
                 previous[key].workspace != following[key].workspace
                 for key in previous.keys() & following.keys()
@@ -577,6 +585,12 @@ class ConfigManager:
                         and repository.get("provider") == current_name
                     ):
                         repository["provider"] = next_name
+            # 已在使用的连接不能原地换站，否则所有仓库的扫描与本地 origin 会脱节。
+            if current_name and any(r.provider == current_name for r in self.config.repositories):
+                old_provider = self.config.providers[current_name]
+                if (old_provider.kind != provider.get("kind")
+                        or old_provider.base_url.rstrip("/") != str(provider.get("base_url", "")).rstrip("/")):
+                    raise ValueError("平台连接正在使用，请新增目标连接后在仓库详情切换远端")
             merged = protect_provider_credentials(
                 self._merge_masked(document, current_raw)
             )
@@ -857,50 +871,59 @@ class ConfigManager:
             if current_id is not None:
                 old_repository = old_config.repository_map()[current_id]
                 new_repository = next_config.repository_map()[next_id]
-                if (
-                    old_repository.id != new_repository.id
-                    or old_repository.workspace != new_repository.workspace
-                ):
-                    if (
-                        old_repository.provider != new_repository.provider
-                        or old_repository.project != new_repository.project
-                    ):
+                relocating = old_repository.id != new_repository.id or old_repository.workspace != new_repository.workspace
+                switching = remote_changed(old_repository, new_repository)
+                if relocating or switching:
+                    if relocating and switching:
                         raise ValueError(
                             "迁移 ID 或目录时请保持平台连接和远端项目不变，分开保存"
                         )
-                    if next_config.database.path != self._config.database.path:
-                        raise ValueError("后台运行期间不允许修改 database.path")
-                    for item in (repositories[target_index], next_repository):
-                        raw_path = Path(str(item["workspace"])).expanduser()
-                        raw_path = (
-                            raw_path
-                            if raw_path.is_absolute()
-                            else self.path.parent / raw_path
-                        )
-                        if raw_path.is_symlink():
-                            raise ValueError("迁移的基础目录不能是符号链接")
-                    migrate_repository(
-                        config_path=self.path,
-                        store=self.store,
-                        config=old_config,
-                        old=old_repository,
-                        new=new_repository,
-                        content=yaml.safe_dump(
-                            merged, allow_unicode=True, sort_keys=False
-                        ).encode(),
-                        revision=next_config.revision,
-                        masked_content=yaml.safe_dump(
-                            self._mask_secrets(merged),
-                            allow_unicode=True,
-                            sort_keys=False,
-                        ),
-                        source=source,
+                    return self._save_migration(
+                        old_config, next_config, old_repository, new_repository, repositories[target_index],
+                        next_repository, merged, source=source, switching=switching,
                     )
-                    self._config = next_config
-                    self._mtime_ns = self.path.stat().st_mtime_ns
-                    self.last_error = None
-                    return next_config
             return self._persist_locked(merged, source=source)
+
+    def _save_migration(
+        self, old_config: AppConfig, next_config: AppConfig, old_repository: RepositoryConfig,
+        new_repository: RepositoryConfig, old_raw: dict[str, Any], new_raw: dict[str, Any],
+        merged: dict[str, Any], *, source: str, switching: bool,
+    ) -> AppConfig:
+        """单仓库编辑和向导切换远端共用目录、配置与恢复保护。"""
+
+        if next_config.database.path != self._config.database.path:
+            raise ValueError("后台运行期间不允许修改 database.path")
+        for item in (old_raw, new_raw):
+            raw_path = Path(str(item["workspace"])).expanduser()
+            raw_path = (
+                raw_path
+                if raw_path.is_absolute()
+                else self.path.parent / raw_path
+            )
+            if raw_path.is_symlink():
+                raise ValueError("迁移的基础目录不能是符号链接")
+        migrate_repository(
+            config_path=self.path,
+            store=self.store,
+            config=old_config,
+            old=old_repository,
+            new=new_repository,
+            content=yaml.safe_dump(
+                merged, allow_unicode=True, sort_keys=False
+            ).encode(),
+            revision=next_config.revision,
+            masked_content=yaml.safe_dump(
+                self._mask_secrets(merged),
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            source=source,
+            remote_config=next_config if switching else None,
+        )
+        self._config = next_config
+        self._mtime_ns = self.path.stat().st_mtime_ns
+        self.last_error = None
+        return next_config
 
     def delete_repository(
         self,
@@ -961,6 +984,19 @@ class ConfigManager:
             current = protect_provider_credentials(self._read_raw())
             self._assert_revision(current, request.revision)
             document, repository_id = build_setup_document(current, request, self.path)
+            # 向导不会改变项目身份，但可在更新已有仓库时切换 SSH 与 HTTPS。
+            if persist and request.existing_repository_id:
+                old_config = parse_config_data(current, self.path)
+                next_config = parse_config_data(document, self.path)
+                old = old_config.repository_map()[repository_id]
+                new = next_config.repository_map()[repository_id]
+                if old.workspace.exists() and remote_changed(old, new):
+                    previous = next(r for r in current["repositories"] if r["id"] == repository_id)
+                    following = next(r for r in document["repositories"] if r["id"] == repository_id)
+                    return self._save_migration(
+                        old_config, next_config, old, new, previous, following, document,
+                        source="ui-quick-setup", switching=True,
+                    ), repository_id
             config = (
                 self._persist_locked(document, source="ui-quick-setup")
                 if persist else parse_config_data(document, self.path)

@@ -31,7 +31,7 @@ from .codex_connection import (
     CodexConnectionTestTimeout,
     test_codex_connection,
 )
-from .config import ModelProviderConfig
+from .config import ModelProviderConfig, RepositoryConfig
 from .config_manager import ConfigManager, ConfigRevisionConflict
 from .quick_setup import SetupRequest, check_setup_connection, setup_summary
 from .codex_settings import codex_home, inspect_runtime_options
@@ -60,6 +60,7 @@ from .models import ChangeEvent
 from .preflight_manager import ManualPreflightManager
 from .providers.base import provider_class
 from .repository_initialization import RepositoryInitializationManager
+from .repository_remote import remote_changed
 from .rules import rule_matches
 from .runtime import BackgroundRuntime
 from .workspace_cleanup import CleanupSkipped
@@ -503,10 +504,42 @@ def create_app(
 
         return await asyncio.to_thread(manager.document_snapshot)
 
+    async def save_repository_config(target_id: str, migrating: bool, function, *args, **kwargs):
+        """切换远端与搬移目录共用维护窗口，请求取消后仍等写入线程完成。"""
+
+        async def persist():
+            task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+        if not migrating:
+            return await persist()
+        if active_api_writes > 1:
+            raise ValueError("还有管理操作正在处理，请稍后再迁移仓库")
+        with runtime.repository_maintenance():
+            if any(owner.has_active_operations() for owner in (
+                repository_initialization_manager, agent_workspace_warmup_manager,
+                manual_preflight_manager, diagnosis_retries,
+            )):
+                raise ValueError("工作区或本地 CI 正在运行，请等待完成后再迁移仓库")
+            result = await persist()
+            repository_initialization_manager.forget_finished(target_id)
+            agent_workspace_warmup_manager.forget_finished(target_id)
+            return result
+
     async def setup_candidate(body: SetupRequest, *, persist: bool = False):
         """统一配置版本冲突与错误脱敏，禁止校验错误回显 Token。"""
 
         try:
+            if persist and body.existing_repository_id:
+                previous = manager.config.repository_map().get(body.existing_repository_id)
+                switching = previous is not None and previous.clone_url != body.remote.strip()
+                return await save_repository_config(
+                    body.existing_repository_id, switching, manager.prepare_setup, body, persist=True,
+                )
             return await asyncio.to_thread(manager.prepare_setup, body, persist=persist)
         except ConfigRevisionConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1175,45 +1208,18 @@ def create_app(
             migrating = previous is not None and (
                 repository_id != body.repository_id.strip()
                 or previous.workspace != requested.resolve()
+                # 只归一化远端字段，避免校验报错时带出仓库环境变量。
+                or remote_changed(previous, RepositoryConfig.model_validate({
+                    "id": body.repository_id, "workspace": requested,
+                    **{key: body.repository.get(key) for key in ("provider", "project", "clone_url")},
+                }))
             )
 
-            async def save_repository_config():
-                """请求取消后仍等待写入线程结束，防止提前开放后台入口。"""
-
-                task = asyncio.create_task(
-                    asyncio.to_thread(
-                        manager.save_repository,
-                        expected_revision=body.revision,
-                        original_id=repository_id,
-                        repository_id=body.repository_id,
-                        repository=body.repository,
-                        source="ui-repository-update",
-                    )
-                )
-                try:
-                    return await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await task
-                    raise
-
-            if migrating:
-                if active_api_writes > 1:
-                    raise ValueError("还有管理操作正在处理，请稍后再迁移仓库")
-                with runtime.repository_maintenance():
-                    if (
-                        repository_initialization_manager.has_active_operations()
-                        or agent_workspace_warmup_manager.has_active_operations()
-                        or manual_preflight_manager.has_active_operations()
-                        or diagnosis_retries.has_active_operations()
-                    ):
-                        raise ValueError(
-                            "工作区或本地 CI 正在运行，请等待完成后再迁移仓库"
-                        )
-                    await save_repository_config()
-                    repository_initialization_manager.forget_finished(repository_id)
-                    agent_workspace_warmup_manager.forget_finished(repository_id)
-            else:
-                await save_repository_config()
+            await save_repository_config(
+                repository_id, migrating, manager.save_repository,
+                expected_revision=body.revision, original_id=repository_id,
+                repository_id=body.repository_id, repository=body.repository, source="ui-repository-update",
+            )
         except ConfigRevisionConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
