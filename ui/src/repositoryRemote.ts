@@ -14,6 +14,10 @@ export function remoteChange(before: Repository, after: Repository, providers: C
   const newProvider = providers[after.provider];
   const crossInstance = !oldProvider || !newProvider || oldProvider.kind !== newProvider.kind
     || String(oldProvider.base_url).replace(/\/+$/, "") !== String(newProvider.base_url).replace(/\/+$/, "");
-  return { from, to, isolate: crossInstance || projectPath(from) !== projectPath(to),
+  // 只在同一 GitHub 实例内忽略所有者和仓库名的大小写，展示仍用原始地址。
+  const sameProject = oldProvider?.kind === "github"
+    ? projectPath(from).toLowerCase() === projectPath(to).toLowerCase()
+    : projectPath(from) === projectPath(to);
+  return { from, to, isolate: crossInstance || !sameProject,
     tokenName: crossInstance ? String(newProvider?.token_env || "平台 Token") : "" };
 }

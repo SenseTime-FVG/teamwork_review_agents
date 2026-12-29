@@ -6139,7 +6139,7 @@ function RepositoriesView(props: {
       props.onNotice(creating ? `仓库 ${draftId} 已创建并热加载` : migratingRepository
         ? `仓库 ${draftId.trim()} 已迁移并热加载，旧目录不再保留`
         : switchingRemote
-        ? `仓库 ${draftId} 的远端配置已更新${switchingRemote.isolate ? "，旧项目记录已归档" : ""}`
+        ? `仓库 ${draftId} 的远端配置已更新${switchingRemote.isolate ? "，旧项目已归档" : ""}`
         : `仓库 ${draftId} 已保存并热加载`);
     } catch (reason) {
       props.onError(reason instanceof Error ? reason.message : "保存仓库失败");
@@ -6419,11 +6419,13 @@ function RepositoriesView(props: {
       </header>
       {switchingRemote && originalRepository && draftRepository && (
         <div className="repository-reference-warning" role="status">
-          <strong>{switchingRemote.isolate ? "切换项目并归档旧记录" : "同步仓库远端"}</strong>
+          <strong>{switchingRemote.isolate ? "切换项目并归档旧仓库" : "同步仓库远端"}</strong>
           <span>{originalRepository.provider} · {switchingRemote.from} → {draftRepository.provider} · {switchingRemote.to}</span>
           {switchingRemote.tokenName && <span>跨实例迁移前，请在「仓库公共环境变量」中为 {switchingRemote.tokenName} 配置新实例的凭据。</span>}
           {migratingRepository
             ? <span>请将仓库 ID 或目录迁移与远端切换分开保存。</span>
+            : switchingRemote.isolate
+            ? <span>后台空闲时校验目标权限。已有基础仓库将整体归档，包括本地分支、标签、暂存区和未提交文件。原目录改用新项目的独立克隆。</span>
             : <span>后台空闲时校验目标权限。已有仓库会更新 origin 和远端分支，保留当前分支、暂存区和本地修改。</span>}
           {switchingRemote.isolate && <span>旧 MR / PR、待处理任务、CI 日志和缓存将移至本地归档。新项目沿用当前仓库 ID 和规则，重新扫描。</span>}
         </div>

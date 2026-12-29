@@ -24,3 +24,12 @@ test("跨实例同名项目或者同实例不同项目均提示归档", () => {
   assert.equal(remoteChange(repo, { ...repo, provider: "another" }, providers)?.tokenName, "");
   assert.equal(remoteChange(repo, { ...repo, project: "group/sub/demo", clone_url: undefined }, providers)?.isolate, true);
 });
+
+test("仅同一 GitHub 实例内的路径大小写变化保留历史", () => {
+  const changed = { ...repo, project: "Team/Demo", clone_url: undefined };
+  const github = { ...providers, sh: { kind: "github", base_url: "https://sh.example/api/v3" },
+    bj: { kind: "github", base_url: "https://bj.example/api/v3" } };
+  assert.equal(remoteChange(repo, changed, github)?.isolate, false);
+  assert.equal(remoteChange(repo, { ...changed, provider: "bj" }, github)?.isolate, true);
+  assert.equal(remoteChange(repo, changed, providers)?.isolate, true);
+});
