@@ -279,6 +279,8 @@ class InvocationContext(BaseModel):
     ignore_review_remote_ci: bool = False
     # 只读差异工具绑定启动时已解析的目标提交，调用方不能通过工具参数改写。
     review_target_sha: str | None = None
+    # 只有显式指定了必要 Skill 或文档目录，才可能因其配置错误提前结束。
+    review_has_requirements: bool = False
     # 服务端绑定的 CI 运行，仅允许诊断工具读取该次日志及其提交。
     preflight_run_id: str | None = None
     # 自动摘要省略的原始行范围（从 1 开始，含两端），由服务端决定是否强制检索。

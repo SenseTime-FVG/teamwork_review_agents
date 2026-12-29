@@ -41,6 +41,12 @@ class ToolResultStore:
         # 只记脱敏正文摘要和本次运行的文件名，不缓存命令或跨运行共享文件。
         self._results: dict[str, Path | None] = {}
 
+    @property
+    def remaining_file_bytes(self) -> int:
+        """完整差异暂存和其他工具结果共用本轮文件预算。"""
+
+        return _RUN_FILE_LIMIT_BYTES - self.stored_bytes
+
     def prepare(
         self, text: str, *, inline_bytes: int, available_bytes: int, historical: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
@@ -70,7 +76,7 @@ class ToolResultStore:
                     and previous.stat().st_size == len(raw) and previous.read_bytes() == raw):
                 path = previous
             else:
-                if self.stored_bytes + len(raw) > _RUN_FILE_LIMIT_BYTES:
+                if len(raw) > self.remaining_file_bytes:
                     if inline:
                         return text, None
                     raise ToolResultError("工具结果文件超过本次运行 256MiB 存储保护预算；未丢弃后冒充完整结果，也不会自动重跑工具")
@@ -115,7 +121,11 @@ class ToolResultStore:
         if repeated:
             result["note"] = "本次工具已重新执行，完整脱敏结果与此前相同。需要复查时请补读文件。"
         # 重复结果保留较短预览；序列化转义也计入可用请求预算。
-        for preview_bytes in ((128, 0) if repeated else (1024, 256, 0)):
+        # 待审核页必须补读完整文件，不能把确认标识放在首尾预览里。
+        preview_sizes = (128, 0) if repeated else (1024, 256, 0)
+        if isinstance(data, dict) and "page_id" in data and "diff" in data:
+            preview_sizes = (0,)
+        for preview_bytes in preview_sizes:
             candidate = dict(result)
             if preview_bytes:
                 candidate["preview_head"] = raw[:preview_bytes].decode("utf-8", errors="ignore")

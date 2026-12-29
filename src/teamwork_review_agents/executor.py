@@ -1344,6 +1344,10 @@ class AgentExecutor:
                         allow_ci_wait=allow_ci_wait,
                         ignore_review_remote_ci=ignore_remote_ci,
                         review_target_sha=target_head_sha,
+                        review_has_requirements=agent.uses_general_review and any(
+                            (resolved_environment.prompt_values.get(key) or "").strip()
+                            for key in ("REVIEW_SKILLS", "REVIEW_DESIGN_DOC_DIR", "REVIEW_CHANGE_HISTORY_DIR")
+                        ),
                         event=event,
                         schedule=resolved_schedule,
                         preflight_run_id=preflight_run_id,

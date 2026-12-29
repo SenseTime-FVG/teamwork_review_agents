@@ -158,7 +158,9 @@ def repository_reader() -> dict[str, Any]:
     }
 
 
-def read_command(context: InvocationContext, args: dict[str, Any]) -> tuple[list[str], int, int]:
+def read_command(
+    context: InvocationContext, args: dict[str, Any], *, full_review: bool = False,
+) -> tuple[list[str], int, int]:
     """固定参数及字面路径，禁止外部 diff、文本转换、替换对象和自动联网取回。"""
 
     sha = context.event.current_snapshot.head_sha if context.event else context.schedule.head_sha
@@ -183,5 +185,8 @@ def read_command(context: InvocationContext, args: dict[str, Any]) -> tuple[list
             raise ValueError("query 需要 1 到 500 个字符")
         return base + ["grep", "--threads=1", "-n", "-I", "-F", "-e", query, sha, *paths], offset, limit
     if action == "diff" and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", target or ""):
-        return base + ["diff", "--no-ext-diff", "--no-textconv", "--no-color", f"{target}...{sha}", *paths], offset, limit
+        # 完整审核禁用相似度折叠，显式覆盖可能隐藏子模块变化的本地选项。
+        options = ["--no-renames", "--ignore-submodules=none", "--submodule=short"] if full_review else []
+        return base + ["diff", "--no-ext-diff", "--no-textconv", "--no-color", *options,
+                       f"{target}...{sha}", *paths], offset, limit
     raise ValueError("请指定文件路径或检查本轮是否有固定目标提交")
