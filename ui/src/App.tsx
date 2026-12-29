@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import {
   api,
   getToken,
+  initialRunLogs,
   inspectSkillDirectory,
   loadManagedSkill,
   setToken as persistToken,
@@ -10412,7 +10413,7 @@ function AgentRunDetailDrawer(props: {
       try {
         const [run, initialLogs] = await Promise.all([
           api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`),
-          api<RunLog[]>(`/api/runs/${encodeURIComponent(selectedId)}/logs?limit=2000`),
+          initialRunLogs(selectedId, controller.signal, drawer.messages?.lastId),
         ]);
         if (controller.signal.aborted) return;
         setDetail(run);
@@ -10497,6 +10498,7 @@ function AgentRunDetailDrawer(props: {
                   onFilter={setMessageFilter}
                   live={agentTimingLive(detail)}
                   initialScrollTop={drawer.logTop}
+                  initialPosition={drawer.messages}
                   active={childRunId === null}
                   running={detail.status === "running"}
                   onOpenRun={openRun}

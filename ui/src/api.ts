@@ -151,6 +151,22 @@ export async function updateManagedSkill(
   );
 }
 
+// 通常只读第一页。恢复长日志时先补齐重载前已读到的部分，避免定位时工具还没有完成记录。
+export async function initialRunLogs(runId: string, signal: AbortSignal, restoreThrough = 0) {
+  const limit = 2000;
+  const path = `/api/runs/${encodeURIComponent(runId)}/logs?limit=${limit}`;
+  const logs: RunLog[] = [];
+  let cursor = 0;
+  do {
+    const page = await api<RunLog[]>(cursor ? `${path}&after_id=${cursor}` : path, { signal });
+    if (!page.length || (cursor && page[0].id <= cursor)) break;
+    logs.push(...page);
+    if (page.length < limit) break;
+    cursor = page.at(-1)!.id;
+  } while (cursor < restoreThrough);
+  return logs;
+}
+
 export async function streamRunLogs(
   runId: string,
   afterId: number,
