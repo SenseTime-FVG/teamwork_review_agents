@@ -923,11 +923,16 @@ class CodexModelRunner:
         if context is not None and context.preflight_run_id is None:
             tools = [*tools, repository_reader()]
             if tool_executor.can_read_platform():
+                # 工具说明与实际返回字段保持一致，忽略模式不要求模型追查缺失的 CI。
+                description = "实时查询本轮 PR/MR 的源提交、目标分支真实 ref、草稿、冲突和描述。"
+                if not context.ignore_review_remote_ci:
+                    description += (
+                        "同时查询合并状态和 CI。GitHub CI 包含当前关联的测试合并和队列检查。"
+                        "none 表示未检测到检查，unknown 须补查。缺失字段和其余门禁须补查。"
+                    )
                 tools.append({
                     "type": "function", "name": "read_review_status",
-                    "description": "实时查询本轮 PR/MR 的源提交、目标分支真实 ref、合并状态、描述和 CI。"
-                                   "GitHub CI 包含当前关联的测试合并和队列检查。none 表示未检测到检查，unknown 须补查。"
-                                   "缺失字段和其余门禁须补查。",
+                    "description": description,
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
                 })
         tool_results = ToolResultStore(

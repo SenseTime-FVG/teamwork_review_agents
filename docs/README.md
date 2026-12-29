@@ -47,6 +47,7 @@
 | [`design-combined-update-dependency-failure-continuation.md`](design-combined-update-dependency-failure-continuation.md) | 组合更新中依赖失败后的文档续跑设计 | 组合更新 Runner Prompt 与两个子 Agent 的阶段契约 | 依赖失败恢复、文档续跑或部分完成语义变化 |
 | [`design-context-fork-compaction.md`](design-context-fork-compaction.md) | 原对话副本摘要与 90% 默认阈值设计 | 上下文管理、模型运行器与协议适配 | 压缩请求结构、预算或隔离语义变化 |
 | [`design-review-comment-isolation.md`](design-review-comment-isolation.md) | 通用审核的评论读取隔离设计 | 通用审核 Prompt | 描述、评论正文和平台门禁的读取边界变化 |
+| [远端 CI 审核策略](design-review-remote-ci-policy.md) · [实施](implementation-plan-review-remote-ci-policy.md) | 仓库级通用审核的远端取证范围 | 仓库配置、审核模板、运行器及审核工具 | 策略可见性、审核材料、等待工具或自动合并门禁变化 |
 
 ### 仓库扫描与事件历史
 

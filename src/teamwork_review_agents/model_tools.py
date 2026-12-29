@@ -250,7 +250,11 @@ class ModelToolExecutor:
             if arguments or not self.can_read_platform():
                 raise PermissionError("本轮不允许读取平台状态或指定其他目标")
             async with self._read_slots:
-                return await platform_facts(self.config, self.repository, self.context.event, self.environment)
+                # 不接受模型传入策略，运行中的仓库设置变更只影响下次审核。
+                return await platform_facts(
+                    self.config, self.repository, self.context.event, self.environment,
+                    ignore_remote_ci=self.context.ignore_review_remote_ci,
+                )
         if name == "execute_command":
             return await self._execute_command(arguments)
         if name == "apply_patch":

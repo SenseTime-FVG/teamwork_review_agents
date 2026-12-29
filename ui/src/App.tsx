@@ -37,7 +37,7 @@ import { repositoryVariableNames, type AgentPromptCatalog, type RepositoryEnviro
 import { SkillDocumentFields, SkillDirectoryPicker, newSkillDocument, saveSkillFile, type SkillDocumentEditorState } from "./SkillAuthoring";
 import { previewSkillId, uniqueSkillId, updateSkillReferences, type SkillIdDraft } from "./skillPolicy";
 import { dedupDimensions, dedupLabels, dedupOptions, dedupSelection, dedupSetting } from "./ruleDeduplication";
-import { inspectDependencies, preflightDefaults, renameCheck, stepDependencies, type RepositoryPreflightProps } from "./repositoryPreflight";
+import { hasGeneralReview, inspectDependencies, preflightDefaults, renameCheck, stepDependencies, type RepositoryPreflightProps } from "./repositoryPreflight";
 import { QuickSetupWizard } from "./QuickSetupWizard";
 import { agentEnvironmentDraft, isUnfilledPromptVariable, promptEnvironmentEntries, type PromptEnvironment } from "./agentPromptVariables";
 import { manualTriggerEvent, activitySourceLabel, platformActivityStatus } from "./changeRequestActivity";
@@ -5662,11 +5662,21 @@ function RepositoryDetailEditor(props: {
               onChange={(workspace) => { directoryEdited.current = true; update({ workspace }); }}
               help="修改目录并保存后，会搬移已有仓库并修复工作区引用；成功后不保留旧目录"
             />
-            <Field label="远端 CI 等待超时（分钟，可选）" type="number"
-              value={repository.remote_ci_wait_timeout_seconds == null ? "" : repository.remote_ci_wait_timeout_seconds / 60}
-              placeholder={`继承全局 ${Number(props.document.runtime.remote_ci_wait_timeout_seconds ?? 1800) / 60} 分钟`}
-              onChange={(value) => update({ remote_ci_wait_timeout_seconds: value ? Math.round(Number(value) * 60) : undefined })}
-              help="包含远端 CI 排队和执行；到期保留 PR、不自动重跑，与下方本地 CI 门禁超时独立。" />
+            {/* 只隐藏无适用规则的控件，保留已保存的策略和旧版等待超时。 */}
+            {hasGeneralReview(props.document, repository.id) && (
+              <SelectField
+                label="远端 CI 审核策略"
+                value={repository.review_remote_ci_policy ?? "check"}
+                options={[
+                  { value: "check", label: "检查远端 CI" },
+                  { value: "ignore", label: "忽略远端 CI" },
+                ]}
+                onChange={(value) => update({ review_remote_ci_policy: value === "ignore" ? "ignore" : "check" })}
+                help={repository.review_remote_ci_policy === "ignore"
+                  ? "审核全程不查询、等待或报告远端 CI。本地 CI 和平台强制合并条件仍然生效。"
+                  : "当前源提交的远端 CI 明确失败时终止审核。仅审核模式无需等待检查结束。"}
+              />
+            )}
           </div>
         </fieldset>
         <section className="repository-preflight-section">

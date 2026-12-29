@@ -21,6 +21,18 @@ from .workspace import WorkspaceError, _run_git
 _SKIP = {"dependency(auto-update)", "doc(auto-update)", "auto-update"}
 
 
+def omit_remote_ci(payload: dict[str, Any]) -> None:
+    """只清理发给审核模型的副本，保留可独立确认的非 CI 阻断原因。"""
+
+    payload.pop("pipeline_status", None)
+    # 平台汇总状态可能混有检查结果，不能将 blocked、unstable 等直接用作审核阻断证据。
+    if payload.get("merge_status") not in {
+        "conflict", "dirty", "draft", "draft_status", "not_approved", "discussions_not_resolved",
+        "requested_changes", "need_rebase", "broken_status", "locked_paths", "merge_time",
+    }:
+        payload.pop("merge_status", None)
+
+
 def eligible(event: ChangeEvent) -> bool:
     """与通用审核模板的开放状态和精确标题跳过条件保持一致。"""
 
@@ -30,10 +42,13 @@ def eligible(event: ChangeEvent) -> bool:
 
 async def platform_facts(
     config: AppConfig, repository: RepositoryConfig, event: ChangeEvent, environment: Mapping[str, str],
-    *, redactor: SecretRedactor | None = None,
+    *, redactor: SecretRedactor | None = None, ignore_remote_ci: bool | None = None,
 ) -> dict[str, Any]:
     """只查询本仓库绑定的变更请求；永远不从模型参数接收项目、编号、URL 或令牌。"""
 
+    # 通用审核预取读仓库策略，实时工具显式传入本轮冻结的值，其他 Agent 不继承该开关。
+    if ignore_remote_ci is None:
+        ignore_remote_ci = repository.review_remote_ci_policy == "ignore"
     settings = config.providers[repository.provider]
     token = environment.get(settings.token_env)
     if not token or event.repository_id != repository.id or event.provider != repository.provider:
@@ -78,18 +93,26 @@ async def platform_facts(
         # 与 CI 状态并行取真实分支引用。差异基准 base.sha 可能落后，不用于判定目标更新。
         # 为汇总留出时间，单个慢接口不能抹去其他请求已确认的失败。
         read_deadline = deadline - 0.1
-        branch, ci = await asyncio.gather(
-            asyncio.wait_for(client.get_branch_head(repository, target), read_deadline - asyncio.get_running_loop().time()),
-            github_review_ci(client, repository, number, head, detail, read_deadline) if github
-            else ci_snapshot(client, repository, number, head, detail=detail),
-            return_exceptions=True,
+        branch_query = asyncio.wait_for(
+            client.get_branch_head(repository, target), read_deadline - asyncio.get_running_loop().time(),
         )
+        if ignore_remote_ci:
+            # 不构造任何检查查询，也不返回 unknown 占位，以免引导模型另行补查。
+            omit_remote_ci(facts)
+            branch, = await asyncio.gather(branch_query, return_exceptions=True)
+        else:
+            branch, ci = await asyncio.gather(
+                branch_query,
+                github_review_ci(client, repository, number, head, detail, read_deadline) if github
+                else ci_snapshot(client, repository, number, head, detail=detail),
+                return_exceptions=True,
+            )
+            facts["ci"] = ci if isinstance(ci, dict) else {"status": "unknown"}
+            if facts["ci"]["status"] == "head_changed":
+                facts["baseline_changed"] = True
         facts["target_sha"] = branch if isinstance(branch, str) and re.fullmatch(
             r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", branch,
         ) else None
-        facts["ci"] = ci if isinstance(ci, dict) else {"status": "unknown"}
-        if facts["ci"]["status"] == "head_changed":
-            facts["baseline_changed"] = True
         return safe.data(facts)
 
 

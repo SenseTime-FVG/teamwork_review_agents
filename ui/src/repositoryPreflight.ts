@@ -1,6 +1,13 @@
 import type { ReactNode } from "react";
 import type { ConfigDocument, RepositoryPreflight, RepositoryPreflightStep } from "./types";
 
+// 与事件调度共用仓库范围语义，空范围匹配全部仓库。按模板识别，避免误选依赖审核等任务。
+export function hasGeneralReview(document: Pick<ConfigDocument, "rules" | "agents">, repositoryId: string) {
+  return document.rules.some((rule) => rule.enabled !== false
+    && (!rule.repositories?.length || rule.repositories.includes(repositoryId))
+    && rule.agents.some((id) => document.agents[id]?.prompt_file?.split(/[\\/]/).pop() === "general-review.md"));
+}
+
 // 详情页可手动运行已保存的 CI，向导只编辑草稿并展示所选规则。
 export type RepositoryPreflightProps = {
   platform: "GitHub" | "GitLab";

@@ -273,6 +273,8 @@ class InvocationContext(BaseModel):
     active_workspace: str = ""
     # 本轮服务端按角色模板与实际模式固定工具可见性；旧上下文保持原有能力。
     allow_ci_wait: bool = True
+    # 仅审核默认也不等待，但仍会查询。单独固定是否省略本轮的远端取证。
+    ignore_review_remote_ci: bool = False
     # 只读差异工具绑定启动时已解析的目标提交，调用方不能通过工具参数改写。
     review_target_sha: str | None = None
     # 服务端绑定的 CI 运行，仅允许诊断工具读取该次日志及其提交。
@@ -290,6 +292,9 @@ class InvocationContext(BaseModel):
 
         if (self.event is None) == (self.schedule is None):
             raise ValueError("调用上下文必须且只能包含事件或定时触发来源")
+        # 忽略优先于自动合并模式的等待权限，CLI、内嵌模型和 MCP 共用这一结果。
+        if self.ignore_review_remote_ci:
+            self.allow_ci_wait = False
         return self
 
 
