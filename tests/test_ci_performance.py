@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from teamwork_review_agents.ci_snapshot import CISnapshot
 from teamwork_review_agents.config import PreflightConfig, parse_config_data
 from teamwork_review_agents.environment import SecretRedactor, resolve_repository_process_environment
 from teamwork_review_agents.events import detect_events
@@ -610,6 +611,80 @@ if Path('fail').exists():
     await run("version", (3, "fork"), "miss", version="2")
     await run("lock", (3, "fork"), "miss", version="2", lock="new")
     await run("script", (3, "fork"), "miss", version="2", lock="new", extra="# 版本变更")
+
+
+@pytest.mark.parametrize("warm_scope", [None, (7, "fork")], ids=["shared", "request"])
+async def test_runtime_cache_follows_check_order(tmp_path, warm_scope):
+    """同一请求反转依赖后，应由新的首个步骤安装工具，不能恢复原顺序的产物。"""
+
+    script = """
+from pathlib import Path
+import sys
+
+# 模拟两个检查共用工具目录，只有首个检查需要安装。
+owner = Path("tools/owner")
+owner.parent.mkdir(exist_ok=True)
+if not owner.exists():
+    owner.write_text(sys.argv[1])
+"""
+
+    async def run(folder, first, second, scope=(7, "fork")):
+        """保持命令、声明顺序和输入不变，每次在新检出中验证实际产物。"""
+
+        config = configuration(
+            tmp_path, parallel_enabled=True, runtime_cache_paths=["tools"],
+            steps=[
+                {"name": "A", "command": [sys.executable, "-c", script, "A"], "depends_on": first},
+                {"name": "B", "command": [sys.executable, "-c", script, "B"], "depends_on": second},
+            ],
+        )
+        cwd = tmp_path / folder
+        cwd.mkdir()
+        (cwd / "requirements.txt").touch()
+        stats = {}
+        result = await run_ci_pipeline(
+            config, config.repositories[0], cwd=cwd, environment=build_preflight_environment(),
+            on_step_update=AsyncMock(), on_output=AsyncMock(), performance=stats, secrets=(), scope=scope,
+        )
+        assert result.status == "success"
+        return stats["runtime_cache"], (cwd / "tools/owner").read_text()
+
+    assert await run("warm", [], ["A"], warm_scope) == ("miss", "A")
+    assert await run("implicit", None, None) == ("hit", "A")
+    assert await run("reverse", ["B"], []) == ("miss", "B")
+    assert await run("repeat", ["B"], []) == ("hit", "B")
+
+
+def test_runtime_cache_keys_use_effective_schedule(tmp_path):
+    """调度配置仅影响运行环境，等价依赖和串行时未生效的并行设置不应导致失效。"""
+
+    (tmp_path / "requirements.txt").touch()
+    environment = build_preflight_environment()
+
+    def keys(*, parallel=True, limit=2, dependencies=None):
+        """同时比较公共预热键和请求隔离键。"""
+
+        command = [sys.executable, "-V"]
+        config = configuration(
+            tmp_path, parallel_enabled=parallel, max_parallel_steps=limit,
+            snapshot_enabled=True, snapshot_paths=["deps"], runtime_cache_paths=["tools"],
+            prepare_steps=[{"name": "准备", "command": command}],
+            steps=[
+                {"name": "A", "command": command},
+                {"name": "B", "command": command},
+                {"name": "C", "command": command, "depends_on": dependencies},
+            ],
+        )
+        args = (config, config.repositories[0], tmp_path, environment, {}, (7, "fork"), lambda: False)
+        return CISnapshot.plan(*args).keys, CISnapshot.plan(*args, runtime=True).keys
+
+    snapshot, runtime = keys()
+    assert keys(dependencies=["B", "A"]) == (snapshot, runtime)
+    serial = keys(parallel=False)
+    assert keys(parallel=False, limit=1, dependencies=[]) == serial
+    for prepare_keys, runtime_keys in (serial, keys(limit=1), keys(dependencies=[])):
+        assert prepare_keys == snapshot
+        assert all(old != new for old, new in zip(runtime, runtime_keys, strict=True))
 
 
 async def test_runtime_cache_coexists_with_dependency_snapshot(tmp_path):
