@@ -1,5 +1,7 @@
 # 审核 CI 仅校验当前源提交
 
+下文描述默认的检查模式。仓库选择「忽略远端 CI」时，按[远端 CI 审核策略](design-review-remote-ci-policy.md)执行。
+
 后续本地门禁职责已按 [本地门禁上下文设计](design-review-local-ci-context.md) 调整：本地失败由后台阻断，审核 Prompt 不再重复判定本地 Preflight；远端 CI 的本节源提交规则不变。
 
 仅审核模式的发布策略已按[不等待 CI 设计](design-review-publish-without-ci-wait.md)调整：完整代码审核结束后直接发布最终结论，CI 运行中如实报告；自动合并模式保留等待和平台门禁。

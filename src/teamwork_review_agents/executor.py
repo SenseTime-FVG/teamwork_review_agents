@@ -20,7 +20,7 @@ from .agent_workspace import (
 from .codex_model_runner import CodexModelRunner
 from .codex_runner import CodexRunner
 from .codex_executable import CodexRuntimeError, active_codex_executable
-from .review_materials import review_brief
+from .review_materials import omit_remote_ci, review_brief
 from .runtime_readiness import check_runtime_readiness
 from .run_control import active_run_control, cancellation_stop, inherited_stop
 from .subprocess_utils import selected_environment, WINDOWS_REQUIRED_ENVIRONMENT_NAMES
@@ -491,6 +491,10 @@ class AgentExecutor:
             template = agent.prompt_file.read_text(encoding="utf-8")
         else:
             template = agent.prompt or ""
+        # 仓库策略由服务注入，不能通过同名环境变量改变审核行为。
+        ignore_remote_ci = agent.ignores_remote_ci(repository)
+        if agent.uses_general_review:
+            prompt_values = {**prompt_values, "REVIEW_REMOTE_CI_POLICY": repository.review_remote_ci_policy}
         try:
             role_prompt = render_prompt(template, prompt_values).strip()
         except PromptRenderError as exc:
@@ -523,6 +527,8 @@ class AgentExecutor:
                     target_head_sha,
                 ),
             }
+            if ignore_remote_ci:
+                omit_remote_ci(context["mr"])
         elif task is None and schedule is not None:
             context = {
                 "schedule": _schedule_payload(schedule, repository, provider),
@@ -560,9 +566,11 @@ class AgentExecutor:
                 "该工具只接收完整评论正文，评论目标和源版本代次由 Teamwork "
                 "根据本次可信运行上下文确定。\n\n"
             )
+        # 忽略模式不注入等待或补查说明，常规运行仍使用原有超时约定。
+        wait_instructions = "" if ignore_remote_ci else f"# 运行时等待与超时边界\n\n{CI_RUNTIME_INSTRUCTIONS}\n\n"
         return (
             f"{role_prompt}\n\n"
-            f"# 运行时等待与超时边界\n\n{CI_RUNTIME_INSTRUCTIONS}\n\n"
+            f"{wait_instructions}"
             "# 测试环境与证据边界\n\n"
             "测试前使用仓库声明的依赖环境与测试入口，不向宿主 Python 安装依赖。"
             "缺依赖导致的导入或收集中断应报告环境未就绪、相关测试未执行，"
@@ -1169,6 +1177,7 @@ class AgentExecutor:
                         timeout_seconds=self.config.runtime.git_timeout_seconds,
                     )
                 # 使用已解析且实际进入 Prompt 的变量，仓库覆盖和暴露开关均与审核模式一致。
+                ignore_remote_ci = agent.ignores_remote_ci(repository)
                 allow_ci_wait = prompt_allows_ci_wait(
                     agent.prompt_file.read_text(encoding="utf-8") if agent.prompt_file else agent.prompt or "",
                     resolved_environment.prompt_values,
@@ -1198,7 +1207,7 @@ class AgentExecutor:
                 brief_task = None
                 brief = ""
                 general_review = (preflight_run_id is None and task is None and event and target_head_sha
-                                  and agent.prompt_file and agent.prompt_file.name == "general-review.md")
+                                  and agent.uses_general_review)
                 if (general_review
                         and agent.network_access and not agent.network_domains
                         and resolved_environment.process_values.get(provider.token_env)
@@ -1333,6 +1342,7 @@ class AgentExecutor:
                         inherit_workspace=inherit_workspace,
                         active_workspace=str(active_workspace),
                         allow_ci_wait=allow_ci_wait,
+                        ignore_review_remote_ci=ignore_remote_ci,
                         review_target_sha=target_head_sha,
                         event=event,
                         schedule=resolved_schedule,

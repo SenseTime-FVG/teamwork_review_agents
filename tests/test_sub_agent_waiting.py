@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -364,6 +365,36 @@ async def test_full_executor_preserves_local_gate_in_prompt_and_context(
     assert prompt == captured["prompt"]
     payload = prompt.split("# 本次运行上下文\n\n```json\n", 1)[1].split("\n```", 1)[0]
     assert json.loads(payload)["local_preflight"] == gate.model_dump(exclude_none=True)
+
+
+@pytest.mark.parametrize("policy,reviewer,expected", [
+    ("ignore", True, False), ("check", True, True), ("ignore", False, True),
+])
+async def test_executor_review_policy_and_auto_merge(executor_harness, monkeypatch, policy, reviewer, expected):
+    """忽略模式即使开启自动合并也不提供等待工具，普通任务仍可等待。"""
+
+    executor, _, execute = executor_harness
+    agent = executor.config.agents["code-reviewer"]
+    executor.config.repositories[0].review_remote_ci_policy = policy
+    agent.environment["REVIEW_AUTO_MERGE"] = EnvironmentVariable(value="true", expose_to_prompt=True)
+    if reviewer:
+        agent.prompt = None
+        agent.prompt_file = Path(__file__).resolve().parents[1] / "prompts/general-review.md"
+
+    async def run(self, **kwargs):
+        """保留真实执行器签发的上下文，避免调用远程模型。"""
+
+        context = kwargs["context"]
+        assert context.ignore_review_remote_ci is (reviewer and policy == "ignore")
+        assert context.allow_ci_wait is expected
+        assert ("wait_for_ci" in kwargs["prompt"]) is expected
+        return AgentResult(
+            run_id=kwargs["run_id"], root_run_id=kwargs["root_run_id"],
+            agent_name=kwargs["agent_name"], status="completed",
+        )
+
+    monkeypatch.setattr(CodexModelRunner, "run", run)
+    assert (await execute()).status == "completed"
 
 
 @pytest.mark.parametrize("global_value,agent_value,repository_value,expose,expected", [

@@ -70,6 +70,8 @@ export type Repository = {
   clone_url?: string;
   enabled?: boolean;
   remote_ci_wait_timeout_seconds?: number | null;
+  // 旧仓库未配置时仍检查远端 CI。
+  review_remote_ci_policy?: "check" | "ignore";
   allowed_skills?: SkillPolicy;
   agent_skills?: AgentSkillPolicies;
   environment?: EnvironmentMap;

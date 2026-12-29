@@ -299,6 +299,9 @@ web:
 #     workspace: ./workspaces/example-github
 #     # false 时不扫描，也不会处理该仓库的待处理事件。
 #     enabled: true
+#     # 通用审核默认 check，当前源提交的远端 CI 明确失败时终止审核。
+#     # ignore 全程不查询、等待或报告远端 CI。本地 CI 及平台强制合并门禁仍然生效。
+#     review_remote_ci_policy: check
 #     # 仓库和 Agent 全局策略默认取交集。all 允许全部，非空列表仅允许所选 ID。
 #     # 省略、null 或 [] 均表示禁止所有。以下示例只为通用审核 Agent 开放一个 Skill。
 #     allowed_skills: null

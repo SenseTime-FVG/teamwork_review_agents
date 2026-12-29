@@ -647,6 +647,8 @@ class RepositoryConfig(BaseModel):
     clone_url: str | None = None
     enabled: bool = True
     remote_ci_wait_timeout_seconds: PositiveInt | None = None
+    # 只控制通用审核的远端取证，独立于本地门禁及其他任务的等待超时。
+    review_remote_ci_policy: Literal["check", "ignore"] = "check"
     allowed_skills: SkillPolicy = None
     # 只有显式添加的 Agent 才使用独立策略，删除键后恢复交集。
     agent_skills: dict[str, SkillPolicy] = Field(default_factory=dict)
@@ -698,6 +700,17 @@ class RepositoryConfig(BaseModel):
 
 class AgentConfig(BaseModel):
     """一个可由模型 Provider 执行的 Agent 配置。"""
+
+    @property
+    def uses_general_review(self) -> bool:
+        """与仓库详情页按同一模板识别，允许重命名审核 Agent。"""
+
+        return self.prompt_file is not None and self.prompt_file.name == "general-review.md"
+
+    def ignores_remote_ci(self, repository: RepositoryConfig) -> bool:
+        """同一仓库的依赖更新、诊断和其他自定义任务沿用自身的工具权限。"""
+
+        return self.uses_general_review and repository.review_remote_ci_policy == "ignore"
 
     prompt_file: Path | None = None
     builtin_kind: Literal["ci_failure_diagnosis"] | None = None
