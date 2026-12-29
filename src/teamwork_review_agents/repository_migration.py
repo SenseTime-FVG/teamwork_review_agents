@@ -20,6 +20,7 @@ from .models import stable_hash
 from .preflight_cache import repository_cache_root
 from .repository_archive import archive_repository
 from .repository_remote import checked_remote, project_identity, restore_remote, snapshot_remote, sync_remote
+from .repository_sync import RepositorySync
 from .state import StateStore
 from .workspace_snapshot import SNAPSHOT_DIRECTORY_NAME
 
@@ -658,6 +659,7 @@ def migrate_repository(
     masked_content: str,
     source: str,
     remote_config: AppConfig | None = None,
+    sync: RepositorySync | None = None,
 ) -> None:
     """在单个数据库事务与持久恢复日志保护下迁移仓库。"""
 
@@ -674,6 +676,9 @@ def migrate_repository(
             raise ValueError("基础仓库与其他仓库目录重叠，不能切换远端")
         if project_identity(config, old) != project_identity(remote_config, new):
             archive = data / "repository-archives" / f"{stable_hash(old.id)[:16]}-{uuid.uuid4().hex}"
+    online = bool(remote_config and remote and (old.enabled or new.enabled or old.workspace.exists()))
+    if sync:
+        sync.plan(online=online, checked_out=old.workspace.exists(), archive=archive is not None)
     moves = plan_repository_moves(config, old, new, config_path, archive=archive)
     # 读取工作树登记和 Git 引用之前先确认该仓库空闲，最终发布前还会在事务内复核。
     with store.connect() as connection:
@@ -755,9 +760,11 @@ def migrate_repository(
     try:
         # 先持久化恢复信息，Git 网络访问期间不占用数据库写事务。
         # 未启用且还没有工作区的仓库允许离线编辑，跨项目时仍归档已有记录。
-        if remote_config and remote and (old.enabled or new.enabled or old.workspace.exists()):
+        if online and remote_config and remote:
             sync_remote(remote_config, new, remote, before, prepare_write=persist_journal,
-                        prepare_clone=prepare_clone if archive else None)
+                        prepare_clone=prepare_clone if archive else None, sync=sync)
+        if sync:
+            sync.enter("archive" if archive else "publish")
         # 跨盘的大目录复制不得挡住其他仓库写日志、续租或提交运行终态。
         for move in journal["moves"]:
             if not move["exists"] or not move["copy"]:
@@ -816,6 +823,8 @@ def migrate_repository(
                     base64.b64decode(edit["after"]),
                     edit["mode"],
                 )
+            if sync and archive:
+                sync.enter("publish")
             if replacement:
                 staging = Path(replacement["staging"])
                 _check_directory(staging, replacement["identity"])
@@ -842,6 +851,8 @@ def migrate_repository(
         if _journal_path(config_path).exists():
             # 提交阶段发生异常时，以持久标记为准，避免将已经提交的数据配上旧目录。
             if not committed:
+                if sync:
+                    sync.recovering()
                 with store.connect() as connection:
                     committed = (
                         connection.execute(

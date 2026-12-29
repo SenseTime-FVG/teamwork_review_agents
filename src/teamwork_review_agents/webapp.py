@@ -61,6 +61,7 @@ from .preflight_manager import ManualPreflightManager
 from .providers.base import provider_class
 from .repository_initialization import RepositoryInitializationManager
 from .repository_remote import remote_changed
+from .repository_sync import RepositorySync
 from .rules import rule_matches
 from .runtime import BackgroundRuntime
 from .workspace_cleanup import CleanupSkipped
@@ -251,6 +252,8 @@ class RepositoryConfigRequest(BaseModel):
     revision: str
     repository_id: str
     repository: dict[str, Any]
+    # 标识仅用于关联本次提交与进度，绝不写入 YAML。
+    sync_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class RepositoryDeleteRequest(BaseModel):
@@ -347,6 +350,8 @@ def create_app(
     runtime = BackgroundRuntime(manager)
     login_manager = CodexLoginManager()
     repository_initialization_manager = RepositoryInitializationManager(manager)
+    latest_sync: RepositorySync | None = None
+    sync_task: asyncio.Task[None] | None = None
     manual_preflight_manager = ManualPreflightManager(manager)
     diagnosis_retries = DiagnosisRetryManager()
     agent_workspace_warmup_manager = AgentWorkspaceWarmupManager(manager)
@@ -361,6 +366,9 @@ def create_app(
         try:
             yield
         finally:
+            # 刷新页面后可能只剩服务持有同步任务，关闭运行时前先等维护窗口结束。
+            if sync_task is not None:
+                await asyncio.gather(sync_task, return_exceptions=True)
             await diagnosis_retries.close()
             if not start_scheduler:
                 await runtime.curl_runtime.close()
@@ -1213,6 +1221,19 @@ def create_app(
         runtime.notify_config_changed()
         return await item_config_response()
 
+    @app.get("/api/repository-sync")
+    async def repository_sync_status(
+        response: Response, repository_id: str, operation_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """同步时配置文件被锁定，独立查询进度，旧客户端也可按仓库查最近一次。"""
+
+        response.headers["Cache-Control"] = "no-store"
+        if latest_sync is None or repository_id != latest_sync.repository_id:
+            return None
+        if operation_id is not None and operation_id != latest_sync.operation_id:
+            return None
+        return latest_sync.snapshot()
+
     @app.put("/api/config/repositories/{repository_id:path}")
     async def update_repository(
         repository_id: str,
@@ -1220,6 +1241,7 @@ def create_app(
     ) -> dict[str, Any]:
         """更新展示名称，或在维护窗口内迁移仓库 ID 和目录。"""
 
+        nonlocal latest_sync, sync_task
         await ensure_repository_idle(repository_id)
         try:
             previous = manager.config.repository_map().get(repository_id)
@@ -1229,26 +1251,62 @@ def create_app(
                 if requested.is_absolute()
                 else manager.path.parent / requested
             )
-            migrating = previous is not None and (
-                repository_id != body.repository_id.strip()
-                or previous.workspace != requested.resolve()
-                # 只归一化远端字段，避免校验报错时带出仓库环境变量。
-                or remote_changed(previous, RepositoryConfig.model_validate({
+            relocating = previous is not None and (
+                repository_id != body.repository_id.strip() or previous.workspace != requested.resolve()
+            )
+            # 只归一化远端字段，避免校验报错时带出仓库环境变量。
+            switching = previous is not None and not relocating and remote_changed(
+                previous, RepositoryConfig.model_validate({
                     "id": body.repository_id, "workspace": requested,
                     **{key: body.repository.get(key) for key in ("provider", "project", "clone_url")},
-                }))
+                }),
             )
+            sync = RepositorySync(repository_id, body.sync_id or uuid.uuid4().hex) if switching else None
 
-            await save_repository_config(
-                repository_id, migrating, manager.save_repository,
-                expected_revision=body.revision, original_id=repository_id,
-                repository_id=body.repository_id, repository=body.repository, source="ui-repository-update",
-            )
+            async def save() -> None:
+                """维护窗口退出并完成热加载后才发布终态，浏览器刷新不改变操作结果。"""
+
+                try:
+                    await save_repository_config(
+                        repository_id, relocating or switching, manager.save_repository,
+                        expected_revision=body.revision, original_id=repository_id, sync=sync,
+                        repository_id=body.repository_id, repository=body.repository, source="ui-repository-update",
+                    )
+                    runtime.notify_config_changed()
+                except BaseException as exc:
+                    if sync:
+                        sync.fail(exc, pending_recovery=runtime.repository_migrating)
+                    raise
+                if sync:
+                    sync.finish()
+
+            if sync:
+                # 两个请求可能同时通过中间件。登记前复核，不能用冲突请求覆盖正在运行的进度。
+                if sync_task and not sync_task.done():
+                    raise HTTPException(status_code=409, detail="已有仓库正在同步，请稍后重试")
+
+                def release(task: asyncio.Task[None]) -> None:
+                    """断连后由后台消费异常并释放草稿，查询只保留脱敏结果。"""
+
+                    nonlocal sync_task
+                    if sync_task is task:
+                        sync_task = None
+                    if not task.cancelled():
+                        task.exception()
+
+                latest_sync = sync
+                sync_task = asyncio.create_task(save())
+                sync_task.add_done_callback(release)
+                # 请求取消不再等待未受保护的任务，避免连续取消信号打断配置重载。
+                await asyncio.shield(sync_task)
+            else:
+                await save()
+        except HTTPException:
+            raise
         except ConfigRevisionConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        runtime.notify_config_changed()
         return await item_config_response()
 
     @app.delete("/api/config/repositories/{repository_id:path}")

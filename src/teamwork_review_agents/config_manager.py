@@ -31,6 +31,7 @@ from .repository_migration import (
     recover_repository_migration,
 )
 from .repository_remote import project_identity, remote_changed
+from .repository_sync import RepositorySync
 
 
 class ConfigRevisionConflict(ValueError):
@@ -765,6 +766,7 @@ class ConfigManager:
         repository: dict[str, Any],
         original_id: str | None = None,
         source: str = "ui-repository",
+        sync: RepositorySync | None = None,
     ) -> AppConfig:
         """基于最新配置原子创建或更新一个仓库。"""
 
@@ -880,14 +882,14 @@ class ConfigManager:
                         )
                     return self._save_migration(
                         old_config, next_config, old_repository, new_repository, repositories[target_index],
-                        next_repository, merged, source=source, switching=switching,
+                        next_repository, merged, source=source, switching=switching, sync=sync,
                     )
             return self._persist_locked(merged, source=source)
 
     def _save_migration(
         self, old_config: AppConfig, next_config: AppConfig, old_repository: RepositoryConfig,
         new_repository: RepositoryConfig, old_raw: dict[str, Any], new_raw: dict[str, Any],
-        merged: dict[str, Any], *, source: str, switching: bool,
+        merged: dict[str, Any], *, source: str, switching: bool, sync: RepositorySync | None = None,
     ) -> AppConfig:
         """单仓库编辑和向导切换远端共用目录、配置与恢复保护。"""
 
@@ -919,6 +921,7 @@ class ConfigManager:
             ),
             source=source,
             remote_config=next_config if switching else None,
+            sync=sync,
         )
         self._config = next_config
         self._mtime_ns = self.path.stat().st_mtime_ns
