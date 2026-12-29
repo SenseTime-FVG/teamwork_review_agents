@@ -18,6 +18,7 @@ import pytest
 from teamwork_review_agents.config import EnvironmentVariable, PreflightConfig
 from teamwork_review_agents.ci_diagnosis import diagnose_ci_failure
 from teamwork_review_agents.events import detect_events
+from teamwork_review_agents.github_artifact_scope import upgrade_artifact_scopes
 from teamwork_review_agents.github_ci_logs import ARTIFACT_LAYOUT, _escaped_log_parts, _reports
 from teamwork_review_agents.managed_comments import (
     GITHUB_COMMENT_BODY_BYTES, ManagedCommentService, comment_body_byte_limit,
@@ -1048,10 +1049,13 @@ async def test_github_delete_artifact_is_scoped_to_pr(github_logs, status):
     url = case.web_url + "/artifacts/32"
     async with provider:
         for bad in (url.replace("owner", "other"), url.replace("/7/", "/8/"), url + "?q=1",
+                    url.replace("/pull/", "/PULL/"), url.replace("/demo/", "/other/"),
                     url.replace("github.com", "example.org"), url.replace("32", "test")):
             with pytest.raises(ProviderError):
                 await provider.delete_ci_artifact(case.repository, 7, url=bad)
         assert not requests
+        # 已登记的链接沿用旧拼写，删除请求按当前仓库路径发送。
+        url = url.replace("owner/demo", "Owner/DEMO")
         if status == 403:
             with pytest.raises(ProviderError, match="403"):
                 await provider.delete_ci_artifact(case.repository, 7, url=url)
@@ -1315,6 +1319,61 @@ async def test_superseded_unconfirmed_artifact_cleanup(github_logs, monkeypatch,
     assert name not in case.artifacts and len(case.artifacts) == (1 if next_status == "success" else 2)
     case.remote.delete_own_ci_artifact.assert_awaited_once_with(case.repository, 7, name=name)
     assert not case.store.obsolete_preflight_artifacts(case.store.get_preflight_run("next"), ARTIFACT_LAYOUT)
+
+
+@pytest.mark.parametrize("mode", ["migration", "retry", "cleanup", "other-instance", "other-pr", "other-project"])
+async def test_legacy_artifact_after_project_case_change(github_logs, mode):
+    """兼容换址前的旧指纹；跨实例、跨项目及跨 PR 均不得查删。"""
+
+    case = github_logs
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    executor = PreflightExecutor(case.config, case.store)
+    original = "Owner/DeMo"
+    case.repository.project = original
+    await executor._publish_terminal_result(case.repository, case.result)
+    case.remote.put_ci_artifact.side_effect = TimeoutError("分卷响应丢失")
+    await worker.drain()
+    run_id = case.result.run_id
+    name = case.remote.put_ci_artifact.await_args.kwargs["name"]
+    head = case.result.head_sha
+    base = case.remote.config.base_url
+    canonical = stable_hash(base.rstrip("/"), original.lower(), 7, name, head)
+    old_base = "https://other.example/api/v3" if mode == "other-instance" else base
+    old_project = "Other/DeMo" if mode == "other-project" else original
+    legacy = stable_hash(old_base, old_project, 8 if mode == "other-pr" else 7, name, head)
+    with case.store.connect() as db:
+        assert db.execute("SELECT upload_scope FROM preflight_log_artifacts").fetchone()[0] == canonical
+        revision = db.execute("SELECT config_revision FROM preflight_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+        db.execute("UPDATE preflight_log_artifacts SET upload_scope=? WHERE run_id=?", (legacy, run_id))
+        if mode == "migration":
+            # 切换前有确切的旧项目名，即使没有历史配置也能升级。
+            upgrade_artifact_scopes(db, case.repository.id, base, original)
+            assert db.execute("SELECT upload_scope FROM preflight_log_artifacts").fetchone()[0] == canonical
+    if mode != "migration":
+        case.store.save_config_version(revision, json.dumps({
+            "providers": {"github-main": {"kind": "github", "base_url": old_base}},
+            "repositories": [{"id": case.repository.id, "provider": "github-main",
+                              "project": f"git@github.com:{old_project}.git", "workspace": "demo"}],
+        }), "test")
+    case.repository.project = "OWNER/Demo"
+    if mode == "retry":
+        case.remote.put_ci_artifact.side_effect = case.put
+        case.store.update_preflight_log_delivery(run_id, 1, status="queued", attempts=1)
+        await worker.drain()
+        assert case.store.get_preflight_log_upload(run_id)["status"] == "completed"
+        with case.store.connect() as db:
+            assert db.execute("SELECT upload_scope FROM preflight_log_artifacts").fetchone()[0] == canonical
+        return
+    await _publish_next_ci(case, "passed", "success")
+    case.remote.verify_ci_artifact.return_value = True
+    if mode.startswith("other-"):
+        with pytest.raises(ProviderError, match="目标不匹配"):
+            await executor.deliver_log_attachment("passed", 1)
+        case.remote.verify_ci_artifact.assert_not_awaited()
+        case.remote.delete_own_ci_artifact.assert_not_awaited()
+        return
+    assert await executor.deliver_log_attachment("passed", 1) == "completed"
+    case.remote.delete_own_ci_artifact.assert_awaited_once_with(case.repository, 7, name=name)
 
 
 async def test_unconfirmed_artifact_preserves_original_upload_scope(github_logs):

@@ -12,6 +12,7 @@ from typing import BinaryIO, Iterator
 
 from .config import AppConfig, RepositoryConfig
 from .environment import SecretRedactor, resolve_provider_token, resolve_repository_process_environment
+from .github_artifact_scope import artifact_name, artifact_scope, legacy_target
 from .locks import ResourceLease
 from .models import stable_hash
 from .preflight_log_uploads import export_ci_log
@@ -175,10 +176,15 @@ def _artifact_lease(store: StateStore, repository: RepositoryConfig, run: dict) 
     )
 
 
-def _artifact_scope(remote: BaseProvider, repository: RepositoryConfig, number: int, name: str, head: str) -> str:
-    """绑定上传时的平台、项目、PR、卷名和源版本，防止配置迁移后清理其他仓库。"""
+def _legacy_targets(store: StateStore, repository: RepositoryConfig, base_url: str,
+                    revision: str) -> set[tuple[str, str]]:
+    """只认可当前目标原文及能从本次 CI 的配置版本核实的旧写法。"""
 
-    return stable_hash(remote.config.base_url, repository.project, number, name, head)
+    targets = {(base_url, repository.project)}
+    version = store.get_config_version(revision)
+    if version and (old := legacy_target(version["content"], repository, base_url)):
+        targets.add(old)
+    return targets
 
 
 async def clean_github_log_history(
@@ -207,6 +213,7 @@ async def clean_github_log_history(
                 remote_comment_id=record["remote_comment_id"],
             )
         artifacts = await asyncio.to_thread(store.obsolete_preflight_artifacts, run, ARTIFACT_LAYOUT)
+        historical: dict[str, set[tuple[str, str]]] = {}
         for artifact in artifacts:
             if lease.lost or not await asyncio.to_thread(_is_current, store, repository, run):
                 return "obsolete"
@@ -214,11 +221,18 @@ async def clean_github_log_history(
                 await remote.delete_ci_artifact(repository, run["number"], url=artifact["url"])
             else:
                 # 只恢复有本地意图的精确卷名。旧任务不能为补查编号而重新上传。
-                tag = stable_hash(artifact["run_id"], artifact["ci_attempt"])[:12]
-                name = f"CI 第{artifact['part']}卷 - {tag}"
+                name = artifact_name(artifact["run_id"], artifact["ci_attempt"], artifact["part"])
                 head = artifact["head_sha"]
-                if artifact["upload_scope"] != _artifact_scope(remote, repository, run["number"], name, head):
-                    raise ProviderError("GitHub CI 分卷上传目标不匹配，保留原登记")
+                base_url = remote.config.base_url
+                if artifact["upload_scope"] != artifact_scope(base_url, repository.project, run["number"], name, head):
+                    revision = artifact["config_revision"]
+                    if revision not in historical:
+                        historical[revision] = await asyncio.to_thread(
+                            _legacy_targets, store, repository, base_url, revision,
+                        )
+                    if not any(artifact["upload_scope"] == stable_hash(base, path, run["number"], name, head)
+                               for base, path in historical[revision]):
+                        raise ProviderError("GitHub CI 分卷上传目标不匹配，保留原登记")
                 exists = await remote.verify_ci_artifact(
                     repository, run["number"], name=name, head_sha=head, digest=artifact["digest"],
                 )
@@ -248,6 +262,11 @@ async def ensure_github_log_report(
         if record and record["status"] == "completed" and github_log_details(record):
             return record["url"]
         tries = (record["attempts"] if record else 0) + 1
+        base_url = remote.config.base_url
+        # 首次上传不用读取历史配置，重试仅核验一次旧写法。
+        legacy = await asyncio.to_thread(
+            _legacy_targets, store, repository, base_url, run["config_revision"],
+        ) if record else set()
         token = resolve_provider_token(config, config.providers[repository.provider], repository)
         environment = resolve_repository_process_environment(config, repository, run_id)
         redactor = SecretRedactor((*environment.secret_values, token))
@@ -274,7 +293,7 @@ async def ensure_github_log_report(
                     while report := await asyncio.to_thread(next, reports, None):
                         body, body_digest = report
                         part = len(urls) + 1
-                        name = f"CI 第{part}卷 - {run_tag}"
+                        name = artifact_name(run_id, attempt, part)
                         # 同名且内容相同才能跳过上传，避免跨版本续传混用新旧卷名。
                         digest = stable_hash(name, body_digest)
                         if part in saved and saved[part][0] == digest:
@@ -285,7 +304,9 @@ async def ensure_github_log_report(
                             return None
                         await asyncio.to_thread(
                             store.reserve_preflight_log_artifact, run_id, attempt, part, digest,
-                            _artifact_scope(remote, repository, run["number"], name, run["head_sha"]),
+                            artifact_scope(base_url, repository.project, run["number"], name, run["head_sha"]),
+                            legacy_scopes=tuple(stable_hash(base, path, run["number"], name, run["head_sha"])
+                                                for base, path in legacy),
                         )
                         url = await remote.put_ci_artifact(
                             repository, run["number"], name=name,

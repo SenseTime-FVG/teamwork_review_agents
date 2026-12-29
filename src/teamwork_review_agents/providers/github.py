@@ -20,6 +20,7 @@ from ..models import (
     CommitStatusTarget,
     stable_hash,
 )
+from ..project_access import project_path_key
 from .base import BaseProvider, ProviderCommentTooLong, ProviderError, parse_datetime
 
 logger = logging.getLogger(__name__)
@@ -167,21 +168,20 @@ class GitHubProvider(BaseProvider):
                 return False
             page += 1
 
-    def _ci_artifact_prefix(self, repository: RepositoryConfig, number: int) -> str:
-        """上传和删除使用相同的网页地址规则，不能跨平台、项目或 PR 操作。"""
+    def _ci_artifact_origin(self) -> str:
+        """上传和删除使用同一网页站点，禁止跨实例操作。"""
 
         api = urlsplit(self.config.base_url)
         if api.scheme not in {"http", "https"} or not api.hostname or api.username is not None:
             raise ProviderError("GitHub API 地址不能用于构造报告链接")
-        origin = "https://github.com" if api.netloc == "api.github.com" else f"{api.scheme}://{api.netloc}"
-        return f"{origin}/{quote(repository.project, safe='/')}/pull/{number}/artifacts/"
+        return "https://github.com" if api.netloc == "api.github.com" else f"{api.scheme}://{api.netloc}"
 
     async def put_ci_artifact(
         self, repository: RepositoryConfig, number: int, *, name: str, body: str, head_sha: str,
     ) -> str:
         """每卷使用固定名称，响应丢失后再次 PUT 仍更新同一份报告。"""
 
-        prefix = self._ci_artifact_prefix(repository, number)
+        prefix = f"{self._ci_artifact_origin()}/{quote(repository.project, safe='/')}/pull/{number}/artifacts/"
         path = f"repos/{repository.project}/pulls/{number}/artifacts/{quote(name, safe='')}"
         try:
             response = await self.client.put(
@@ -207,12 +207,14 @@ class GitHubProvider(BaseProvider):
     ) -> None:
         """只接受上传时生成的本 PR 数字编号，已手动删除的卷视为清理成功。"""
 
-        prefix = self._ci_artifact_prefix(repository, number)
-        match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)", url)
-        if not match:
+        # 只折叠项目路径的大小写，实例、PR 路径及数字卷号仍须逐项精确匹配。
+        origin = self._ci_artifact_origin()
+        project = quote(repository.project, safe="/")
+        match = re.fullmatch(re.escape(origin) + rf"/([^/]+/[^/]+)/pull/{number}/artifacts/([1-9][0-9]*)", url)
+        if not match or not match[1].isascii() or project_path_key("github", match[1]) != project_path_key("github", project):
             raise ProviderError("GitHub CI 报告链接与当前 PR 不匹配，已跳过删除")
         await self.delete_resource(
-            f"repos/{repository.project}/pulls/{number}/artifacts/{match[1]}",
+            f"repos/{repository.project}/pulls/{number}/artifacts/{match[2]}",
             missing_ok=True, headers={"X-GitHub-Api-Version": "2026-03-10"},
         )
 

@@ -2437,6 +2437,7 @@ class StateStore:
 
     def reserve_preflight_log_artifact(
         self, run_id: str, ci_attempt: int, part: int, digest: str, scope: str,
+        *, legacy_scopes: tuple[str, ...] = (),
     ) -> None:
         """先提交上传意图。已确认的链接保留至重传成功，未确认的卷禁止换目标重传。"""
 
@@ -2445,9 +2446,11 @@ class StateStore:
                 """INSERT INTO preflight_log_artifacts (run_id, ci_attempt, part, digest, url, upload_scope)
                    VALUES (?, ?, ?, ?, '', ?)
                    ON CONFLICT(run_id, ci_attempt, part) DO UPDATE SET
-                       digest=CASE WHEN url='' THEN excluded.digest ELSE digest END
-                   WHERE upload_scope='' OR upload_scope=excluded.upload_scope""",
-                (run_id, ci_attempt, part, digest, scope),
+                       digest=CASE WHEN url='' THEN excluded.digest ELSE digest END,
+                       upload_scope=excluded.upload_scope
+                   WHERE (upload_scope='' AND url!='') OR upload_scope=excluded.upload_scope
+                      OR upload_scope IN (SELECT value FROM json_each(?))""",
+                (run_id, ci_attempt, part, digest, scope, json.dumps(legacy_scopes)),
             )
             if not cursor.rowcount:
                 raise ValueError("CI 分卷上传目标已改变，保留原登记")
@@ -2494,7 +2497,7 @@ class StateStore:
                     WHERE run_id=:keep AND ci_attempt=:attempt
                       AND (artifact_count IS NULL OR part<=artifact_count)
                 )
-                SELECT a.*, r.head_sha, (a.run_id IS :keep AND a.ci_attempt=:attempt) AS same_attempt
+                SELECT a.*, r.head_sha, r.config_revision, (a.run_id IS :keep AND a.ci_attempt=:attempt) AS same_attempt
                 FROM preflight_runs AS r
                 JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
                 JOIN preflight_log_artifacts AS a ON a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
