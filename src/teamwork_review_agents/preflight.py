@@ -1974,6 +1974,8 @@ class PreflightExecutor:
                     self.config.runtime.repository_initialization_timeout_seconds
                 ),
                 progress_callback=record_git_progress,
+                # 扫描可能落后于推送。强制重跑的首次检出及基础设施重试都要核对实时引用。
+                require_current_head=bool(rerun_of),
                 **({"cancel_check": superseded.is_set} if watch_head else {}),
             )
             git_credentials = GitCredentialContext(

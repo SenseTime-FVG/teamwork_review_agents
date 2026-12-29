@@ -1,5 +1,6 @@
 """从复用事件强制重跑 CI，保留历史并验证后续复用。"""
 
+import subprocess
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from teamwork_review_agents import workspace
 from teamwork_review_agents.events import create_manual_replay_event, detect_events
 from teamwork_review_agents.models import AgentResult, PreflightResult
 from teamwork_review_agents.orchestrator import CycleSummary, Orchestrator
@@ -72,7 +74,7 @@ def rerun_case(request, tmp_path, configured_app_factory, snapshot_factory, monk
     with TestClient(app) as client:
         yield SimpleNamespace(
             config=config, store=store, client=client, counter=counter, snapshot=snapshot,
-            url=f"/api/events/{manual.id}/preflight/rerun", manual=manual, event=event,
+            url=f"/api/events/{manual.id}/preflight/rerun", manual=manual, event=event, remote=remote,
         )
 
 
@@ -125,6 +127,53 @@ def test_force_preflight_rejects_stale_and_unrelated_requests(rerun_case):
         response = case.client.post(case.url, json={"run_id": "old"})
         assert response.status_code == 409 and "源提交" in response.text
     assert not case.store.pending_events()
+
+
+@pytest.mark.parametrize("rerun_case", ["github-main", "gitlab-main"], indirect=True)
+@pytest.mark.parametrize(("head", "expected"), [
+    pytest.param("b" * 40, "superseded", id="advanced"),
+    pytest.param(None, "error", id="fetch-failed"),
+    pytest.param("invalid", "error", id="invalid-ref"),
+])
+async def test_force_preflight_checks_fetched_head_before_publishing(rerun_case, monkeypatch, head, expected):
+    """扫描器仍记录旧 SHA，检出时发现新提交或无法确认引用都不能执行旧版。"""
+
+    case = rerun_case
+    response = case.client.post(case.url, json={"run_id": "old"})
+    assert response.status_code == 202
+    repository = case.config.repositories[0]
+    provider = case.config.providers[repository.provider]
+    # 是否在运行中监视新提交，不影响强制重跑在检出时的校验。
+    repository.preflight.cancel_superseded = provider.kind == "github"
+    source, _ = workspace.change_request_ref(provider, case.snapshot.number)
+    commands = []
+
+    def git(args, **kwargs):
+        """本地对象始终可用，只有本次平台引用抓取和读取结果会变化。"""
+
+        commands.append(args[2:])
+        failed = head is None and args[2] == "fetch" and source in args[-1]
+        output = head if args[2] == "rev-parse" else ""
+        return subprocess.CompletedProcess(args, int(failed), stdout=output or "", stderr="")
+
+    monkeypatch.setattr(workspace, "ensure_repository_workspace", lambda *a, **kw: repository.workspace)
+    monkeypatch.setattr(workspace, "_run_git", git)
+    monkeypatch.setattr("teamwork_review_agents.preflight.temporary_change_request_worktree",
+                        workspace.temporary_change_request_worktree)
+    runner = Orchestrator(case.config, recover_interrupted=False)
+    runner._run_agent = AsyncMock()
+    await runner.process_events(CycleSummary())
+    detail = case.store.get_event_detail(response.json()["event_id"])
+    ci = detail["preflight"]
+    assert ci["status"] == expected
+    assert ("已被后续提交取代" if expected == "superseded" else "无法确认") in ci["error"]
+    assert any(cmd[0] == "fetch" and source in cmd[-1] for cmd in commands)
+    assert not any(cmd[0] in {"cat-file", "update-ref", "worktree"} for cmd in commands)
+    assert not case.counter.exists() and case.store.get_preflight_run("old")["output"] == "旧日志"
+    assert not case.store.get_preflight_log_delivery(ci["run_id"])
+    runner._run_agent.assert_not_awaited()
+    case.remote.set_commit_status.assert_not_awaited()
+    case.remote.create_change_request_comment.assert_not_awaited()
 
 
 async def test_force_preflight_rechecks_queued_target(rerun_case):
