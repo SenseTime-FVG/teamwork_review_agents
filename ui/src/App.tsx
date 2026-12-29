@@ -26,6 +26,8 @@ import { DEFAULT_WORKSPACE_CLEANUP, cleanupResultLabel, cleanupReleasedBytes, wo
 import type { WorkspaceCleanupSchedule, WorkspaceCleanupStatus } from "./workspaceCleanup";
 import { DetailNavigation, DetailTopbar, useDetailNavigation, useListPosition } from "./DetailTopbar";
 import { remoteChange } from "./repositoryRemote";
+import { beginSync, forgetSync, pendingSync, RepositorySyncPanel, syncFailure } from "./RepositorySync";
+import type { SyncTicket } from "./RepositorySync";
 import { useOperationError } from "./useOperationError";
 import { UpdateGuard, useBrowserUpdates, useUpdateGuard } from "./browserUpdates";
 import { followsLogEnd, useDrawerPosition, usePageLocation, useRestorePosition } from "./browserNavigation";
@@ -5885,6 +5887,8 @@ function RepositoriesView(props: {
   const [draftDocument, setDraftDocument] = useState<ConfigDocument | null>(null);
   const [draftId, setDraftId] = useState("");
   const [saving, setSaving] = useState(false);
+  const [syncTicket, setSyncTicket] = useState<SyncTicket | null>(null);
+  const [syncDetached, setSyncDetached] = useState(false);
   const [startingPreflight, setStartingPreflight] = useState(false);
   const [checkingManualPreflight, setCheckingManualPreflight] = useState(false);
   const [activeManualPreflightRunId, setActiveManualPreflightRunId] = useState<string | null>(null);
@@ -6117,8 +6121,39 @@ function RepositoriesView(props: {
     clearDraft();
   }
 
+  // 保存响应和断线后读取到的最新配置走同一套页面更新逻辑。
+  function showSavedRepository(result: { revision: string; document: ConfigDocument }) {
+    const normalized = normalizeDocument(result.document);
+    props.onSaved(normalized, result.revision);
+    setDetailId(draftId.trim());
+    clearDraft();
+    props.onNotice(creating ? `仓库 ${draftId} 已创建并热加载` : migratingRepository
+      ? `仓库 ${draftId.trim()} 已迁移并热加载，旧目录不再保留`
+      : switchingRemote
+      ? `仓库 ${draftId} 的远端配置已更新${switchingRemote.isolate ? "，旧项目已归档" : ""}`
+      : `仓库 ${draftId} 已保存并热加载`);
+  }
+
+  async function finishDetachedSync(failure: string | null) {
+    if (!syncTicket) return;
+    forgetSync(syncTicket);
+    try {
+      if (failure) props.onError(failure);
+      else showSavedRepository(await api("/api/config", { cache: "no-store" }));
+    } catch {
+      props.onError("远端同步已完成，但重新读取配置失败，请刷新页面");
+    } finally {
+      setSyncDetached(false);
+      setSyncTicket(null);
+      setSaving(false);
+    }
+  }
+
   async function saveRepository() {
     if (!editing || !draftRepository || !draftId.trim()) return;
+    const ticket = switchingRemote && detailId ? beginSync(detailId) : null;
+    let detached = false;
+    setSyncTicket(ticket);
     setSaving(true);
     props.onError("");
     try {
@@ -6131,23 +6166,30 @@ function RepositoriesView(props: {
           revision: props.revision,
           repository_id: draftId,
           repository: draftRepository,
+          sync_id: ticket?.operationId,
         }),
       });
-      const normalized = normalizeDocument(result.document);
-      props.onSaved(normalized, result.revision);
-      setDetailId(draftId.trim());
-      clearDraft();
+      if (ticket) forgetSync(ticket);
+      showSavedRepository(result);
       // 配置已保存即可反馈成功，状态列表随后独立更新，慢轮询不能继续锁住保存按钮。
       void refreshWorkspaceItems();
-      props.onNotice(creating ? `仓库 ${draftId} 已创建并热加载` : migratingRepository
-        ? `仓库 ${draftId.trim()} 已迁移并热加载，旧目录不再保留`
-        : switchingRemote
-        ? `仓库 ${draftId} 的远端配置已更新${switchingRemote.isolate ? "，旧项目已归档" : ""}`
-        : `仓库 ${draftId} 已保存并热加载`);
     } catch (reason) {
-      props.onError(reason instanceof Error ? reason.message : "保存仓库失败");
+      const message = reason instanceof Error ? reason.message : "保存仓库失败";
+      if (ticket && reason instanceof DOMException && reason.name === "NetworkError") {
+        // 写入可能仍在进行，转交只读轮询接收结果，不重复提交或提前解锁表单。
+        detached = true;
+        setSyncDetached(true);
+      } else if (ticket) {
+        forgetSync(ticket);
+        props.onError(await syncFailure(ticket, message));
+      } else {
+        props.onError(message);
+      }
     } finally {
-      setSaving(false);
+      if (!detached) {
+        setSyncTicket(null);
+        setSaving(false);
+      }
     }
   }
 
@@ -6405,7 +6447,7 @@ function RepositoriesView(props: {
           <div>
             <span className="eyebrow">REPOSITORY</span>
             <h2>{activeRepository ? repositoryLabel(activeRepository) : activeId}</h2>
-            <p>配置版本 {shortRevision(props.revision)} · {creating ? "尚未保存的新仓库" : editing ? "当前修改仅保存在页面草稿" : "当前已保存配置"}</p>
+            <p>配置版本 {shortRevision(props.revision)} · {syncTicket ? "正在同步远端，刷新后可继续查看进度" : creating ? "尚未保存的新仓库" : editing ? "当前修改仅保存在页面草稿" : "当前已保存配置"}</p>
           </div>
         </div>
         {!editing && (
@@ -6433,6 +6475,7 @@ function RepositoriesView(props: {
           {switchingRemote.isolate && <span>旧 MR / PR、待处理任务、CI 日志和缓存将移至本地归档。新项目沿用当前仓库 ID 和规则，重新扫描。</span>}
         </div>
       )}
+      {syncTicket && <RepositorySyncPanel ticket={syncTicket} onResolved={syncDetached ? finishDetachedSync : undefined} />}
       {migratingRepository && !switchingRemote && originalRepository && draftRepository && (
         <div className="repository-reference-warning" role="status">
           <strong>保存时迁移仓库</strong>
@@ -10843,6 +10886,7 @@ function RunsView(props: {
 }
 
 export default function App() {
+  const [resumingSync, setResumingSync] = useState(pendingSync);
   const [tab, setTab] = usePageLocation<Tab>("tab", preflightRunIdFromHash(window.location.hash) ? "runs" : "overview");
   const [linkedPreflightId, setLinkedPreflightId] = useState(() => preflightRunIdFromHash(window.location.hash));
   useEffect(() => {
@@ -11075,7 +11119,11 @@ export default function App() {
     }
   }, [refreshOperationalData]);
 
-  useEffect(() => { void load(); }, [load]);
+  // 维护窗口内配置接口暂不可用。刷新先接回进度，结束后再读取最终配置。
+  useEffect(() => {
+    if (!resumingSync) void load();
+    else if (!preflightRunIdFromHash(window.location.hash)) setTab("repositories");
+  }, [load, resumingSync, setTab]);
   useEffect(() => {
     executionFilterRef.current = executionFilter;
     void refreshOperationalData().catch(() => undefined);
@@ -11720,7 +11768,16 @@ export default function App() {
           {loadError && <div role="alert" className="alert error"><span>{loadError}</span><button aria-label="关闭加载错误" onClick={() => setLoadError("")}>×</button></div>}
           {error && <div role="alert" className="alert error"><span>{error}</span><button aria-label="关闭操作错误" onClick={() => setError("")}>×</button></div>}
           {notice && <div className="alert success">{notice}</div>}
-          {loading && <div className="loading-screen"><span className="spinner" />正在连接后台服务…</div>}
+          {resumingSync && <RepositorySyncPanel ticket={resumingSync} onResolved={(failure) => {
+            forgetSync(resumingSync);
+            setResumingSync(null);
+            if (failure) setError(`${resumingSync.repositoryId} · ${failure}`);
+            else {
+              setNotice(`仓库 ${resumingSync.repositoryId} 的远端同步已完成`);
+              window.setTimeout(() => setNotice(""), 3500);
+            }
+          }} />}
+          {loading && !resumingSync && <div className="loading-screen"><span className="spinner" />正在连接后台服务…</div>}
           {!loading && document && (
             <DetailNavigation.Provider value={detail.slots}>
               {(tab === "overview" || (tab === "repositories" && !detail.backButton)) && (

@@ -297,6 +297,10 @@ def test_failed_remote_save_reports_upstream_status(case):
         response = client.put("/api/config/repositories/first", json={
             "revision": case.manager.config.revision, "repository_id": "first", "repository": repo,
         })
+        progress = client.get("/api/repository-sync?repository_id=first").json()
+        assert progress["stage"] == "api" and progress["status"] == "failed"
+        assert progress["error"] == response.json()["detail"]
+        assert "target-provider-token" not in json.dumps(progress)
     assert response.status_code == 422
     assert "GitLab HTTP 403" in response.json()["detail"] and "Token 权限" in response.json()["detail"]
     assert "target-provider-token" not in response.text
@@ -304,6 +308,71 @@ def test_failed_remote_save_reports_upstream_status(case):
     assert git(case.base, "remote", "get-url", "origin") == OLD
     assert case.manager.store.load_event(case.event_id)
     assert_local_files(case)
+
+
+def test_sync_progress_during_fetch(case, monkeypatch):
+    """验证真实抓取中的独立查询、心跳、鉴权与失败回滚，进度不包含 Git 原文。"""
+
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from teamwork_review_agents.workspace import GitProgressEvent
+
+    ready, resume = Event(), Event()
+    original = remote._run_git
+
+    def pause_fetch(args, **kwargs):
+        """在写入恢复日志之后模拟抓取中断。"""
+
+        if "fetch" not in args:
+            return original(args, **kwargs)
+        now = time.time()
+        fields = dict(command_id="test", operation="fetch", command="secret-command", elapsed_seconds=1,
+                      timeout_seconds=60, started_at=now - 1, last_progress_at=now)
+        kwargs["progress_callback"](GitProgressEvent(**fields, state="progress", progress={
+            "stage": "Receiving objects", "label": "接收对象", "current": 68, "total": 100, "percent": 68,
+            "received_bytes": 123, "bytes_per_second": 12, "raw": "secret-output",
+        }))
+        ready.set()
+        assert resume.wait(5)
+        kwargs["progress_callback"](GitProgressEvent(**fields, state="timed_out"))
+        raise ValueError("模拟抓取超时")
+
+    monkeypatch.setattr(remote, "_run_git", pause_fetch)
+    monkeypatch.setenv("TEST_SYNC_ADMIN", "test-admin")
+    raw = yaml.safe_load(case.manager.path.read_text())
+    raw.setdefault("web", {})["admin_token_env"] = "TEST_SYNC_ADMIN"
+    case.manager.path.write_text(yaml.safe_dump(raw, allow_unicode=True))
+    manager = ConfigManager(case.manager.path)
+    repo = {**manager.document()["repositories"][0], "project": "https://sh.example/team/boxrunner.git"}
+    app = create_app(manager.path, start_scheduler=False)
+    endpoint = "/api/repository-sync?repository_id=first"
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        assert client.get(endpoint).status_code == 401
+        client.headers["X-Admin-Token"] = "test-admin"
+        assert client.get(endpoint).json() is None
+        request = pool.submit(client.put, "/api/config/repositories/first", json={
+            "revision": manager.config.revision, "repository_id": "first", "repository": repo, "sync_id": "a" * 32,
+        })
+        try:
+            assert ready.wait(5)
+            response = client.get(endpoint + "&operation_id=" + "a" * 32)
+            info = response.json()
+            assert response.headers["Cache-Control"] == "no-store" and "secret-" not in response.text
+            assert info["stage"] == "fetch" and info["status"] == "running"
+            assert [step["key"] for step in info["steps"]] == ["check", "api", "remote", "fetch", "publish"]
+            assert info["progress"]["percent"] == 68 and info["progress"]["bytes_per_second"] == 12
+            assert client.get(endpoint).json()["last_progress_at"] == info["last_progress_at"]
+            assert client.get(endpoint + "&operation_id=" + "c" * 32).json() is None
+            assert client.get("/api/repository-sync?repository_id=second").json() is None
+        finally:
+            resume.set()
+        assert request.result().status_code == 422
+        final = client.get(endpoint).json()
+        assert final["status"] == "failed" and not final["recovering"] and "60 秒" in final["error"]
+        assert git(case.base, "remote", "get-url", "origin") == OLD
+        assert_local_files(case)
 
 
 def test_remote_api_requires_maintenance(case):
@@ -427,7 +496,8 @@ def test_same_instance_different_project_and_plain_path(case):
     assert_local_files(case, archive / "workspace")
 
 
-async def test_cross_instance_while_other_review_runs(case, monkeypatch, snapshot_factory):
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_cross_instance_while_other_review_runs(case, monkeypatch, snapshot_factory, disconnect):
     """还原其他仓库审核期间切换实例，验证旧任务和租约保持有效且能自然结束。"""
 
     import asyncio
@@ -484,6 +554,11 @@ async def test_cross_instance_while_other_review_runs(case, monkeypatch, snapsho
             request = asyncio.create_task(client.put("/api/config/repositories/first", json=body))
             assert await asyncio.to_thread(validating.wait, 3)
             assert runtime.activity.blocked == {"first"}
+            endpoint = "/api/repository-sync?repository_id=first"
+            info = (await client.get(endpoint)).json()
+            assert (await client.get("/api/config")).status_code == 409
+            assert info["stage"] == "api" and info["status"] == "running"
+            assert [step["key"] for step in info["steps"]] == ["check", "api", "remote", "clone", "archive", "publish"]
             assert (await client.get("/api/status")).status_code == 200
             assert (await client.get("/api/runs")).status_code == 200
             # 只允许其他仓库启动新任务，替身避免真的执行测试命令。
@@ -493,9 +568,23 @@ async def test_cross_instance_while_other_review_runs(case, monkeypatch, snapsho
             monkeypatch.setattr(app.state.manual_preflight_manager, "start", start)
             assert (await client.post("/api/repositories/first/preflight/start")).status_code == 409
             assert (await client.post("/api/repositories/second/preflight/start")).json()["accepted"]
+            if disconnect:
+                # 刷新页面可能取消原请求，新的只读请求仍需看见最终结果。
+                request.cancel()
+                await asyncio.sleep(0)
             proceed.set()
-            response = await request
-            assert response.status_code == 200, response.text
+            if disconnect:
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                response = await request
+                assert response.status_code == 200, response.text
+            final = (await client.get(endpoint)).json()
+            while final["status"] == "running":
+                await asyncio.sleep(0.05)
+                final = (await client.get(endpoint)).json()
+            assert final["operation_id"] == info["operation_id"]
+            assert final["status"] == "completed" and final["stage"] == "publish" and final["progress"] is None
             assert git(case.base, "remote", "get-url", "origin") == NEW
             assert not dispatch.done()
             assert store.get_run("review-595")["status"] == "running"

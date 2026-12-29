@@ -370,6 +370,28 @@ code, .mono { font-family: "SFMono-Regular", Consolas, monospace; }
 .repository-reference-warning { display: flex; align-items: flex-start; gap: 14px; padding: 12px 14px; border: 1px solid #6a4a2f; border-radius: 9px; background: #271b12; }
 .repository-reference-warning strong { flex: 0 0 auto; color: #f2b97d; font-size: 10px; }
 .repository-reference-warning span { color: #b68f69; font-size: 10px; line-height: 1.5; }
+/* 远端同步按实际步骤显示状态，进度条仅对应 Git 当前报告的子阶段。 */
+.repository-sync { scroll-margin: 110px 0 180px; padding: 16px 18px; border: 1px solid #304c70; border-radius: 10px; background: #0e1826; font-size: 12px; line-height: 1.6; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.repository-sync header, .repository-sync header strong, .repository-sync ol, .repository-sync li, .repository-sync-transfer, .repository-sync-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.repository-sync header { justify-content: space-between; }
+.repository-sync header strong { color: var(--bright); font-size: 14px; }
+.repository-sync header span, .repository-sync footer { color: #a3b5cc; }
+.repository-sync .spinner { border-top-color: var(--blue); flex-shrink: 0; }
+.repository-sync ol { margin: 12px 0; padding: 0; gap: 10px 22px; list-style: none; color: #92a3b9; font-size: 11px; }
+.repository-sync li b { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid currentColor; border-radius: 50%; font-size: 10px; }
+.repository-sync li.done { color: var(--accent); }
+.repository-sync li[aria-current] { color: #94bfff; font-weight: 600; }
+.repository-sync[data-status="failed"] li[aria-current] { color: var(--red); }
+.repository-sync-transfer { gap: 8px 16px; margin-bottom: 10px; padding: 10px 12px; background: var(--bg); border-radius: 7px; }
+.repository-sync-transfer strong { color: #94bfff; }
+.repository-sync-transfer progress { width: 100%; height: 6px; border: 0; border-radius: 4px; overflow: hidden; background: var(--line); accent-color: var(--blue); }
+.repository-sync-transfer progress::-webkit-progress-bar { background: var(--line); }
+.repository-sync-transfer progress::-webkit-progress-value { background: var(--blue); border-radius: 4px; }
+.repository-sync-retry { margin-top: 8px; color: var(--orange); }
+@media (max-width: 620px) {
+  .repository-sync { padding: 12px; }
+  .repository-sync ol { display: grid; gap: 6px; }
+}
 .agent-detail-page { display: flex; flex-direction: column; gap: 14px; }
 .agent-detail-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 20px; padding: 18px 22px; border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(145deg, #0e1722, #0a111a); }
 /* 复用原顶部栏，长名称只占剩余宽度，返回、状态和保存按钮始终可见。 */

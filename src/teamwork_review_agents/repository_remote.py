@@ -16,6 +16,7 @@ from .git_auth import git_credential_context
 from .process_control import hidden_process_options
 from .project_access import project_read_error, project_request
 from .quick_setup import validate_repository_address
+from .repository_sync import ProjectCheckError, RepositorySync
 from .workspace import _run_git, repository_clone_url
 
 
@@ -63,7 +64,7 @@ def _verify_api(config: AppConfig, repo: RepositoryConfig, token: str) -> None:
 
     provider = config.providers[repo.provider]
     if not token:
-        raise ValueError("未解析到目标平台 Token，请检查新连接的仓库凭据")
+        raise ProjectCheckError("未解析到目标平台 Token，请检查新连接的仓库凭据")
     url, headers = project_request(provider, repo.project, token)
     try:
         response = httpx.get(url, headers=headers,
@@ -73,7 +74,7 @@ def _verify_api(config: AppConfig, repo: RepositoryConfig, token: str) -> None:
     else:
         error = project_read_error(provider, response)
     if error:
-        raise ValueError(error)
+        raise ProjectCheckError(error)
 
 
 def _refs(workspace: Path) -> dict[str, str]:
@@ -157,13 +158,14 @@ def restore_remote(before: dict[str, Any], write_file: Callable[[Path, bytes, in
         _run_git([*git, "symbolic-ref", head, before["head"]])
 
 
-def _clone_project(config: AppConfig, url: str, branch: str, staging: Path) -> None:
+def _clone_project(config: AppConfig, url: str, branch: str, staging: Path, sync: RepositorySync | None = None) -> None:
     """只从目标远端克隆，不复制旧库的配置、硬链接或共享对象引用。"""
 
     _run_git(
         ["clone", "--origin", "origin", "--no-local", "--no-recurse-submodules", "--", url, str(staging)],
         timeout_seconds=config.runtime.repository_initialization_timeout_seconds,
         operation="克隆新项目基础仓库",
+        progress_callback=sync.git if sync else None,
     )
     git = ["-C", str(staging)]
     alternates = staging / ".git" / "objects" / "info" / "alternates"
@@ -179,24 +181,31 @@ def _clone_project(config: AppConfig, url: str, branch: str, staging: Path) -> N
 
 def sync_remote(config: AppConfig, repo: RepositoryConfig, url: str,
                 before: dict[str, Any] | None, *, prepare_write: Callable[[], None],
-                prepare_clone: Callable[[], Path] | None = None) -> None:
+                prepare_clone: Callable[[], Path] | None = None, sync: RepositorySync | None = None) -> None:
     """跨项目时只在独立目录准备新库，同项目才修改现有配置和远端跟踪分支。"""
 
     provider = config.providers[repo.provider]
     token = resolve_provider_token(config, provider, repo)
+    if sync:
+        sync.enter("api")
     _verify_api(config, repo, token)
+    if sync:
+        sync.enter("remote")
     with git_credential_context(token, provider_kind=provider.kind) as credentials:
         credentials.environment["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8"
         git = ["-C", str(repo.workspace)] if before and not prepare_clone else []
-        lookup = _run_git([*git, "ls-remote", "--symref", "--", url, "HEAD"], timeout_seconds=20)
+        lookup = _run_git([*git, "ls-remote", "--symref", "--", url, "HEAD"], timeout_seconds=20,
+                          progress_callback=sync.git if sync else None)
         if not before:
             return
         branch = next((line.split("\t")[0].removeprefix("ref: refs/heads/")
                        for line in lookup.stdout.splitlines() if line.startswith("ref: refs/heads/")), None)
         if not branch:
             raise ValueError("远端没有可用的默认分支，保留原有仓库")
+        if sync:
+            sync.enter("clone" if prepare_clone else "fetch")
         if prepare_clone:
-            _clone_project(config, url, branch, prepare_clone())
+            _clone_project(config, url, branch, prepare_clone(), sync)
             return
         # 网络验证期间外部工具可能更新了本地仓库。未改动之前不创建恢复日志。
         if snapshot_remote(repo.workspace) != before:
@@ -205,7 +214,8 @@ def sync_remote(config: AppConfig, repo: RepositoryConfig, url: str,
         # 只获取远端分支，不写 FETCH_HEAD、不递归拉取子模块，也不隐式覆盖本地标签。
         _run_git([*git, "fetch", "--atomic", "--prune", "--no-tags", "--no-write-fetch-head",
                   "--no-recurse-submodules", "--no-auto-maintenance", "--refmap=", "--", url,
-                  "+refs/heads/*:refs/remotes/origin/*"], timeout_seconds=config.runtime.git_timeout_seconds)
+                  "+refs/heads/*:refs/remotes/origin/*"], timeout_seconds=config.runtime.git_timeout_seconds,
+                 progress_callback=sync.git if sync else None)
         _run_git([*git, "rev-parse", "--verify", "--end-of-options", f"refs/remotes/origin/{branch}^{{commit}}"])
         _run_git([*git, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{branch}"])
         _run_git([*git, "config", "--local", "--replace-all", "remote.origin.url", url])
