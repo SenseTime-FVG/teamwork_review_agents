@@ -104,7 +104,7 @@ def plan_repository_moves(
     cache = repository_cache_root(config, old)
     next_cache = repository_cache_root(config, new)
     candidates = [
-        (old.workspace, new.workspace),
+        (old.workspace, archive / "workspace" if archive else new.workspace),
         (worktrees, archive / "worktrees" if archive else data / "worktrees" / stable_hash(new.id)[:16]),
         (cache, archive / "cache" if archive else next_cache),
     ]
@@ -441,14 +441,56 @@ def _metadata_edits(
     ]
 
 
+def _check_directory(path: Path, identity: list[int]) -> None:
+    """改名或移除前确认目录仍属于本次迁移，拒绝跟随替换后的链接。"""
+
+    if path.is_symlink() or not path.is_dir() or _directory_identity(path) != identity:
+        raise ValueError(f"仓库目录身份已变化，停止自动迁移：{path}")
+
+
+def _recover_replacement(replacement: dict[str, Any], committed: bool) -> None:
+    """先撤回已发布的新库，再由通用搬迁恢复旧库，跨盘时先找回同盘原件。"""
+
+    workspace = Path(replacement["workspace"])
+    staging = Path(replacement["staging"])
+    identity = replacement["identity"]
+    if committed:
+        _check_directory(workspace, identity)
+        return
+    if workspace.is_symlink():
+        raise ValueError("仓库目录已被链接替换，停止自动恢复")
+    if workspace.exists() and _directory_identity(workspace) == identity:
+        if staging.exists() or staging.is_symlink():
+            raise ValueError("新仓库暂存路径已被占用，停止自动恢复")
+        os.rename(workspace, staging)
+    if replacement.get("retired"):
+        retired = Path(replacement["retired"])
+        if retired.exists() or retired.is_symlink():
+            _check_directory(retired, replacement["original_identity"])
+            if workspace.exists():
+                raise ValueError("原仓库路径已被占用，停止自动恢复")
+            os.rename(retired, workspace)
+    if staging.exists() or staging.is_symlink():
+        _check_directory(staging, identity)
+        remove_tree(staging)
+
+
 def _finish_journal(
     config_path: Path, journal: dict[str, Any], *, committed: bool
 ) -> None:
     """根据数据库提交标记完成清理或恢复；重复执行也能安全完成。"""
 
+    replacement = journal.get("replacement")
+    if replacement:
+        _recover_replacement(replacement, committed)
+        if not replacement.get("prepared"):
+            # 克隆或再次校验期间未修改原仓库、配置和工作区，不回写可能已变化的旧文件。
+            _journal_path(config_path).unlink(missing_ok=True)
+            return
     if committed:
         for move in journal["moves"]:
-            source = Path(move["source"])
+            # 跨盘复制的旧基础库已经让出原路径，提交后只能清理移开的旧目录。
+            source = Path(move.get("retired", move["source"]))
             if move["copy"] and source.exists():
                 if (
                     source.is_symlink()
@@ -498,7 +540,7 @@ def _finish_journal(
                 Path(edit["old_path"]), base64.b64decode(edit["before"]), edit["mode"]
             )
         # 远端抓取可能持续较久。仅恢复本次已发布的配置，保留并发的手工编辑。
-        if (not journal.get("remote") or not config_path.exists()
+        if (not (journal.get("remote") or replacement) or not config_path.exists()
                 or hashlib.sha256(config_path.read_bytes()).hexdigest() == journal["config_after_digest"]):
             _atomic_write(
                 config_path,
@@ -578,13 +620,12 @@ def migrate_repository(
         if project_identity(config, old) != project_identity(remote_config, new):
             archive = data / "repository-archives" / f"{stable_hash(old.id)[:16]}-{uuid.uuid4().hex}"
     moves = plan_repository_moves(config, old, new, config_path, archive=archive)
-    edits = _metadata_edits(
-        old,
-        moves,
-        config.database.path.parent.resolve(),
-        repository_cache_root(config, old),
-        _archived_worktrees(store, data),
-    )
+    def metadata_edits() -> list[dict[str, Any]]:
+        """读取本次搬迁会改写的 Git 登记和工作区标记，供网络操作之后再次比对。"""
+
+        return _metadata_edits(old, moves, data, repository_cache_root(config, old), _archived_worktrees(store, data))
+
+    edits = metadata_edits()
     journal: dict[str, Any] = {
         "database": str(config.database.path),
         "marker": f"repository-migration:{uuid.uuid4().hex}",
@@ -597,8 +638,10 @@ def migrate_repository(
     }
     if archive:
         journal["archive"] = str(archive)
-    if remote_config and old.workspace.exists():
-        journal["remote"] = snapshot_remote(old.workspace)
+    before = snapshot_remote(old.workspace) if remote_config and old.workspace.exists() else None
+    if before and not archive:
+        # 只有原地修改远端的操作才需要恢复 Git 配置，跨项目按目录整体恢复。
+        journal["remote"] = before
     for origin, target in moves:
         parent = target.parent
         missing = []
@@ -631,17 +674,45 @@ def migrate_repository(
             raise ValueError("同步期间配置已被修改，请重新加载后再保存")
         _atomic_write(_journal_path(config_path), json.dumps(journal, ensure_ascii=False).encode())
 
+    def prepare_clone() -> Path:
+        """把新库放在原目录同盘，克隆开始前登记目录身份供中断恢复。"""
+
+        move = next(item for item in journal["moves"] if Path(item["source"]) == old.workspace)
+        staging = Path(tempfile.mkdtemp(dir=old.workspace.parent, prefix=f".{old.workspace.name}.new-"))
+        replacement = journal["replacement"] = {
+            "workspace": str(old.workspace), "original_identity": move["source_identity"],
+            "staging": str(staging), "identity": _directory_identity(staging),
+        }
+        if move["copy"]:
+            # 原件保留到数据库提交成功，避免跨盘回滚依赖再复制整库。
+            move["retired"] = replacement["retired"] = str(staging.with_name(staging.name + ".old"))
+        try:
+            persist_journal()
+        except BaseException:
+            staging.rmdir()
+            raise
+        return staging
+
     try:
         # 先持久化恢复信息，Git 网络访问期间不占用数据库写事务。
         # 未启用且还没有工作区的仓库允许离线编辑，跨项目时仍归档已有记录。
         if remote_config and remote and (old.enabled or new.enabled or old.workspace.exists()):
             with store.connect() as connection:
                 _assert_idle(connection, old.id, new.id)
-            sync_remote(remote_config, new, remote, journal.get("remote"),
-                        isolate=archive is not None, prepare_write=persist_journal)
+            sync_remote(remote_config, new, remote, before, prepare_write=persist_journal,
+                        prepare_clone=prepare_clone if archive else None)
+        replacement = journal.get("replacement")
+        if replacement:
+            _check_directory(old.workspace, replacement["original_identity"])
+            if snapshot_remote(old.workspace) != before or metadata_edits() != edits:
+                raise ValueError("克隆期间原仓库远端、引用或工作区登记发生变化，请重新保存")
+        elif archive and (old.workspace.exists() or old.workspace.is_symlink()):
+            raise ValueError("校验期间基础仓库目录已出现，请重新保存")
         with store.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             _assert_idle(connection, old.id, new.id)
+            if replacement:
+                replacement["prepared"] = True
             persist_journal()
             if archive:
                 archive.mkdir(mode=0o700, parents=True)
@@ -650,6 +721,7 @@ def migrate_repository(
                 if not move["exists"]:
                     continue
                 origin, target = Path(move["source"]), Path(move["target"])
+                _check_directory(origin, move["source_identity"])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
                     raise ValueError(f"目标目录已存在，不能覆盖：{target}")
@@ -666,6 +738,11 @@ def migrate_repository(
                     if target.exists():
                         raise ValueError(f"目标目录已存在，不能覆盖：{target}")
                     os.rename(staging, target)
+                    if move.get("retired"):
+                        retired = Path(move["retired"])
+                        if retired.exists() or retired.is_symlink():
+                            raise ValueError("原仓库暂存路径已被占用，已停止迁移")
+                        os.rename(origin, retired)
                 else:
                     os.rename(origin, target)
             for edit in edits:
@@ -674,6 +751,12 @@ def migrate_repository(
                     base64.b64decode(edit["after"]),
                     edit["mode"],
                 )
+            if replacement:
+                staging = Path(replacement["staging"])
+                _check_directory(staging, replacement["identity"])
+                if old.workspace.exists() or old.workspace.is_symlink():
+                    raise ValueError("基础仓库路径已被占用，无法发布新仓库")
+                os.rename(staging, old.workspace)
             if not remote_config or (not archive and moves):
                 migrate_repository_state(connection, old, new, moves)
             _atomic_write(config_path, content, journal["config_mode"])

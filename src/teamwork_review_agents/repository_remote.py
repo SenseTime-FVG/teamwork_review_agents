@@ -1,4 +1,4 @@
-"""同步基础仓库的远端配置和受管引用，保留用户当前检出和暂存区。"""
+"""同项目同步受管引用，跨项目从已校验的远端准备全新的基础仓库。"""
 
 from __future__ import annotations
 
@@ -25,11 +25,17 @@ def remote_changed(old: RepositoryConfig, new: RepositoryConfig) -> bool:
     return (old.provider, old.project, old.clone_url) != (new.provider, new.project, new.clone_url)
 
 
+def _project_path(kind: str, project: str) -> str:
+    """GitHub 所有者和仓库名不区分大小写，其他平台沿用完整路径。"""
+
+    return project.lower() if kind == "github" else project
+
+
 def project_identity(config: AppConfig, repo: RepositoryConfig) -> tuple[str, str, str]:
     """协议与凭证变更不影响同一平台项目的业务历史。"""
 
     provider = config.providers[repo.provider]
-    return provider.kind, provider.base_url.rstrip("/"), repo.project
+    return provider.kind, provider.base_url.rstrip("/"), _project_path(provider.kind, repo.project)
 
 
 def checked_remote(config: AppConfig, repo: RepositoryConfig, old: RepositoryConfig) -> str:
@@ -39,7 +45,8 @@ def checked_remote(config: AppConfig, repo: RepositoryConfig, old: RepositoryCon
     url = repository_clone_url(provider, repo)
     validate_repository_address(provider.base_url, url)
     path = RepositoryConfig(id=repo.id, provider=repo.provider, project=url, workspace=repo.workspace).project
-    if path != repo.project or any(ch in path for ch in ("?", "#", "\\")):
+    if (_project_path(provider.kind, path) != _project_path(provider.kind, repo.project)
+            or any(ch in path for ch in ("?", "#", "\\"))):
         raise ValueError("克隆地址与平台项目路径不一致，请在仓库详情重新填写远端地址")
     if provider.kind == "github" and len(path.split("/")) != 2:
         raise ValueError("GitHub 项目路径必须是 owner/repository")
@@ -155,16 +162,37 @@ def restore_remote(before: dict[str, Any], write_file: Callable[[Path, bytes, in
         _run_git([*git, "symbolic-ref", head, before["head"]])
 
 
+def _clone_project(config: AppConfig, url: str, branch: str, staging: Path) -> None:
+    """只从目标远端克隆，不复制旧库的配置、硬链接或共享对象引用。"""
+
+    _run_git(
+        ["clone", "--origin", "origin", "--no-local", "--no-recurse-submodules", "--", url, str(staging)],
+        timeout_seconds=config.runtime.repository_initialization_timeout_seconds,
+        operation="克隆新项目基础仓库",
+    )
+    git = ["-C", str(staging)]
+    alternates = staging / ".git" / "objects" / "info" / "alternates"
+    if alternates.is_symlink() or alternates.exists():
+        raise ValueError("新项目的 Git 对象库不独立，已停止切换")
+    # 默认分支在验证和克隆之间可能发生变化，不能发布无有效检出的目录。
+    head = _run_git([*git, "symbolic-ref", "HEAD"]).stdout.strip()
+    tracking = _run_git([*git, "symbolic-ref", "refs/remotes/origin/HEAD"]).stdout.strip()
+    if head != f"refs/heads/{branch}" or tracking != f"refs/remotes/origin/{branch}":
+        raise ValueError("新项目默认分支已变化，已停止切换，请重新保存")
+    _run_git([*git, "rev-parse", "--verify", "HEAD^{commit}"])
+
+
 def sync_remote(config: AppConfig, repo: RepositoryConfig, url: str,
-                before: dict[str, Any] | None, *, isolate: bool, prepare_write: Callable[[], None]) -> None:
-    """先验证平台和 Git 读取权限，再同步远端跟踪分支。始终保留当前本地检出。"""
+                before: dict[str, Any] | None, *, prepare_write: Callable[[], None],
+                prepare_clone: Callable[[], Path] | None = None) -> None:
+    """跨项目时只在独立目录准备新库，同项目才修改现有配置和远端跟踪分支。"""
 
     provider = config.providers[repo.provider]
     token = resolve_provider_token(config, provider, repo)
     _verify_api(config, repo, token)
     with git_credential_context(token, provider_kind=provider.kind) as credentials:
         credentials.environment["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8"
-        git = ["-C", str(repo.workspace)] if before else []
+        git = ["-C", str(repo.workspace)] if before and not prepare_clone else []
         lookup = _run_git([*git, "ls-remote", "--symref", "--", url, "HEAD"], timeout_seconds=20)
         if not before:
             return
@@ -172,6 +200,9 @@ def sync_remote(config: AppConfig, repo: RepositoryConfig, url: str,
                        for line in lookup.stdout.splitlines() if line.startswith("ref: refs/heads/")), None)
         if not branch:
             raise ValueError("远端没有可用的默认分支，保留原有仓库")
+        if prepare_clone:
+            _clone_project(config, url, branch, prepare_clone())
+            return
         # 网络验证期间外部工具可能更新了本地仓库。未改动之前不创建恢复日志。
         if snapshot_remote(repo.workspace) != before:
             raise ValueError("校验期间本地远端配置或分支发生变化，请重新保存")
@@ -182,9 +213,6 @@ def sync_remote(config: AppConfig, repo: RepositoryConfig, url: str,
                   "+refs/heads/*:refs/remotes/origin/*"], timeout_seconds=config.runtime.git_timeout_seconds)
         _run_git([*git, "rev-parse", "--verify", "--end-of-options", f"refs/remotes/origin/{branch}^{{commit}}"])
         _run_git([*git, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{branch}"])
-        if isolate:
-            _write_refs(repo.workspace, [f"delete {key}" for key in before["refs"]
-                                         if key.startswith("refs/teamwork/change-requests/")])
         _run_git([*git, "config", "--local", "--replace-all", "remote.origin.url", url])
         if before["push"]:
             _run_git([*git, "config", "--local", "--replace-all", "remote.origin.pushurl", url])

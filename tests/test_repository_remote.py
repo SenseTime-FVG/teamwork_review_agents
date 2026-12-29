@@ -1,6 +1,8 @@
 """远端换址使用临时 Git 和模拟平台接口，验证保存、数据隔离和中断恢复。"""
 
+import json
 import sqlite3
+import subprocess
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,6 +18,7 @@ from teamwork_review_agents.config_manager import ConfigManager
 from teamwork_review_agents.events import detect_events
 from teamwork_review_agents.preflight_cache import repository_cache_root
 from teamwork_review_agents.webapp import create_app
+from teamwork_review_agents.workspace import ensure_isolated_clone, temporary_change_request_worktree
 from test_environment_and_web import write_config
 from test_repository_migration import git, save, seed_history, seed_workspace
 
@@ -39,6 +42,8 @@ def case(tmp_path, monkeypatch, snapshot_factory):
     base = manager.config.repositories[0].workspace
     linked, clone, cache, head = seed_workspace(manager)
     git(base, "remote", "add", "origin", OLD)
+    git(base, "branch", "old-only", head)
+    git(base, "tag", "old-release", head)
     git(base, "update-ref", "refs/remotes/origin/legacy", head)
     git(base, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/legacy")
     git(base, "update-ref", "refs/teamwork/change-requests/7/head", head)
@@ -56,6 +61,13 @@ def case(tmp_path, monkeypatch, snapshot_factory):
     original = remote._run_git
 
     def local_git(args, **kwargs):
+        """测试环境只从独立的本地上游克隆，再还原配置中的网络地址。"""
+
+        if "clone" in args:
+            index = args.index("--") + 1
+            result = original([*args[:index], str(incoming), *args[index + 1:]], **kwargs)
+            git(args[-1], "remote", "set-url", "origin", args[index])
+            return result
         if "ls-remote" in args or "fetch" in args:
             index = args.index("--") + 1
             args = [*args[:index], str(incoming), *args[index + 1:]]
@@ -68,13 +80,15 @@ def case(tmp_path, monkeypatch, snapshot_factory):
                            event_id=event_id, head=head, incoming=incoming, api=api, root=tmp_path)
 
 
-def assert_local_files(case):
-    """无论成功还是回滚都不允许重置本地分支和两层修改。"""
+def assert_local_files(case, workspace=None):
+    """原库或归档应完整保留本地分支、标签及两层修改。"""
 
-    assert git(case.base, "rev-parse", "HEAD") == case.head
-    assert git(case.base, "show", ":tracked.txt") == "暂存内容"
-    assert (case.base / "tracked.txt").read_text(encoding="utf-8") == "待保存内容"
-    assert (case.base / "local.txt").exists()
+    base = workspace or case.base
+    assert git(base, "rev-parse", "HEAD") == case.head
+    assert git(base, "rev-parse", "old-only") == git(base, "rev-parse", "old-release") == case.head
+    assert git(base, "show", ":tracked.txt") == "暂存内容"
+    assert (base / "tracked.txt").read_text(encoding="utf-8") == "待保存内容"
+    assert (base / "local.txt").exists()
 
 
 def test_cross_instance(case, snapshot_factory):
@@ -93,9 +107,10 @@ def test_cross_instance(case, snapshot_factory):
     assert git(case.base, "symbolic-ref", "refs/remotes/origin/HEAD") == "refs/remotes/origin/trunk"
     assert git(case.base, "rev-parse", "origin/next") == git(case.incoming, "rev-parse", "HEAD")
     assert not git(case.base, "for-each-ref", "refs/remotes/origin/legacy", "refs/teamwork/")
-    assert_local_files(case)
     assert not case.cache.exists() and not repository_cache_root(updated, repo).exists()
     archive, = (case.root / "repository-archives").iterdir()
+    assert_local_files(case, archive / "workspace")
+    assert git(archive / "workspace", "remote", "get-url", "origin") == OLD
     assert (archive / "cache" / "download.bin").exists()
     assert git(archive / "worktrees/linked", "rev-parse", "HEAD") == case.head
     assert (archive / "worktrees/clone/untracked.txt").exists()
@@ -114,6 +129,49 @@ def test_cross_instance(case, snapshot_factory):
     assert not case.manager.store.get_service_state("repository_scan:first")
     fresh = snapshot_factory(provider="beijing", repository_id="first")
     assert case.manager.store.save_snapshot_and_events(fresh, detect_events(None, fresh, emit_initial=True)) == 1
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_cross_project_isolates_git_objects(case, monkeypatch, snapshot_factory, copy):
+    """两库无共同历史，新库、可写 Agent 和 CI 工作树都不能读到旧项目独有内容。"""
+
+    monkeypatch.setattr(migration, "_needs_copy", lambda *_: copy)
+    head = git(case.incoming, "rev-parse", "HEAD")
+    git(case.incoming, "update-ref", "refs/merge-requests/7/head", head)
+    config = save(case.manager, provider="beijing", project=NEW)
+    repo = config.repositories[0]
+    archive, = (case.root / "repository-archives").iterdir()
+    assert_local_files(case, archive / "workspace")
+    assert git(archive / "worktrees/linked", "show", "HEAD:tracked.txt") == "已提交"
+    assert git(archive / "worktrees/clone", "show", "HEAD:tracked.txt") == "已提交"
+    assert not list(case.root.glob(".first.new-*"))
+    # 将后续 CI 抓取也指向测试上游，不访问外部平台。
+    git(case.base, "remote", "set-url", "origin", str(case.incoming))
+    snapshot = snapshot_factory(repository_id=repo.id, provider=repo.provider, head_sha=head)
+    with temporary_change_request_worktree(config.providers[repo.provider], repo, snapshot) as checkout:
+        agent = ensure_isolated_clone(case.base, case.root / "agent", head,
+                                      change_ref="refs/teamwork/change-requests/7/head")
+        for path in (case.base, agent, checkout):
+            assert git(path, "rev-parse", "HEAD") == head
+            assert "old-only" not in git(path, "for-each-ref")
+            assert not git(path, "tag", "--list", "old-release")
+            assert not (path / "local.txt").exists()
+            with pytest.raises(subprocess.CalledProcessError):
+                git(path, "cat-file", "-e", case.head)
+
+
+def test_github_case_only_update_preserves_history(case):
+    """同一 GitHub 实例仅调整项目名大小写时沿用原库、事件和缓存。"""
+
+    raw = yaml.safe_load(case.manager.path.read_text(encoding="utf-8"))
+    raw["providers"]["provider-main"].update(kind="github", base_url="https://sh.example/api/v3")
+    case.manager.path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    manager = ConfigManager(case.manager.path)
+    updated = save(manager, project="Team/BoxRunner", clone_url="git@sh.example:TEAM/boxrunner.git")
+    assert manager.store.load_event(case.event_id)
+    assert (repository_cache_root(updated, updated.repositories[0]) / "download.bin").exists()
+    assert not (case.root / "repository-archives").exists()
+    assert_local_files(case)
 
 
 def test_archived_worktrees_survive_next_migration(case):
@@ -143,7 +201,8 @@ def test_same_project_transport(case):
 
 
 @pytest.mark.parametrize("restart", [False, True])
-def test_rollback_after_archive(case, monkeypatch, restart):
+@pytest.mark.parametrize("copy", [False, True])
+def test_rollback_after_archive(case, monkeypatch, restart, copy):
     """配置写入失败或者进程中断后恢复所有业务数据和原有 Git 状态。"""
 
     original = migration._atomic_write
@@ -156,6 +215,7 @@ def test_rollback_after_archive(case, monkeypatch, restart):
         original(path, data, mode)
 
     with monkeypatch.context() as patch:
+        patch.setattr(migration, "_needs_copy", lambda *_: copy)
         patch.setattr(migration, "_atomic_write", fail)
         if restart:
             patch.setattr(migration, "_finish_journal", lambda *a, **kw: None)
@@ -172,6 +232,7 @@ def test_rollback_after_archive(case, monkeypatch, restart):
     assert git(case.linked, "rev-parse", "HEAD") == case.head
     assert not migration.has_pending_repository_migration(restored.path)
     assert not list(case.root.glob("repository-archives/*"))
+    assert not list(case.root.glob(".first.new-*"))
     assert_local_files(case)
 
 
@@ -216,27 +277,54 @@ def test_remote_api_requires_maintenance(case):
         assert git(case.base, "remote", "get-url", "origin") == NEW
 
 
-def test_fetch_fails_without_changing_history(case, monkeypatch):
+def test_clone_rechecks_workspace_metadata_before_switch(case, monkeypatch):
+    """网络操作期间保留标记被修改时，拒绝用旧内容覆盖用户更新。"""
+
+    marker = case.clone.parent / ".clone.retained.json"
+    original = remote._clone_project
+
+    def change_marker(*args):
+        """模拟克隆尚未结束时外部工具更新了旧工作区的保留原因。"""
+
+        original(*args)
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        payload["reason"] = "人工保留"
+        marker.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(remote, "_clone_project", change_marker)
+    with pytest.raises(ValueError, match="工作区登记发生变化"):
+        save(case.manager, provider="beijing", project=NEW)
+    assert "人工保留" in marker.read_text(encoding="utf-8")
+    assert not list(case.root.glob(".first.new-*"))
+    assert case.manager.store.load_event(case.event_id)
+    assert_local_files(case)
+
+
+def test_clone_fails_without_changing_history(case, monkeypatch):
     """平台读取成功但 Git 无权拉取时不得产生半迁移。"""
 
     original = remote._run_git
 
-    def reject_fetch(args, **kwargs):
-        if "fetch" in args:
+    def reject_clone(args, **kwargs):
+        """在临时目录中模拟目标仓库不可克隆。"""
+
+        if "clone" in args:
             raise RuntimeError("模拟 Git 拉取失败")
         return original(args, **kwargs)
 
-    monkeypatch.setattr(remote, "_run_git", reject_fetch)
+    monkeypatch.setattr(remote, "_run_git", reject_clone)
     with pytest.raises(RuntimeError, match="模拟 Git 拉取失败"):
         save(case.manager, provider="beijing", project=NEW)
     assert git(case.base, "remote", "get-url", "origin") == OLD
     assert case.manager.store.load_event(case.event_id)
     assert case.cache.exists() and case.linked.exists()
     assert not migration.has_pending_repository_migration(case.manager.path)
+    assert not list(case.root.glob(".first.new-*"))
     assert_local_files(case)
 
 
-def test_same_token_variable_and_restart_after_commit(case, monkeypatch):
+@pytest.mark.parametrize("copy", [False, True])
+def test_same_token_variable_and_restart_after_commit(case, monkeypatch, copy):
     """两个 GitLab 都使用同名仓库变量时必须替换旧值，提交后中断不得恢复旧站。"""
 
     config = yaml.safe_load(case.manager.path.read_text(encoding="utf-8"))
@@ -250,6 +338,7 @@ def test_same_token_variable_and_restart_after_commit(case, monkeypatch):
     variables = manager.document()["repositories"][0]["environment"]
     variables["GITHUB_TEST_TOKEN"]["value"] = "new-instance-token"
     with monkeypatch.context() as patch:
+        patch.setattr(migration, "_needs_copy", lambda *_: copy)
         patch.setattr(migration, "_finish_journal", lambda *a, **kw: None)
         save(manager, provider="beijing", project=NEW, environment=variables)
     assert case.api.call_args.kwargs["headers"]["PRIVATE-TOKEN"] == "new-instance-token"
@@ -258,6 +347,8 @@ def test_same_token_variable_and_restart_after_commit(case, monkeypatch):
     assert git(case.base, "remote", "get-url", "origin") == NEW
     assert not recovered.store.load_event(case.event_id)
     assert list(case.root.glob("repository-archives/*/history.sqlite3"))
+    assert not list(case.root.glob(".first.new-*"))
+    assert git(case.base, "rev-parse", "HEAD") == git(case.incoming, "rev-parse", "HEAD")
     assert not migration.has_pending_repository_migration(manager.path)
 
 
@@ -282,4 +373,5 @@ def test_same_instance_different_project_and_plain_path(case):
     save(case.manager, project="other/boxrunner")
     assert git(case.base, "remote", "get-url", "origin") == "git@sh.example:other/boxrunner.git"
     assert not case.manager.store.load_event(case.event_id)
-    assert_local_files(case)
+    archive, = (case.root / "repository-archives").iterdir()
+    assert_local_files(case, archive / "workspace")
