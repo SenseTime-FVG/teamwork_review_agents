@@ -476,6 +476,8 @@ class StateStore:
                 );
                 """
             )
+            # 评论与 GitHub 状态锁名经过摘要，额外记录所属仓库供迁移判断，不改变锁的互斥范围。
+            self._ensure_column(connection, "resource_locks", "repository_id", "TEXT")
             self._migrate_preflight_runs_for_manual(connection)
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_preflight_repo_started "
@@ -1795,6 +1797,7 @@ class StateStore:
         limit: int = 100,
         *,
         scanning: Sequence[tuple[str, str]] = (),
+        excluded_repositories: Sequence[str] = (),
     ) -> list[tuple[str, int]]:
         """按最早事件顺序返回存在待处理工作的变更请求。"""
 
@@ -1810,6 +1813,11 @@ class StateStore:
             """
             for pair in scanning:
                 parameters.extend(pair)
+        # 在分页前排除维护仓库，避免它的待办挤占其他仓库的整页名额。
+        if excluded_repositories:
+            placeholders = ",".join("?" for _ in excluded_repositories)
+            exclusion += f" AND repository_id NOT IN ({placeholders})"
+            parameters.extend(excluded_repositories)
         with self.connect() as connection:
             rows = connection.execute(
                 f"""
@@ -4046,7 +4054,7 @@ class StateStore:
             if reason is None and lock_groups:
                 connection.execute("SAVEPOINT admission")
                 for blocked, keys, owner, ttl in lock_groups:
-                    if keys and not self._take_locks(connection, keys, owner, ttl):
+                    if keys and not self._take_locks(connection, keys, owner, ttl, row["repository_id"]):
                         connection.execute("ROLLBACK TO admission")
                         reason = blocked
                         break
@@ -4104,7 +4112,7 @@ class StateStore:
 
         with self.connect() as connection:
             rows = connection.execute(
-                """SELECT run_id, agent_name, trigger_context, idempotency_key FROM agent_runs
+                """SELECT run_id, repository_id, agent_name, trigger_context, idempotency_key FROM agent_runs
                    WHERE trigger_source = 'schedule' AND status = 'queued'
                      AND queue_reason = 'backend_update' ORDER BY started_at"""
             ).fetchall()
@@ -4616,7 +4624,10 @@ class StateStore:
         return int(row["count"])
 
     @staticmethod
-    def _take_locks(connection: sqlite3.Connection, keys: list[str], owner: str, ttl_seconds: int) -> bool:
+    def _take_locks(
+        connection: sqlite3.Connection, keys: list[str], owner: str, ttl_seconds: int,
+        repository_id: str | None = None,
+    ) -> bool:
         """由外层写事务决定提交或回滚，保证额度与可重入租约不可分割。"""
 
         now = time.time()
@@ -4633,14 +4644,14 @@ class StateStore:
             connection.execute(
                 """
                 INSERT INTO resource_locks (
-                    resource_key, owner, hold_count, expires_at, updated_at
-                ) VALUES (?, ?, 1, ?, ?)
+                    resource_key, owner, hold_count, expires_at, updated_at, repository_id
+                ) VALUES (?, ?, 1, ?, ?, ?)
                 ON CONFLICT(resource_key) DO UPDATE SET
                     hold_count = hold_count + 1,
                     expires_at = excluded.expires_at,
                     updated_at = excluded.updated_at
                 """,
-                (key, owner, expires_at, now),
+                (key, owner, expires_at, now, repository_id),
             )
         return True
 
@@ -4649,6 +4660,7 @@ class StateStore:
         resource_keys: Iterable[str],
         owner: str,
         ttl_seconds: int,
+        repository_id: str | None = None,
     ) -> bool:
         """原子申请多个可重入资源租约。"""
 
@@ -4657,7 +4669,7 @@ class StateStore:
             return True
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if not self._take_locks(connection, keys, owner, ttl_seconds):
+            if not self._take_locks(connection, keys, owner, ttl_seconds, repository_id):
                 connection.rollback()
                 return False
             connection.commit()

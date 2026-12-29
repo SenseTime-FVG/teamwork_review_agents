@@ -39,14 +39,19 @@ from .workspace import (
 class ManualPreflightManager:
     """管理不绑定 MR / PR、不会触发 Agent 的仓库手动 CI。"""
 
-    def has_active_operations(self) -> bool:
+    def has_active_operations(self, repository_id: str | None = None) -> bool:
         """迁移前确认手动 CI 及其清理流程已经结束。"""
 
-        return any(not task.done() for task in self._tasks.values())
+        return any(
+            not task.done() for run_id, task in self._tasks.items()
+            if repository_id is None or self._repositories[run_id] == repository_id
+        )
 
     def __init__(self, config_manager: ConfigManager) -> None:
         self.config_manager = config_manager
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # 手动 CI 落库后还需要释放工作区，直到任务退出才允许迁移。
+        self._repositories: dict[str, str] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._lock = asyncio.Lock()
 
@@ -105,6 +110,7 @@ class ManualPreflightManager:
                 self._run(run_id, config, repository, cancel_event, started_at),
                 name=f"manual-preflight-{repository_id}-{run_id}",
             )
+            self._repositories[run_id] = repository_id
             self._tasks[run_id] = task
             task.add_done_callback(lambda _: self._forget(run_id))
         return {
@@ -117,6 +123,7 @@ class ManualPreflightManager:
     def _forget(self, run_id: str) -> None:
         """运行结束后移除内存句柄，历史记录仍保留在数据库。"""
 
+        self._repositories.pop(run_id, None)
         self._tasks.pop(run_id, None)
         self._cancel_events.pop(run_id, None)
 

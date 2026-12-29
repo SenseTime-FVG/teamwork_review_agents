@@ -34,6 +34,7 @@ from .models import (
 )
 from .preflight import PreflightExecutor
 from .providers import BaseProvider, ProviderError, create_provider
+from .repository_activity import RepositoryActivity
 from .rules import rule_matches
 from .state import (
     CANCEL_SOURCE_ADMINISTRATOR,
@@ -239,7 +240,12 @@ class Orchestrator:
         update_pending: Callable[[], bool] | None = None,
         scan_barriers: dict[tuple[str, str], asyncio.Event] | None = None,
         notify_events: Callable[[], None] | None = None,
+        activity: RepositoryActivity | None = None,
+        current_orchestrator: Callable[[], Orchestrator] | None = None,
     ) -> None:
+        self.activity = activity or RepositoryActivity()
+        self._generation = self.activity.generation
+        self._current_orchestrator = current_orchestrator or (lambda: self)
         self.config = config
         self.store = StateStore(config.database.path)
         self.store.initialize()
@@ -563,6 +569,9 @@ class Orchestrator:
 
             local = CycleSummary(repositories=1)
             async with slots:
+                # 取得并发名额前可能已经迁移，跳过旧地址，交给配置更新唤醒的新扫描。
+                if self.activity.changed_since(repository.id, self._generation):
+                    return CycleSummary()
                 key = (repository.id, scan_batch_id)
                 self._scan_barriers[key] = asyncio.Event()
                 completed = False
@@ -758,7 +767,10 @@ class Orchestrator:
                         f"scheduled-run-{rule.name}-{repository_id}-{agent_name}"
                     ),
                 )
+                self.activity.track_schedule(task, [repository_id])
                 tasks.append((repository_id, agent_name, task))
+        # 子任务已逐仓登记，先完成的仓库无需等待同周期其他仓库退出。
+        self.activity.scheduled.pop(asyncio.current_task(), None)
         if not tasks:
             return summary
         results = await asyncio.gather(
@@ -825,7 +837,8 @@ class Orchestrator:
         """在资源调度前按规则合并等待事件，仍命中其他规则的事件继续排队。"""
 
         events, previous = await asyncio.to_thread(self.store.pending_scan_candidates, expected_tip)
-        events = _complete_scan_events(events, scanning)
+        events = [event for event in _complete_scan_events(events, scanning)
+                  if not self.activity.changed_since(event.repository_id, self._generation)]
         if not events:
             return
         winners: set[str] = set()
@@ -850,26 +863,29 @@ class Orchestrator:
             # 条件解析失败交给原有单资源流程报告，不提前吞掉任何调用。
             return
 
-        partial = dropped.keys() & winners
-        if partial:
-            await asyncio.to_thread(
-                self.store.suppress_event_rules,
-                [(event_id, name) for event_id in partial for name in dropped[event_id]],
-            )
-        terminal = dropped.keys() - winners
-        for ids, reason in (
-            (terminal - across, "scan_deduplicated"),
-            (terminal & across, "cross_scan_deduplicated"),
-        ):
-            if not ids:
-                continue
-            settled_ids = await asyncio.to_thread(
-                self.store.settle_events_as_unmatched, ids,
-                max_attempts=self.config.runtime.event_retry_count + 1, reason=reason,
-            )
-            for event_id in settled_ids:
-                await asyncio.to_thread(self.store.finalize_terminal_target_event_context, event_id)
-            summary.processed_events += len(settled_ids)
+        # 只对实际有待写回结果的仓库登记，空队列不阻止保存。
+        affected = {event.repository_id for event in events if event.id in dropped}
+        with self.activity.using(affected, "合并待处理事件"):
+            partial = dropped.keys() & winners
+            if partial:
+                await asyncio.to_thread(
+                    self.store.suppress_event_rules,
+                    [(event_id, name) for event_id in partial for name in dropped[event_id]],
+                )
+            terminal = dropped.keys() - winners
+            for ids, reason in (
+                (terminal - across, "scan_deduplicated"),
+                (terminal & across, "cross_scan_deduplicated"),
+            ):
+                if not ids:
+                    continue
+                settled_ids = await asyncio.to_thread(
+                    self.store.settle_events_as_unmatched, ids,
+                    max_attempts=self.config.runtime.event_retry_count + 1, reason=reason,
+                )
+                for event_id in settled_ids:
+                    await asyncio.to_thread(self.store.finalize_terminal_target_event_context, event_id)
+                summary.processed_events += len(settled_ids)
 
     async def _process_resource_events(
         self,
@@ -1317,36 +1333,42 @@ class Orchestrator:
         if not self._disk_errors_migrated:
             candidates = await asyncio.to_thread(self.store.legacy_disk_error_candidates)
             for run in candidates:
+                if self.activity.changed_since(run["repository_id"], self._generation):
+                    continue
+                with self.activity.using([run["repository_id"]], "恢复磁盘等待任务"):
+                    repository = repositories.get(run["repository_id"])
+                    snapshot = await asyncio.to_thread(
+                        self.store.load_snapshot, f"{run['repository_id']}:{run['number']}",
+                    )
+                    if (repository and repository.enabled and repository.preflight.enabled
+                        and snapshot and snapshot.state == "opened" and snapshot.head_sha == run["head_sha"]
+                        and is_disk_full_error(run["error"] or "")):
+                        wait = await asyncio.to_thread(probe_disk_space, preflight_disk_paths(self.config, repository))
+                        await asyncio.to_thread(self.store.park_preflight_for_disk, run["run_id"], wait.model_dump())
+            self._disk_errors_migrated = True
+
+        for run in await asyncio.to_thread(self.store.due_disk_waits):
+            if self.activity.changed_since(run["repository_id"], self._generation):
+                continue
+            with self.activity.using([run["repository_id"]], "恢复磁盘等待任务"):
                 repository = repositories.get(run["repository_id"])
                 snapshot = await asyncio.to_thread(
                     self.store.load_snapshot, f"{run['repository_id']}:{run['number']}",
                 )
-                if (repository and repository.enabled and repository.preflight.enabled
-                    and snapshot and snapshot.state == "opened" and snapshot.head_sha == run["head_sha"]
-                    and is_disk_full_error(run["error"] or "")):
-                    wait = await asyncio.to_thread(probe_disk_space, preflight_disk_paths(self.config, repository))
-                    await asyncio.to_thread(self.store.park_preflight_for_disk, run["run_id"], wait.model_dump())
-            self._disk_errors_migrated = True
-
-        for run in await asyncio.to_thread(self.store.due_disk_waits):
-            repository = repositories.get(run["repository_id"])
-            snapshot = await asyncio.to_thread(
-                self.store.load_snapshot, f"{run['repository_id']}:{run['number']}",
-            )
-            obsolete = (repository is None or not repository.enabled or not repository.preflight.enabled
-                        or (snapshot is not None and
-                            (snapshot.state != "opened" or snapshot.head_sha != run["head_sha"])))
-            if obsolete:
-                await asyncio.to_thread(self.store.release_disk_wait, run["run_id"], obsolete=True)
-                continue
-            # 缺少快照时继续等待；不能凭磁盘恢复重放无法确认的历史任务。
-            paths = preflight_disk_paths(self.config, repository)
-            paths.extend(volume["path"] for volume in run["disk_wait"]["volumes"])
-            wait = await asyncio.to_thread(probe_disk_space, paths)
-            if snapshot is not None and wait.recovered:
-                await asyncio.to_thread(self.store.release_disk_wait, run["run_id"])
-            else:
-                await asyncio.to_thread(self.store.update_disk_wait, run["run_id"], wait.model_dump())
+                obsolete = (repository is None or not repository.enabled or not repository.preflight.enabled
+                            or (snapshot is not None and
+                                (snapshot.state != "opened" or snapshot.head_sha != run["head_sha"])))
+                if obsolete:
+                    await asyncio.to_thread(self.store.release_disk_wait, run["run_id"], obsolete=True)
+                    continue
+                # 缺少快照时继续等待；不能凭磁盘恢复重放无法确认的历史任务。
+                paths = preflight_disk_paths(self.config, repository)
+                paths.extend(volume["path"] for volume in run["disk_wait"]["volumes"])
+                wait = await asyncio.to_thread(probe_disk_space, paths)
+                if snapshot is not None and wait.recovered:
+                    await asyncio.to_thread(self.store.release_disk_wait, run["run_id"])
+                else:
+                    await asyncio.to_thread(self.store.update_disk_wait, run["run_id"], wait.model_dump())
 
     async def process_events(self, summary: CycleSummary) -> None:
         """并发处理不同 PR / MR，并在活动期间持续补充新事件。"""
@@ -1365,11 +1387,32 @@ class Orchestrator:
         stop_scheduling = False
         retry_after: dict[tuple[str, int], float] = {}
         loop = asyncio.get_running_loop()
+
+        async def process(worker: Orchestrator, resource: tuple[str, int], tip: str | None,
+                          barriers: dict[tuple[str, str], asyncio.Event]) -> str | None:
+            """任务创建和协程真正启动之间也可能发生迁移，领取前再核对一次。"""
+
+            if worker.activity.changed_since(resource[0], worker._generation):
+                return None
+            with worker.activity.using([resource[0]], f"处理 #{resource[1]} 的事件、CI 或审核"):
+                return await worker._process_resource_events(summary, resource, tip, barriers)
+
+        worker = self
+        planned_blocked: set[str] = set()
         while not self._shutdown_requested:
+            # 仅迁移成功时换用新实例，不改变其他热加载场景的批次语义。
+            if worker._generation != self.activity.generation:
+                # 只清理换过身份的仓库的退避时间，其他仓库不能提前重试。
+                for resource in tuple(retry_after):
+                    if self.activity.changed_since(resource[0], worker._generation):
+                        retry_after.pop(resource, None)
+                worker = self._current_orchestrator()
+                planned_tip = None
+                planned_scans = {}
             # 等待在途批次正常结束，不能调用会取消整棵任务树的 request_shutdown。
             if self.update_pending():
                 stop_scheduling = True
-            await self._check_disk_waits()
+            await worker._check_disk_waits()
             resources = []
             if not stop_scheduling:
                 # 先读取队尾，再记录扫描边界。后续若有新批次写入，规划与领取都会复核队尾。
@@ -1377,14 +1420,15 @@ class Orchestrator:
                 scanning = self._scan_barriers.copy()
                 if deduplicate:
                     # 仓库完成后即使队尾没变，也要基于完整批次重新规划一次。
-                    if tip != planned_tip or planned_scans != scanning:
-                        await self._settle_scan_deduplicated_events(summary, scanning, tip)
+                    if tip != planned_tip or planned_scans != scanning or planned_blocked != self.activity.blocked:
+                        planned_blocked = self.activity.blocked.copy()
+                        await worker._settle_scan_deduplicated_events(summary, scanning, tip)
                         planned_tip = tip
                         planned_scans = scanning
                 resources = await asyncio.to_thread(
                     self.store.pending_event_resources,
                     max_attempts,
-                    scanning=tuple(scanning),
+                    scanning=tuple(scanning), excluded_repositories=tuple(self.activity.blocked),
                 )
             resource_set = set(resources)
             for resource in tuple(retry_after):
@@ -1395,44 +1439,23 @@ class Orchestrator:
                 if self.update_pending():
                     stop_scheduling = True
                     break
-                if resource in active:
-                    waiting_events = await asyncio.to_thread(
-                        self.store.pending_events_for_resource,
-                        resource[0],
-                        resource[1],
-                        max_attempts=max_attempts,
-                    )
-                    waiting_events = await self._settle_unmatched_waiting_events(
-                        summary,
-                        waiting_events,
-                    )
-                    await asyncio.to_thread(
-                        self.store.set_event_queue_reason,
-                        (event.id for event in waiting_events),
-                        "change_request_order",
-                    )
+                if self.activity.changed_since(resource[0], worker._generation):
                     continue
-                retry_deadline = retry_after.get(resource)
-                if retry_deadline is not None and now < retry_deadline:
-                    waiting_events = await asyncio.to_thread(
-                        self.store.pending_events_for_resource,
-                        resource[0],
-                        resource[1],
-                        max_attempts=max_attempts,
-                    )
-                    waiting_events = await self._settle_unmatched_waiting_events(
-                        summary,
-                        waiting_events,
-                    )
-                    await asyncio.to_thread(
-                        self.store.set_event_queue_reason,
-                        (event.id for event in waiting_events),
-                        "event_retry_backoff",
-                    )
+                if resource in active or now < retry_after.get(resource, 0):
+                    with self.activity.using([resource[0]], "更新待处理事件"):
+                        waiting_events = await asyncio.to_thread(
+                            self.store.pending_events_for_resource, *resource, max_attempts=max_attempts,
+                        )
+                        waiting_events = await worker._settle_unmatched_waiting_events(summary, waiting_events)
+                        await asyncio.to_thread(
+                            self.store.set_event_queue_reason,
+                            (event.id for event in waiting_events),
+                            "change_request_order" if resource in active else "event_retry_backoff",
+                        )
                     continue
                 retry_after.pop(resource, None)
                 active[resource] = asyncio.create_task(
-                    self._process_resource_events(summary, resource, planned_tip, scanning),
+                    process(worker, resource, planned_tip, scanning),
                     name=f"event-dispatch-{resource[0]}-{resource[1]}",
                 )
 
@@ -1459,30 +1482,31 @@ class Orchestrator:
                     outcome = await task
                     if outcome == "service_shutdown":
                         stop_scheduling = True
-                    elif outcome == "retry":
-                        retryable = await asyncio.to_thread(
-                            self.store.has_retryable_failed_events_for_resource,
-                            resource[0],
-                            resource[1],
-                            max_attempts=max_attempts,
-                        )
-                        if retryable:
-                            retry_after[resource] = (
-                                loop.time() + EVENT_RETRY_BACKOFF_SECONDS
-                            )
-                            waiting_events = await asyncio.to_thread(
-                                self.store.pending_events_for_resource,
+                    elif outcome == "retry" and not self.activity.changed_since(resource[0], worker._generation):
+                        with self.activity.using([resource[0]], "更新重试队列"):
+                            retryable = await asyncio.to_thread(
+                                self.store.has_retryable_failed_events_for_resource,
                                 resource[0],
                                 resource[1],
                                 max_attempts=max_attempts,
                             )
-                            await asyncio.to_thread(
-                                self.store.set_event_queue_reason,
-                                (event.id for event in waiting_events),
-                                "event_retry_backoff",
-                            )
-                        else:
-                            retry_after.pop(resource, None)
+                            if retryable:
+                                retry_after[resource] = (
+                                    loop.time() + EVENT_RETRY_BACKOFF_SECONDS
+                                )
+                                waiting_events = await asyncio.to_thread(
+                                    self.store.pending_events_for_resource,
+                                    resource[0],
+                                    resource[1],
+                                    max_attempts=max_attempts,
+                                )
+                                await asyncio.to_thread(
+                                    self.store.set_event_queue_reason,
+                                    (event.id for event in waiting_events),
+                                    "event_retry_backoff",
+                                )
+                            else:
+                                retry_after.pop(resource, None)
                 except Exception as exc:
                     retry_after[resource] = (
                         loop.time() + EVENT_RETRY_BACKOFF_SECONDS

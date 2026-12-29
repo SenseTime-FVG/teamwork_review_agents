@@ -176,23 +176,71 @@ def plan_repository_moves(
     return moves
 
 
-def _assert_idle(connection: sqlite3.Connection, old_id: str, new_id: str) -> None:
-    """事务内再次检查活动运行、事件和资源租约，避免搬走使用中的文件。"""
+def _assert_idle(
+    connection: sqlite3.Connection, config: AppConfig, old: RepositoryConfig, new: RepositoryConfig,
+) -> None:
+    """只拒绝操作迁移两端的任务，未知归属的旧记录仍保守保护。"""
 
-    for table, statuses in (
-        ("agent_runs", ("queued", "preparing", "running")),
-        ("preflight_runs", ("running",)),
-        ("event_inbox", ("processing", "triggered")),
+    old_id, new_id = old.id, new.id
+    targets = {old_id, new_id}
+    # 老版本 Agent 可能只留有事件、根运行或资源键，按完整字段识别，避免相似仓库名串位。
+    rows = connection.execute("""
+        SELECT a.agent_name, a.resource_key, a.status,
+               coalesce(a.repository_id, e.repository_id, receipt.repository_id,
+                        root.repository_id, json_extract(a.trigger_context, '$.repository_id'))
+        FROM agent_runs a
+        LEFT JOIN event_inbox e ON e.event_id=a.event_id
+        LEFT JOIN event_receipts receipt ON receipt.event_id=a.event_id
+        LEFT JOIN agent_runs root ON root.run_id=a.root_run_id
+        WHERE a.status IN ('queued','preparing','running')
+    """)
+    for name, key, status, owner in rows:
+        if not owner:
+            parts = key.rsplit(":", 2)
+            if len(parts) == 3:
+                owner = parts[1]
+        if not owner:
+            raise ValueError("后台有归属不明的旧 Agent 任务，请等待其完成后再迁移")
+        if owner in targets:
+            phase = "排队" if status == "queued" else "执行"
+            raise ValueError(f"仓库 {owner} 的 Agent {name} 正在{phase}，请在完成后重试")
+
+    for label, query in (
+        ("本地 CI", "SELECT repository_id FROM preflight_runs WHERE status='running'"),
+        ("事件处理", "SELECT repository_id FROM event_inbox WHERE status IN ('processing','triggered')"),
+        ("CI 诊断", """SELECT p.repository_id FROM preflight_diagnoses d
+                       JOIN preflight_runs p ON p.run_id=d.preflight_run_id
+                       WHERE d.status IN ('queued','running')"""),
     ):
-        placeholders = ",".join("?" for _ in statuses)
-        if connection.execute(
-            f"SELECT 1 FROM {table} WHERE status IN ({placeholders}) LIMIT 1", statuses
-        ).fetchone():
-            raise ValueError("后台有待执行或运行中的任务，请等待任务完成后再迁移仓库")
-    if connection.execute(
-        "SELECT 1 FROM resource_locks WHERE expires_at > ? LIMIT 1", (time.time(),)
-    ).fetchone():
-        raise ValueError("后台仍持有工作资源锁，请等待操作完成后再迁移仓库")
+        match = connection.execute(query + " AND repository_id IN (?,?) LIMIT 1", (old_id, new_id)).fetchone()
+        if match:
+            raise ValueError(f"仓库 {match[0]} 的{label}尚未完成，请稍后重试")
+
+    # Git 与工作目录锁还要按路径判断，不能仅凭仓库 ID 放行共享路径。
+    roots = [old.workspace, new.workspace, *(
+        config.database.path.parent / "worktrees" / stable_hash(repo_id)[:16] for repo_id in targets
+    )]
+    for key, owner in connection.execute(
+        "SELECT resource_key, repository_id FROM resource_locks WHERE expires_at > ?", (time.time(),)
+    ):
+        kind, _, value = key.partition(":")
+        if kind in {"git_repository", "workspace_publish", "workspace_usage"}:
+            if owner in targets or any(_overlaps(Path(value).resolve(), root) for root in roots):
+                raise ValueError(f"仓库 {old_id} 的 Git 或工作区正在使用，请稍后重试")
+            continue
+        if not owner:
+            # 兼容尚未记录仓库的旧租约。无法识别的共享锁不能冒险放行。
+            if kind in {"change_request", "repository_branch"}:
+                owner = next((repo.id for repo in config.repositories
+                              if value.startswith(f"{repo.provider}:{repo.id}:")), None)
+            elif kind in {"preflight-status", "ci-artifacts"}:
+                owner = value.partition(":")[0] if not value.startswith("github:") else None
+            elif kind in {"ci-log-delivery", "ci-log-upload"}:
+                row = connection.execute("SELECT repository_id FROM preflight_runs WHERE run_id=?",
+                                         (value.rpartition(":")[0],)).fetchone()
+                owner = row[0] if row else None
+        if owner in targets or not owner:
+            raise ValueError(f"仓库 {old_id} 或共享资源仍被占用，请在操作完成后重试")
     if old_id != new_id:
         for table in REPOSITORY_TABLES:
             if connection.execute(
@@ -483,8 +531,18 @@ def _finish_journal(
     replacement = journal.get("replacement")
     if replacement:
         _recover_replacement(replacement, committed)
-        if not replacement.get("prepared"):
-            # 克隆或再次校验期间未修改原仓库、配置和工作区，不回写可能已变化的旧文件。
+    if not committed:
+        # 跨盘复制先在目标文件系统上完成。只回收本次确实创建且身份未变化的暂存目录。
+        for move in journal["moves"]:
+            if move.get("target_identity"):
+                staging = Path(move["staging"])
+                if staging.exists() or staging.is_symlink():
+                    _check_directory(staging, move["target_identity"])
+                    remove_tree(staging)
+        if journal.get("staging_only") or (replacement and not replacement.get("prepared")):
+            # 发布前失败时不回写原目录、Git 管理文件或可能已变化的配置。
+            if journal.get("remote"):
+                restore_remote(journal["remote"], _atomic_write)
             _journal_path(config_path).unlink(missing_ok=True)
             return
     if committed:
@@ -520,9 +578,6 @@ def _finish_journal(
                     "target_identity"
                 ):
                     remove_tree(target)
-                staging = Path(move["staging"])
-                if staging.exists():
-                    remove_tree(staging)
             elif target.exists() and not source.exists():
                 if (
                     target.is_symlink()
@@ -620,6 +675,10 @@ def migrate_repository(
         if project_identity(config, old) != project_identity(remote_config, new):
             archive = data / "repository-archives" / f"{stable_hash(old.id)[:16]}-{uuid.uuid4().hex}"
     moves = plan_repository_moves(config, old, new, config_path, archive=archive)
+    # 读取工作树登记和 Git 引用之前先确认该仓库空闲，最终发布前还会在事务内复核。
+    with store.connect() as connection:
+        _assert_idle(connection, config, old, new)
+
     def metadata_edits() -> list[dict[str, Any]]:
         """读取本次搬迁会改写的 Git 登记和工作区标记，供网络操作之后再次比对。"""
 
@@ -661,7 +720,7 @@ def migrate_repository(
                 else None,
                 "copy": _needs_copy(origin, parent),
                 "staging": str(
-                    target.with_name(f".{target.name}.migration-{uuid.uuid4().hex}")
+                    parent / f".{target.name}.migration-{uuid.uuid4().hex}"
                 ),
             }
         )
@@ -697,10 +756,23 @@ def migrate_repository(
         # 先持久化恢复信息，Git 网络访问期间不占用数据库写事务。
         # 未启用且还没有工作区的仓库允许离线编辑，跨项目时仍归档已有记录。
         if remote_config and remote and (old.enabled or new.enabled or old.workspace.exists()):
-            with store.connect() as connection:
-                _assert_idle(connection, old.id, new.id)
             sync_remote(remote_config, new, remote, before, prepare_write=persist_journal,
                         prepare_clone=prepare_clone if archive else None)
+        # 跨盘的大目录复制不得挡住其他仓库写日志、续租或提交运行终态。
+        for move in journal["moves"]:
+            if not move["exists"] or not move["copy"]:
+                continue
+            origin, staging = Path(move["source"]), Path(move["staging"])
+            _check_directory(origin, move["source_identity"])
+            staging.mkdir(mode=0o700)
+            move["target_identity"] = _directory_identity(staging)
+            journal["staging_only"] = True
+            try:
+                persist_journal()
+            except BaseException:
+                staging.rmdir()
+                raise
+            shutil.copytree(origin, staging, symlinks=True, dirs_exist_ok=True)
         replacement = journal.get("replacement")
         if replacement:
             _check_directory(old.workspace, replacement["original_identity"])
@@ -710,7 +782,9 @@ def migrate_repository(
             raise ValueError("校验期间基础仓库目录已出现，请重新保存")
         with store.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            _assert_idle(connection, old.id, new.id)
+            _assert_idle(connection, config, old, new)
+            # 重新检查配置与租约后才允许发布。检查失败时仍按仅暂存状态恢复。
+            journal.pop("staging_only", None)
             if replacement:
                 replacement["prepared"] = True
             persist_journal()
@@ -723,20 +797,11 @@ def migrate_repository(
                 origin, target = Path(move["source"]), Path(move["target"])
                 _check_directory(origin, move["source_identity"])
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
+                if target.exists() or target.is_symlink():
                     raise ValueError(f"目标目录已存在，不能覆盖：{target}")
                 if move["copy"]:
-                    # 跨盘先复制到专属暂存目录；失败恢复不会删除别人创建的目标。
                     staging = Path(move["staging"])
-                    staging.mkdir()
-                    move["target_identity"] = _directory_identity(staging)
-                    _atomic_write(
-                        _journal_path(config_path),
-                        json.dumps(journal, ensure_ascii=False).encode(),
-                    )
-                    shutil.copytree(origin, staging, symlinks=True, dirs_exist_ok=True)
-                    if target.exists():
-                        raise ValueError(f"目标目录已存在，不能覆盖：{target}")
+                    _check_directory(staging, move["target_identity"])
                     os.rename(staging, target)
                     if move.get("retired"):
                         retired = Path(move["retired"])
@@ -785,4 +850,6 @@ def migrate_repository(
                         ).fetchone()
                         is not None
                     )
-            _finish_journal(config_path, journal, committed=committed)
+            # 以最后一次成功落盘的阶段为准，持久化失败时内存中的阶段可能尚未生效。
+            saved = json.loads(_journal_path(config_path).read_text(encoding="utf-8"))
+            _finish_journal(config_path, saved, committed=committed)

@@ -15,6 +15,7 @@ from .executor import AgentExecutor, RunDeferredForUpdate
 from .models import ScheduledRunContext
 from .curl_runtime import CurlRuntimeManager
 from .history_retention import prune_history
+from .repository_activity import RepositoryActivity
 from .repository_migration import has_pending_repository_migration
 from .config_manager import ConfigManager
 from .orchestrator import CycleSummary, Orchestrator
@@ -64,14 +65,13 @@ class BackgroundRuntime:
         self._status_read_error: str | None = None
         self._scheduled_occurrence_tasks: set[asyncio.Task[None]] = set()
         self._schedule_deadlines: dict[str, tuple[str, float]] = {}
+        self.activity = RepositoryActivity()
         self._orchestrator = self._new_orchestrator()
         # 扫描和分发可以同时使用同一实例，扫描结束不能移除仍在执行的旧配置实例。
         self._scanning_orchestrator: Orchestrator | None = None
         self._active_orchestrators: set[Orchestrator] = set()
         self._revision = manager.config.revision
         self.repository_migrating = False
-        self._repository_ready = asyncio.Event()
-        self._repository_ready.set()
         self.paused = False
         self.running_cycle = False
         self.dispatching_events = False
@@ -94,6 +94,7 @@ class BackgroundRuntime:
         return Orchestrator(
             self.manager.config, recover_interrupted=False, update_pending=lambda: self.draining,
             scan_barriers=self._scan_barriers, notify_events=self.dispatch_events_now,
+            activity=self.activity, current_orchestrator=lambda: self._orchestrator,
         )
 
     def set_draining(self, value: bool) -> None:
@@ -314,33 +315,43 @@ class BackgroundRuntime:
         self._scan_wake_event.set()
 
     @contextmanager
-    def repository_maintenance(self):
-        """空闲时封闭后台入口，直到配置和目录迁移完成。"""
+    def repository_maintenance(self, repository_id: str, new_id: str):
+        """只封闭迁移涉及的仓库，配置发布和全局存储清理仍然互斥。"""
 
-        if (
-            self.repository_migrating
-            or self.workspace_cleanup.running
-            or self.preflight_logs.running
-            or self.running_cycle
-            or self.dispatching_events
-            or self._active_orchestrators
-            or any(not task.done() for task in self._scheduled_occurrence_tasks)
-        ):
-            raise ValueError("后台正在扫描、执行任务或清理工作区，请等待当前工作完成后再迁移仓库")
+        if self.repository_migrating:
+            raise ValueError("另一项仓库迁移尚未完成，请稍后重试")
+        if self.activity.blocked:
+            raise ValueError("后台正在重新加载迁移后的仓库配置，请稍后重试")
+        if self.workspace_cleanup.running:
+            raise ValueError("后台正在进行全局工作区清理或存储统计，请在完成后重试")
+        targets = tuple(dict.fromkeys((repository_id, new_id)))
+        for target in targets:
+            # 有扫描记录时按仓库判断，调度尚未确定扫描范围时保守保护。
+            if any(repo == target for repo, _ in self._scan_barriers) or (
+                self.running_cycle and self._scanning_orchestrator is None and not self._scan_barriers
+            ):
+                raise ValueError(f"后台正在扫描仓库 {target}，请在本轮扫描完成后重试")
+            if self.preflight_logs.busy(target):
+                raise ValueError(f"仓库 {target} 正在发布 CI 日志，请在完成后重试")
+            reason = self.activity.conflict(target)
+            if reason:
+                raise ValueError(f"仓库 {target} 正在{reason}，请在完成后重试")
         self.repository_migrating = True
-        self._repository_ready.clear()
+        self.activity.blocked.update(targets)
+        revision = self.manager.config.revision
         try:
             yield
         finally:
-            # 恢复分发前更换编排器，避免旧配置继续写入旧仓库身份。
             if has_pending_repository_migration(self.manager.path):
-                self.last_error = "仓库迁移尚未恢复，后台已暂停，请重启服务完成恢复"
+                self.last_error = "仓库迁移尚未恢复，已暂停相关仓库，请重启服务完成恢复"
             else:
-                self._reload_config()
+                # 先发布新编排器，再允许领取新事件。切换前排队的扫描会自行跳过旧快照。
                 self.repository_migrating = False
-                self._repository_ready.set()
-                self.notify_config_changed()
-                self._dispatch_event.set()
+                if self.manager.config.revision != revision:
+                    self.activity.generation += 1
+                    for target in targets:
+                        self.activity.changed[target] = self.activity.generation
+                self._reload_config()
 
     def dispatch_events_now(self) -> None:
         """请求尽快只处理待处理事件，不额外访问 Provider。"""
@@ -366,6 +377,9 @@ class BackgroundRuntime:
     def _reload_config(self) -> None:
         """应用手工编辑或 UI 保存后的新配置。"""
 
+        # 迁移线程持有配置写锁，事件循环继续使用已发布的配置，避免阻塞其他仓库。
+        if self.repository_migrating:
+            return
         self.manager.reload_if_changed()
         config = self.manager.config
         if config.revision != self._revision:
@@ -373,6 +387,11 @@ class BackgroundRuntime:
             self._orchestrator = self._new_orchestrator()
             self._revision = config.revision
             self.workspace_cleanup.notify_config_changed()
+        if self.activity.blocked:
+            # 如首次加载暂时失败，后台下次成功加载后再开放仓库，避免用旧地址领任务。
+            self.activity.blocked.clear()
+            self.notify_config_changed()
+            self._dispatch_event.set()
 
     def _persist_status(self) -> None:
         """保存可在重启后查看的最近服务状态。"""
@@ -479,7 +498,6 @@ class BackgroundRuntime:
     async def _run_scan_cycle(self) -> None:
         """执行一次扫描并持久化事件，不等待 Agent 执行。"""
 
-        await self._repository_ready.wait()
         if self.draining:
             return
         self.running_cycle = True
@@ -522,7 +540,6 @@ class BackgroundRuntime:
         await self.curl_runtime.wait()
         if self._stop_event.is_set():
             return
-        await self._repository_ready.wait()
         if self.draining:
             return
         self.dispatching_events = True
@@ -536,7 +553,7 @@ class BackgroundRuntime:
                 await orchestrator.process_events(summary)
             finally:
                 self._active_orchestrators.discard(orchestrator)
-            # 清理也是本轮调度的一部分，防止自动更新或仓库迁移在清理中途启动。
+            # 清理也是本轮调度的一部分，防止自动更新在清理中途启动。
             await self._prune_events()
             self.last_dispatch_summary = summary.to_dict()
             self.last_dispatch_error = "; ".join(summary.errors) if summary.errors else None
@@ -573,8 +590,8 @@ class BackgroundRuntime:
         """附件在独立循环发布，故障由同一监督机制显示到 Dashboard。"""
 
         await self.preflight_logs.run(
-            self._stop_event, lambda: self.repository_migrating or self.draining,
-            lambda: self._clear_worker_failure("ci_logs"),
+            self._stop_event, lambda: self.draining,
+            lambda: self._clear_worker_failure("ci_logs"), blocked=self.activity.blocked,
         )
 
     async def _scan_loop(self) -> None:
@@ -582,7 +599,6 @@ class BackgroundRuntime:
 
         next_scan_at = 0.0
         while not self._stop_event.is_set():
-            await self._repository_ready.wait()
             self._reload_config()
             if self._stop_event.is_set():
                 break
@@ -707,14 +723,15 @@ class BackgroundRuntime:
         """计算固定间隔与 Cron 到期点，并为每个周期独立创建任务。"""
 
         while not self._stop_event.is_set():
-            await self._repository_ready.wait()
             self._reload_config()
             if self._stop_event.is_set():
                 break
-            if self._resume_deferred and not self.draining:
+            if self._resume_deferred and not self.draining and not self.repository_migrating:
                 # 已领取的定时运行与手动事件一样，即使暂停扫描仍需接续。
                 for row in self.store.deferred_schedules():
-                    self._track_scheduled_occurrence(asyncio.create_task(self._resume_schedule(row)))
+                    task = asyncio.create_task(self._resume_schedule(row))
+                    self._track_scheduled_occurrence(task)
+                    self.activity.track_schedule(task, [row["repository_id"]])
                 self._resume_deferred = False
             if self.paused or self.draining:
                 if self.paused:
@@ -747,7 +764,12 @@ class BackgroundRuntime:
                         next_scheduled_at(rule, now),
                     )
 
+            deadlines = []
             for name, rule in rules.items():
+                # 受影响周期保留原截止时间，其他仓库的独立定时规则照常创建。
+                scope = rule.repositories or [repo.id for repo in self.manager.config.repositories if repo.enabled]
+                if self.activity.blocked.intersection(scope):
+                    continue
                 signature, deadline = self._schedule_deadlines[name]
                 while deadline <= now and not self._stop_event.is_set():
                     # 每个周期持有独立编排器与配置快照，避免上一周期或热加载
@@ -762,11 +784,12 @@ class BackgroundRuntime:
                         ),
                         name=f"scheduled-occurrence-{name}",
                     )
+                    self.activity.track_schedule(task, scope)
                     self._track_scheduled_occurrence(task)
                     deadline = next_scheduled_at(rule, deadline)
                     self._schedule_deadlines[name] = (signature, deadline)
 
-            deadlines = [item[1] for item in self._schedule_deadlines.values()]
+                deadlines.append(deadline)
             self._clear_worker_failure("scheduler")
             timeout = self.manager.config.web.config_poll_seconds
             if deadlines:

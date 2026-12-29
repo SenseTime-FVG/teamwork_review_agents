@@ -375,3 +375,84 @@ def test_same_instance_different_project_and_plain_path(case):
     assert not case.manager.store.load_event(case.event_id)
     archive, = (case.root / "repository-archives").iterdir()
     assert_local_files(case, archive / "workspace")
+
+
+async def test_cross_instance_while_other_review_runs(case, monkeypatch, snapshot_factory):
+    """还原其他仓库审核期间切换实例，验证旧任务和租约保持有效且能自然结束。"""
+
+    import asyncio
+    from threading import Event
+
+    from teamwork_review_agents.orchestrator import Orchestrator
+    from test_repository_save_performance import _add_run
+
+    app = create_app(case.manager.path, start_scheduler=False)
+    runtime = app.state.runtime
+    store = runtime.store
+    snapshot = snapshot_factory(repository_id="second", number=595, provider="provider-main")
+    event = detect_events(None, snapshot, emit_initial=True)[0]
+    store.save_snapshot_and_events(snapshot, [event])
+    started, finish = asyncio.Event(), asyncio.Event()
+    validating, proceed = Event(), Event()
+    original = Orchestrator._process_resource_events
+
+    async def review(worker, summary, resource, *args):
+        """模拟其他仓库审核仍在运行，保留真实数据库状态和租约。"""
+
+        if resource[0] != "second":
+            return await original(worker, summary, resource, *args)
+        assert store.claim_event_batch([event.id], 3)
+        _add_run(store, "review-595", repository_id="second", event_id=event.id, status="running")
+        keys = ["change_request:provider-main:second:595"]
+        assert store.acquire_locks(keys, "review-595", 60, repository_id="second")
+        try:
+            started.set()
+            await finish.wait()
+            with store.connect() as db:
+                db.execute("UPDATE agent_runs SET status='completed' WHERE run_id='review-595'")
+            store.finish_event(event.id)
+        finally:
+            store.release_locks(keys, "review-595")
+
+    def pause_network(*args, **kwargs):
+        """延长模拟网络校验，确认管理接口和其他仓库未被配置锁卡住。"""
+
+        validating.set()
+        assert proceed.wait(timeout=6)
+        return case.api.return_value
+
+    monkeypatch.setattr(Orchestrator, "_process_resource_events", review)
+    case.api.side_effect = pause_network
+    with store.connect() as db:
+        db.execute("UPDATE event_inbox SET status='completed' WHERE repository_id='first'")
+    repository = {**case.manager.document()["repositories"][0], "project": NEW, "provider": "beijing"}
+    body = {"revision": case.manager.config.revision, "repository_id": "first", "repository": repository}
+    async with asyncio.timeout(12), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        dispatch = asyncio.create_task(runtime._run_dispatch_cycle())
+        try:
+            await started.wait()
+            request = asyncio.create_task(client.put("/api/config/repositories/first", json=body))
+            assert await asyncio.to_thread(validating.wait, 3)
+            assert runtime.activity.blocked == {"first"}
+            assert (await client.get("/api/status")).status_code == 200
+            assert (await client.get("/api/runs")).status_code == 200
+            # 只允许其他仓库启动新任务，替身避免真的执行测试命令。
+            async def start(repo):
+                return {"accepted": True, "repository_id": repo}
+
+            monkeypatch.setattr(app.state.manual_preflight_manager, "start", start)
+            assert (await client.post("/api/repositories/first/preflight/start")).status_code == 409
+            assert (await client.post("/api/repositories/second/preflight/start")).json()["accepted"]
+            proceed.set()
+            response = await request
+            assert response.status_code == 200, response.text
+            assert git(case.base, "remote", "get-url", "origin") == NEW
+            assert not dispatch.done()
+            assert store.get_run("review-595")["status"] == "running"
+            assert not store.acquire_locks(["change_request:provider-main:second:595"], "other", 60)
+        finally:
+            proceed.set()
+            finish.set()
+            await dispatch
+    assert store.get_run("review-595")["status"] == "completed"
+    assert store.get_event_detail(event.id)["status"] == "completed"

@@ -106,7 +106,7 @@ async def ensure_gitlab_log_upload(
         environment = resolve_repository_process_environment(config, repository, run_id)
         redactor = SecretRedactor((*environment.secret_values, token))
         async with ResourceLease(
-            store, [f"ci-log-upload:{run_id}:{ci_attempt}"], f"ci-log-upload:{uuid.uuid4()}",
+            store, [f"ci-log-upload:{run_id}:{ci_attempt}"], f"ci-log-upload:{uuid.uuid4()}", repository_id=repository.id,
             ttl_seconds=60, timeout_seconds=35,
         ):
             record = await asyncio.to_thread(store.get_preflight_log_upload, run_id)

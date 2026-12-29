@@ -201,7 +201,7 @@ class ManagedCommentService:
         async with ResourceLease(
             self.store,
             [resource_key],
-            f"managed-comment:{uuid.uuid4()}",
+            f"managed-comment:{uuid.uuid4()}", repository_id=repository_id,
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
@@ -291,7 +291,7 @@ class ManagedCommentService:
         async with ResourceLease(
             self.store,
             [resource_key],
-            f"managed-comment:{uuid.uuid4()}",
+            f"managed-comment:{uuid.uuid4()}", repository_id=repository_id,
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
@@ -362,7 +362,7 @@ class ManagedCommentService:
         async with ResourceLease(
             self.store,
             [resource_key],
-            f"managed-comment:{uuid.uuid4()}",
+            f"managed-comment:{uuid.uuid4()}", repository_id=repository_id,
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
@@ -501,7 +501,7 @@ class ManagedCommentService:
         async with ResourceLease(
             self.store,
             [resource_key],
-            f"managed-comment:{uuid.uuid4()}",
+            f"managed-comment:{uuid.uuid4()}", repository_id=repository_id,
             ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ):
