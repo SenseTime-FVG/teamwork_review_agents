@@ -3312,6 +3312,16 @@ class StateStore:
             )
             if not updated.rowcount:
                 return False
+            if result.status == "superseded":
+                # 强制重跑若在检出阶段失效，只保留审计记录。同一 SHA 重新打开时应能正常领取。
+                connection.execute(
+                    """UPDATE preflight_runs SET idempotency_key=idempotency_key || ':replaced:' || run_id
+                       WHERE run_id=? AND instr(idempotency_key, ':replaced:')=0 AND EXISTS (
+                           SELECT 1 FROM event_inbox WHERE event_id=preflight_runs.event_id
+                           AND json_extract(payload, '$.origin')='manual'
+                           AND json_extract(payload, '$.preflight_rerun_of') IS NOT NULL
+                       )""", (result.run_id,),
+                )
             if result.status == "waiting_for_space" and result.disk_wait:
                 self._park_preflight_for_disk(connection, result.run_id, result.disk_wait)
             connection.execute(

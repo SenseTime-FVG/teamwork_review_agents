@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, Literal, TypeVar
+from urllib.parse import quote
 
 import yaml
 
@@ -50,7 +51,7 @@ from .process_control import (
 )
 from .providers import create_provider
 from .providers.github import GitHubProvider
-from .state import StateStore
+from .state import PreflightRerunConflict, StateStore
 from .subprocess_utils import (
     ProcessLaunch,
     WINDOWS_REQUIRED_ENVIRONMENT_NAMES,
@@ -1744,6 +1745,31 @@ class PreflightExecutor:
             await self._queue_log_delivery(repository, result)
         return result.model_copy(update={"status_published": True})
 
+    async def _verify_rerun_target(self, repository: RepositoryConfig, event: ChangeEvent, token: str) -> None:
+        """关闭后 Git 引用仍可能存在，强制重跑在发布等待状态前单独复核平台详情。"""
+
+        provider = self.config.providers[repository.provider]
+        github = provider.kind == "github"
+        project = quote(repository.project, safe="/" if github else "")
+        path = (f"repos/{project}/pulls/{event.number}" if github
+                else f"projects/{project}/merge_requests/{event.number}")
+        async with create_provider(repository.provider, provider, self.config.scanner, token=token) as remote:
+            detail = await remote.get_json(path)
+        if not isinstance(detail, dict):
+            raise ValueError("无法确认 MR / PR 的实时状态")
+        state = detail.get("state")
+        if state in ("closed", "merged") or (github and detail.get("merged") is True):
+            raise PreflightRerunConflict("MR / PR 已关闭或合并，跳过本次强制重跑")
+        if state != ("open" if github else "opened"):
+            raise ValueError("无法确认 MR / PR 的实时开放状态")
+        source = detail.get("head") if github else detail
+        head = source.get("sha") if isinstance(source, dict) else None
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", head):
+            raise ValueError("无法确认 MR / PR 的实时源提交")
+        expected = event.current_snapshot.head_sha
+        if head.lower() != expected.lower():
+            raise WorkspaceSnapshotSuperseded(expected, head)
+
     async def ensure_passed(
         self, event: ChangeEvent, *, event_ids: tuple[str, ...] | None = None,
     ) -> PreflightResult:
@@ -2007,6 +2033,8 @@ class PreflightExecutor:
             try:
                 await cache_usage.__aenter__()
                 checkout = await asyncio.to_thread(manager.__enter__)
+                if rerun_of and not superseded.is_set():
+                    await self._verify_rerun_target(repository, event, git_credentials.token)
                 # 检出可能在监视器两次检查之间完成，发布等待状态前再核对一次。
                 await check_head()
                 if newer_head:
@@ -2109,7 +2137,7 @@ class PreflightExecutor:
                 head_sha=snapshot.head_sha, source_generation=event.source_generation,
                 status="cancelled", error="用户取消了等待依赖缓存的 Preflight",
             )
-        except WorkspaceSnapshotSuperseded as exc:
+        except (WorkspaceSnapshotSuperseded, PreflightRerunConflict) as exc:
             result = PreflightResult(
                 run_id=reservation.run_id,
                 repository_id=repository.id,

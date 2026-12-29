@@ -73,6 +73,18 @@ test("CI 未通过等终态仍展示真实门禁结论", () => {
   assert.equal(eventStatusPresentation(record({ status: "unmatched" })).label, "未触发");
 });
 
+test("强制重跑因关闭而跳过时显示实际原因，扫描事件仍提示源提交变化", () => {
+  const reason = "MR / PR 已关闭或合并，跳过本次强制重跑";
+  const result = eventStatusPresentation(record({
+    status: "completed", origin: "manual", preflight_status: "superseded", preflight_error: reason,
+  }));
+  assert.equal(result.label, "本地 CI 已跳过");
+  assert.equal(result.details, reason);
+  assert.equal(result.visualStatus, "unmatched");
+  const scanned = record({ status: "completed", origin: "scanner", preflight_status: "superseded" });
+  assert.equal(eventStatusPresentation(scanned).label, "Head 已更新，已跳过");
+});
+
 test("CI 通过后全部跳过时标注去重，部分规则已执行时保留已处理", () => {
   const event = record({ status: "completed", preflight_status: "success", trigger_count: 0,
     post_ci_skipped_rules: ["review"] });
