@@ -170,7 +170,7 @@ def _artifact_lease(store: StateStore, repository: RepositoryConfig, run: dict) 
     """同一 PR 的上传和清理串行执行，防止旧上传在清理结束后才写入分卷记录。"""
 
     return ResourceLease(
-        store, [f"ci-artifacts:{repository.id}:{run['number']}"], f"ci-artifacts:{uuid.uuid4()}",
+        store, [f"ci-artifacts:{repository.id}:{run['number']}"], f"ci-artifacts:{uuid.uuid4()}", repository_id=repository.id,
         ttl_seconds=60, timeout_seconds=REPORT_TIMEOUT_SECONDS,
     )
 

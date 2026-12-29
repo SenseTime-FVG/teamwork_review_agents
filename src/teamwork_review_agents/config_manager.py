@@ -79,8 +79,8 @@ class ConfigManager:
     def config(self) -> AppConfig:
         """返回当前最后一版有效配置。"""
 
-        with self._lock:
-            return self._config
+        # 写入方在持锁完成校验及持久化后整体替换引用。读取快照无需等待其他仓库的网络操作。
+        return self._config
 
     def _read_raw(self) -> dict[str, Any]:
         """读取 YAML 原始结构并保持相对路径。"""

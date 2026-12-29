@@ -24,6 +24,12 @@ class PreflightLogWorker:
         self.config_getter = config_getter
         self.store = store
         self.tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
+        self.repositories: dict[tuple[str, int], str] = {}
+
+    def busy(self, repository_id: str) -> bool:
+        """从附件领取到评论补发完成都算作该仓库的活动。"""
+
+        return any(not task.done() and self.repositories[key] == repository_id for key, task in self.tasks.items())
 
     @property
     def running(self) -> bool:
@@ -38,7 +44,7 @@ class PreflightLogWorker:
         try:
             async with ResourceLease(
                 self.store, [self.store.preflight_log_delivery_key(run_id, ci_attempt)],
-                f"ci-log-delivery:{uuid.uuid4()}", ttl_seconds=60, timeout_seconds=0,
+                f"ci-log-delivery:{uuid.uuid4()}", repository_id=job.get("repository_id"), ttl_seconds=60, timeout_seconds=0,
             ) as lease:
                 current = await asyncio.to_thread(self.store.get_preflight_log_delivery, run_id)
                 if not current or current["ci_attempt"] != ci_attempt or current["status"] not in {"queued", "running"}:
@@ -92,7 +98,7 @@ class PreflightLogWorker:
 
     async def run(
         self, stop_event: asyncio.Event, maintenance_check: Callable[[], bool],
-        on_healthy: Callable[[], None],
+        on_healthy: Callable[[], None], *, blocked: set[str] | None = None,
     ) -> None:
         """最多两路上传；关闭服务时取消网络等待，持久化待办留给下次启动。"""
 
@@ -101,14 +107,18 @@ class PreflightLogWorker:
                 for key, task in list(self.tasks.items()):
                     if task.done():
                         del self.tasks[key]
+                        self.repositories.pop(key, None)
                         task.result()
                 if not maintenance_check():
                     jobs = await asyncio.to_thread(self.store.pending_preflight_log_deliveries)
                     # 查询期间可能进入仓库维护，启动任务前再次核对。
                     if not maintenance_check():
                         for job in jobs:
+                            if blocked and job["repository_id"] in blocked:
+                                continue
                             key = (job["run_id"], job["ci_attempt"])
                             if key not in self.tasks and len(self.tasks) < 2:
+                                self.repositories[key] = job["repository_id"]
                                 self.tasks[key] = asyncio.create_task(self.deliver(job))
                     on_healthy()
                 try:
@@ -120,6 +130,7 @@ class PreflightLogWorker:
                 task.cancel()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
             self.tasks.clear()
+            self.repositories.clear()
 
     async def drain(self) -> None:
         """单次 CLI 运行退出前消费当前待办，退避中的重试保留到下一周期。"""

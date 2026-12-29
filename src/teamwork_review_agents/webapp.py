@@ -384,6 +384,8 @@ def create_app(
     app.state.agent_workspace_warmup_manager = agent_workspace_warmup_manager
     app.state.model_provider_credentials = model_provider_credentials
     active_api_writes = 0
+    # 明确带仓库 ID 的手动任务按仓库互斥，其余配置写入和跨仓库操作保留全局互斥。
+    repository_writes: dict[str, int] = {}
 
     def pending_operations(active_runs: int = 0) -> int:
         """在同一事件循环内检查写请求与从请求中独立出去的长任务。"""
@@ -404,8 +406,6 @@ def create_app(
         nonlocal active_api_writes
         is_api = request.url.path.startswith("/api/") and request.url.path != "/api/health"
         if is_api:
-            if runtime.repository_migrating:
-                return JSONResponse({"detail": "仓库正在迁移，请稍后重试"}, status_code=409)
             token_env = manager.config.web.admin_token_env
             expected = os.getenv(token_env, "") if token_env else ""
             if token_env:
@@ -415,6 +415,17 @@ def create_app(
                 if not expected or supplied != expected:
                     return JSONResponse({"detail": "管理员认证失败"}, status_code=401)
         writing = is_api and request.method not in {"GET", "HEAD", "OPTIONS"}
+        scoped = re.fullmatch(
+            r"/api/(?:repositories/([^/]+)/(?:workspace/.+|preflight/start)"
+            r"|change-requests/([^/]+)/[0-9]+/(?:emit-discovered|trigger-latest-event))",
+            request.url.path,
+        ) if writing else None
+        repository_id = (scoped[1] or scoped[2]) if scoped else None
+        if (runtime.repository_migrating or runtime.activity.blocked) and (
+            (writing and (not repository_id or repository_id in runtime.activity.blocked))
+            or request.url.path.startswith("/api/config")
+        ):
+            return JSONResponse({"detail": "仓库正在迁移，请稍后重试"}, status_code=409)
         if writing:
             # 等待期仍可改配置、取消任务和入队。即将切换时封闭写入口。
             if runtime.restarting:
@@ -425,11 +436,17 @@ def create_app(
             )):
                 return JSONResponse(status_code=409, content={"detail": "后台正在等待更新，请稍后启动新任务"})
             active_api_writes += 1
+            if repository_id:
+                repository_writes[repository_id] = repository_writes.get(repository_id, 0) + 1
         try:
             return await call_next(request)
         finally:
             if writing:
                 active_api_writes -= 1
+                if repository_id:
+                    repository_writes[repository_id] -= 1
+                    if not repository_writes[repository_id]:
+                        del repository_writes[repository_id]
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(request: Request, exc: RequestValidationError):
@@ -517,14 +534,21 @@ def create_app(
 
         if not migrating:
             return await persist()
-        if active_api_writes > 1:
+        if active_api_writes - sum(repository_writes.values()) > 1:
             raise ValueError("还有管理操作正在处理，请稍后再迁移仓库")
-        with runtime.repository_maintenance():
-            if any(owner.has_active_operations() for owner in (
-                repository_initialization_manager, agent_workspace_warmup_manager,
-                manual_preflight_manager, diagnosis_retries,
-            )):
-                raise ValueError("工作区或本地 CI 正在运行，请等待完成后再迁移仓库")
+        new_id = kwargs.get("repository_id", target_id).strip()
+        for repo_id in dict.fromkeys((target_id, new_id)):
+            if repository_writes.get(repo_id):
+                raise ValueError(f"仓库 {repo_id} 正在处理手动操作，请在完成后重试")
+            for owner, operation in (
+                (repository_initialization_manager, "初始化 Git 仓库"),
+                (agent_workspace_warmup_manager, "预热工作区"),
+                (manual_preflight_manager, "执行手动 CI"),
+                (diagnosis_retries, "重新诊断 CI"),
+            ):
+                if owner.has_active_operations(repo_id):
+                    raise ValueError(f"仓库 {repo_id} 正在{operation}，请在完成后重试")
+        with runtime.repository_maintenance(target_id, new_id):
             result = await persist()
             repository_initialization_manager.forget_finished(target_id)
             agent_workspace_warmup_manager.forget_finished(target_id)

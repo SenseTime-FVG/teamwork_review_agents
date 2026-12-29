@@ -6425,8 +6425,8 @@ function RepositoriesView(props: {
           {migratingRepository
             ? <span>请将仓库 ID 或目录迁移与远端切换分开保存。</span>
             : switchingRemote.isolate
-            ? <span>后台空闲时校验目标权限。已有基础仓库将整体归档，包括本地分支、标签、暂存区和未提交文件。原目录改用新项目的独立克隆。</span>
-            : <span>后台空闲时校验目标权限。已有仓库会更新 origin 和远端分支，保留当前分支、暂存区和本地修改。</span>}
+            ? <span>本仓库空闲时校验目标权限，其他仓库可继续运行。已有基础仓库将整体归档，包括本地分支、标签、暂存区和未提交文件。原目录改用新项目的独立克隆。</span>
+            : <span>本仓库空闲时校验目标权限，其他仓库可继续运行。已有仓库会更新 origin 和远端分支，保留当前分支、暂存区和本地修改。</span>}
           {switchingRemote.isolate && <span>旧 MR / PR、待处理任务、CI 日志和缓存将移至本地归档。新项目沿用当前仓库 ID 和规则，重新扫描。</span>}
         </div>
       )}
@@ -6435,7 +6435,7 @@ function RepositoriesView(props: {
           <strong>保存时迁移仓库</strong>
           {draftId.trim() !== originalRepository.id && <span>ID：{originalRepository.id} → {draftId.trim() || "待填写"}，同步更新规则与历史关联。</span>}
           <span>目录：{originalRepository.workspace} → {draftRepository.workspace}</span>
-          <span>后台空闲时执行；保留提交和未提交文件，目标已存在时拒绝覆盖。成功后不保留旧目录。</span>
+          <span>本仓库空闲时执行，其他仓库可继续运行。保留提交和未提交文件，目标已存在时拒绝覆盖。成功后不保留旧目录。</span>
         </div>
       )}
       {referencingRuleNames.length > 0 && !creating && (

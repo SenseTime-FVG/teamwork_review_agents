@@ -157,17 +157,17 @@ class DiagnosisRetryManager:
     """管理显式发起的诊断，不重新入队原事件或启动 Preflight。"""
 
     def __init__(self) -> None:
-        self._tasks: dict[asyncio.Task[None], AgentExecutor] = {}
+        self._tasks: dict[asyncio.Task[None], tuple[str, AgentExecutor]] = {}
 
-    def has_active_operations(self) -> bool:
+    def has_active_operations(self, repository_id: str | None = None) -> bool:
         """后台更新和仓库迁移须等待诊断及评论收尾。"""
 
-        return bool(self._tasks)
+        return any(repository_id is None or repo == repository_id for repo, _ in self._tasks.values())
 
     async def close(self) -> None:
         """停止新的模型请求，等待已有诊断写入终态。"""
 
-        for executor in self._tasks.values():
+        for _, executor in self._tasks.values():
             executor.begin_shutdown()
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
@@ -207,6 +207,6 @@ class DiagnosisRetryManager:
                 )
 
         task = asyncio.create_task(execute(), name=f"ci-diagnosis:{run_id}:{attempt}")
-        self._tasks[task] = executor
+        self._tasks[task] = (repository.id, executor)
         task.add_done_callback(self._tasks.pop)
         return attempt

@@ -1378,7 +1378,7 @@ class PreflightExecutor:
             lock_key = f"preflight-status:github:{github_key}"
         async with ResourceLease(
             self.store, [lock_key],
-            f"preflight-status:{uuid.uuid4()}", ttl_seconds=self.config.runtime.lock_ttl_seconds,
+            f"preflight-status:{uuid.uuid4()}", repository_id=repository.id, ttl_seconds=self.config.runtime.lock_ttl_seconds,
             timeout_seconds=self.config.runtime.lock_timeout_seconds,
         ) as lease:
             if github_key and number is not None and state in {"pending", "running"}:

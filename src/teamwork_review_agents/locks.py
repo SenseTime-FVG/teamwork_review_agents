@@ -31,6 +31,7 @@ class ResourceLease:
         ttl_seconds: int,
         timeout_seconds: int,
         cancel_check: Callable[[], bool] | None = None,
+        repository_id: str | None = None,
     ) -> None:
         self.store = store
         self.resource_keys = sorted(set(resource_keys))
@@ -38,6 +39,7 @@ class ResourceLease:
         self.ttl_seconds = ttl_seconds
         self.timeout_seconds = timeout_seconds
         self.cancel_check = cancel_check
+        self.repository_id = repository_id
         self.lost = False
         self._heartbeat_task: asyncio.Task[None] | None = None
 
@@ -53,6 +55,7 @@ class ResourceLease:
                 self.resource_keys,
                 self.owner,
                 self.ttl_seconds,
+                self.repository_id,
             )
             if acquired:
                 self.adopt()

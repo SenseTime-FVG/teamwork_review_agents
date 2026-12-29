@@ -89,12 +89,13 @@ def _directory_size(path: Path) -> int:
 class RepositoryInitializationManager:
     """在管理服务进程内编排基础仓库操作。"""
 
-    def has_active_operations(self) -> bool:
+    def has_active_operations(self, repository_id: str | None = None) -> bool:
         """迁移前确认没有仍持有旧配置的手动 Git 任务。"""
 
         return any(
             item.task is not None and not item.task.done()
-            for item in self._operations.values()
+            for key, item in self._operations.items()
+            if repository_id is None or key == repository_id
         )
 
     def forget_finished(self, repository_id: str) -> None:

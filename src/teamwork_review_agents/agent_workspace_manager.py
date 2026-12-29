@@ -109,12 +109,13 @@ class AgentWorkspaceWarmup:
 class AgentWorkspaceWarmupManager:
     """编排默认分支准备步骤，并复用正常 Agent 的快照实现。"""
 
-    def has_active_operations(self) -> bool:
+    def has_active_operations(self, repository_id: str | None = None) -> bool:
         """迁移前确认依赖预热任务已经全部收尾。"""
 
         return any(
             item.task is not None and not item.task.done()
-            for item in self._operations.values()
+            for key, item in self._operations.items()
+            if repository_id is None or key == repository_id
         )
 
     def forget_finished(self, repository_id: str) -> None:
