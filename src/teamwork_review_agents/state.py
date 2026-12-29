@@ -2339,19 +2339,42 @@ class StateStore:
             ).fetchone()
         return {**dict(row), "cleanup_only": bool(row["cleanup_only"])} if row else None
 
+    @staticmethod
+    def preflight_log_delivery_key(run_id: str, ci_attempt: int) -> str:
+        """同次执行的投递领取和终态结算使用同一把租约。"""
+
+        return f"ci-log-delivery:{run_id}:{ci_attempt}"
+
     def update_preflight_log_delivery(
         self, run_id: str, ci_attempt: int, *, status: str, attempts: int,
         error: str | None = None, next_attempt_at: float = 0,
-        expected_revision: int | None = None,
-    ) -> None:
-        """持久化独立任务的有限重试状态，任何结果均不改动 CI 记录。"""
+        expected_revision: int | None = None, lease_owner: str | None = None,
+    ) -> bool:
+        """在同一事务内更新投递和中断的上传，拒绝已失去租约或版本过期的工作器。"""
 
         with self.connect() as connection:
-            connection.execute(
+            if lease_owner is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                if not connection.execute(
+                    "SELECT 1 FROM resource_locks WHERE resource_key=? AND owner=? AND expires_at>?",
+                    (self.preflight_log_delivery_key(run_id, ci_attempt), lease_owner, time.time()),
+                ).fetchone():
+                    return False
+            updated = connection.execute(
                 """UPDATE preflight_log_deliveries SET status=?, attempts=?, error=?, next_attempt_at=?
                 WHERE run_id=? AND ci_attempt=? AND (? IS NULL OR revision=?)""",
                 (status, attempts, error, next_attempt_at, run_id, ci_attempt, expected_revision, expected_revision),
             )
+            if not updated.rowcount:
+                return False
+            if status in {"failed", "obsolete", "completed"}:
+                # 首卷登记前也可能中断。投递完成不代表残留上传成功，保留分卷及布局供精确清理。
+                connection.execute(
+                    """UPDATE preflight_log_uploads SET status=?, error=?, updated_at=?
+                    WHERE run_id=? AND ci_attempt=? AND status='uploading'""",
+                    ("failed" if status == "failed" else "obsolete", error, time.time(), run_id, ci_attempt),
+                )
+            return True
 
     def get_preflight_log_upload(self, run_id: str) -> dict[str, Any] | None:
         """只读取本次执行尝试的附件，避免基础设施重试复用旧日志。"""

@@ -37,9 +37,9 @@ class PreflightLogWorker:
         run_id, ci_attempt = job["run_id"], job["ci_attempt"]
         try:
             async with ResourceLease(
-                self.store, [f"ci-log-delivery:{run_id}:{ci_attempt}"],
+                self.store, [self.store.preflight_log_delivery_key(run_id, ci_attempt)],
                 f"ci-log-delivery:{uuid.uuid4()}", ttl_seconds=60, timeout_seconds=0,
-            ):
+            ) as lease:
                 current = await asyncio.to_thread(self.store.get_preflight_log_delivery, run_id)
                 if not current or current["ci_attempt"] != ci_attempt or current["status"] not in {"queued", "running"}:
                     return
@@ -48,15 +48,17 @@ class PreflightLogWorker:
                     await asyncio.to_thread(
                         self.store.update_preflight_log_delivery, run_id, ci_attempt,
                         status="failed", attempts=current["attempts"], error="附件发布已达到重试上限",
-                        expected_revision=revision,
+                        expected_revision=revision, lease_owner=lease.owner,
                     )
                     return
                 attempts = current["attempts"] + 1
-                await asyncio.to_thread(
+                claimed = await asyncio.to_thread(
                     self.store.update_preflight_log_delivery, run_id, ci_attempt,
                     status="running", attempts=attempts,
-                    expected_revision=revision,
+                    expected_revision=revision, lease_owner=lease.owner,
                 )
+                if not claimed:
+                    return
                 config = self.config_getter()
                 try:
                     status = await PreflightExecutor(config, self.store).deliver_log_attachment(run_id, ci_attempt)
@@ -64,7 +66,7 @@ class PreflightLogWorker:
                         self.store.update_preflight_log_delivery, run_id, ci_attempt,
                         status=status, attempts=attempts,
                         error="日志附件上传失败，详情见上传记录" if status == "failed" else None,
-                        expected_revision=revision,
+                        expected_revision=revision, lease_owner=lease.owner,
                     )
                 except Exception as exc:
                     repository = next(repo for repo in config.repositories if repo.id == job["repository_id"])
@@ -78,7 +80,7 @@ class PreflightLogWorker:
                         self.store.update_preflight_log_delivery, run_id, ci_attempt,
                         status="queued" if attempts < MAX_DELIVERY_ATTEMPTS else "failed",
                         attempts=attempts, error=error, next_attempt_at=time.time() + 5 * attempts,
-                        expected_revision=revision,
+                        expected_revision=revision, lease_owner=lease.owner,
                     )
                     await asyncio.to_thread(
                         self.store.append_preflight_log, run_id, stream="stderr",
