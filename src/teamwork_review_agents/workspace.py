@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ class WorkspaceCancelled(WorkspaceError):
 
 
 class WorkspaceSnapshotSuperseded(WorkspaceError):
-    """表示事件快照提交已被远端更新取代且无法再获取。"""
+    """表示事件快照已被远端更新取代，本次检出不能继续使用旧提交。"""
 
     def __init__(self, expected_head: str, current_head: str) -> None:
         self.expected_head = expected_head
@@ -1214,6 +1215,7 @@ def prepare_change_request_workspace(
     progress_callback: GitProgressCallback | None = None,
     acceleration: GitAcceleration | None = None,
     queued_at: float | None = None,
+    require_current_head: bool = False,
 ) -> str:
     """更新远端引用并准备 MR/PR head，但不切换用户当前分支。"""
 
@@ -1274,6 +1276,13 @@ def prepare_change_request_workspace(
         if current_ref.returncode == 0:
             current_head = current_ref.stdout.strip()
 
+    if require_current_head:
+        # 强制重跑只接受本次抓取确认的完整提交号，不能用缓存的旧对象替代远端引用。
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", current_head):
+            raise WorkspaceError("强制重跑前无法确认 MR/PR 当前 Head，请检查远端引用和访问权限")
+        if current_head != snapshot.head_sha:
+            raise WorkspaceSnapshotSuperseded(snapshot.head_sha, current_head)
+
     existing_commit = _run_git(
         ["-C", str(workspace), "cat-file", "-e", f"{snapshot.head_sha}^{{commit}}"],
         check=False,
@@ -1332,6 +1341,7 @@ def temporary_change_request_worktree(
     initialization_timeout_seconds: int = 1800,
     cancel_check: GitCancelCheck | None = None,
     progress_callback: GitProgressCallback | None = None,
+    require_current_head: bool = False,
 ) -> Iterator[Path]:
     """在临时 worktree 中检出准确的 MR/PR Head，并在退出时清理。"""
 
@@ -1343,6 +1353,7 @@ def temporary_change_request_worktree(
         initialization_timeout_seconds=initialization_timeout_seconds,
         cancel_check=cancel_check,
         progress_callback=progress_callback,
+        require_current_head=require_current_head,
     )
     workspace = repository.workspace.resolve()
     with temporary_directory(

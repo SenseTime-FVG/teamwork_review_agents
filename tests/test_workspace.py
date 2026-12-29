@@ -877,7 +877,7 @@ def test_temporary_change_request_worktree_uses_event_sha_after_force_push(
         number=7,
         head_sha=event_head,
     )
-    prepare_change_request_workspace(provider, repository, snapshot)
+    change_ref = prepare_change_request_workspace(provider, repository, snapshot, require_current_head=True)
 
     run_git("reset", "--hard", "origin/main", cwd=source)
     (source / "feature.txt").write_text("强推后的新提交\n", encoding="utf-8")
@@ -887,11 +887,18 @@ def test_temporary_change_request_worktree_uses_event_sha_after_force_push(
     run_git("push", "--force", "origin", "HEAD:refs/pull/7/head", cwd=source)
     assert current_head != event_head
 
+    # 强制重跑必须在写回旧引用前停止，即使旧对象仍在工作仓库中。
+    with pytest.raises(WorkspaceSnapshotSuperseded) as exc:
+        with temporary_change_request_worktree(provider, repository, snapshot, require_current_head=True):
+            pytest.fail("过期的强制重跑不应创建工作区")
+    assert (exc.value.expected_head, exc.value.current_head) == (event_head, current_head)
+    assert run_git("rev-parse", change_ref, cwd=workspace) == current_head
+
+    # 相同输入的普通历史重放仍可检出旧对象。
     with temporary_change_request_worktree(provider, repository, snapshot) as checkout:
         assert run_git("rev-parse", "HEAD", cwd=checkout) == event_head
         assert (checkout / "feature.txt").read_text(encoding="utf-8") == "旧提交\n"
 
-    change_ref = "refs/teamwork/change-requests/7/head"
     assert run_git("rev-parse", change_ref, cwd=workspace) == event_head
 
 
