@@ -15,7 +15,7 @@ from teamwork_review_agents.model_provider_client import ExternalModelClient
 from teamwork_review_agents.model_provider_credentials import ModelProviderCredentialStore
 from teamwork_review_agents.model_provider_runtime import resolve_model_plan
 from teamwork_review_agents.model_tools import ModelToolExecutor
-from teamwork_review_agents.review_progress import ReviewProgress
+from teamwork_review_agents.review_progress import ReviewProgress, review_progress_tool
 from teamwork_review_agents.tool_results import ToolResultStore
 from test_agent_acceleration import _reader, git, remote
 from test_context_compaction import _is_summary, _response, _settings
@@ -65,8 +65,10 @@ async def test_all_diff_pages_required(reader, progress, store):
     """工作目录未提交改动不进入差异，不能跳页，也不能仅凭到达末页发通过评论。"""
 
     (reader.repository.workspace / "feature").write_text("工作目录修改")
+    complete = {"action": "complete", "standards_checked": True, "consistency_checked": True,
+                "related_paths": "no_confirmed_defect"}
     with pytest.raises(ValueError):
-        await progress.execute({"action": "complete", "standards_checked": True, "consistency_checked": True}, reader, store)
+        await progress.execute(complete, reader, store)
     page = await progress.execute({"action": "next"}, reader, store)
     assert "feature 7" in page["diff"] and "工作目录修改" not in page["diff"]
     assert page["last"]
@@ -76,15 +78,39 @@ async def test_all_diff_pages_required(reader, progress, store):
         await progress.execute({"action": "next", "reviewed_page": "错误标识"}, reader, store)
     assert progress.offset == 0
     done = await progress.execute({"action": "next", "reviewed_page": page["page_id"]}, reader, store)
-    assert done["diff_complete"]
-    with pytest.raises(ValueError):
-        await progress.execute({"action": "complete", "standards_checked": True}, reader, store)
-    await progress.execute({"action": "complete", "standards_checked": True, "consistency_checked": True}, reader, store)
+    assert done["diff_complete"] and "no_confirmed_defect" in done["next"]
+    for field in ("standards_checked", "consistency_checked"):
+        with pytest.raises(ValueError):
+            await progress.execute({**complete, field: False}, reader, store)
+    # 没有确认缺陷可在原有完成调用中直接登记，不要求额外取证。
+    await progress.execute(complete, reader, store)
     progress.require_ready(final=False, managed=True)
     with pytest.raises(ValueError):
         progress.require_ready(final=True, managed=True)
     progress.observe("publish_comment", {"comment_id": "1"})
     progress.require_ready(final=True, managed=True)
+
+
+async def test_related_paths_required_before_publish_or_finish(reader, progress, store):
+    """确认末页后遗漏复核结果时，保留页进度并拦截评论与直接结束。"""
+
+    field = review_progress_tool()["parameters"]["properties"]["related_paths"]
+    assert set(field["enum"]) == {"checked", "no_confirmed_defect"}
+    page = await progress.execute({"action": "next"}, reader, store)
+    assert page["last"]
+    complete = {"action": "complete", "standards_checked": True, "consistency_checked": True}
+    for extra in ({"reviewed_page": page["page_id"]}, {"related_paths": True}, {"related_paths": "pending"}):
+        with pytest.raises(ValueError, match="related_paths"):
+            await progress.execute({**complete, **extra}, reader, store)
+        assert not progress.outcome and progress.pages == 1 and progress.offset == progress.size
+        for final in (False, True):
+            with pytest.raises(ValueError, match="related_paths"):
+                progress.require_ready(final=final, managed=False)
+
+    # 同轮补交只提交完成条件，不重读差异，也不要求列出检查清单。
+    result = await progress.execute({**complete, "related_paths": "checked"}, reader, store)
+    assert result["outcome"] == "complete" and result["pages"] == 1
+    progress.require_ready(final=False, managed=True)
 
 
 async def test_replay_and_long_lines_do_not_skip_bytes(progress, store, reader, monkeypatch):
@@ -205,8 +231,9 @@ async def test_optional_tests_cannot_end_review(reader, progress, store, monkeyp
     assert result["outcome"] == "unavailable" and result["remaining_bytes"] is None
 
 
-async def test_model_must_resume_review_after_compaction(reader, monkeypatch):
-    """模拟提前发评、无工具结束和摘要丢失页标识；全量复核后只发布一次。"""
+@pytest.mark.parametrize("related_paths", ["checked", "no_confirmed_defect"])
+async def test_model_must_resume_review_after_compaction(reader, monkeypatch, related_paths):
+    """压缩后继续读页。缺陷复核允许补交，无缺陷直接完成，均只发布一次。"""
 
     config = reader.config
     config.runtime.context_compaction = _settings(tool_output_inline_bytes=4096, keep_recent_rounds=0)
@@ -224,6 +251,8 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch):
     source = "a" * 14000
     receipts = []
     reads = []
+    comment = "同一缺陷影响两个入口，审核未通过" if related_paths == "checked" else "未发现阻塞问题，审核通过"
+    corrections = []
 
     async def read(self, sink):
         """只有首轮读取固定差异，摘要后复用本次脱敏副本。"""
@@ -266,7 +295,7 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch):
         if published:
             return _response("审核完成")
         if "登记结果 complete" in body["instructions"]:
-            return tool("publish_comment", body="未发现阻塞问题，审核通过")
+            return tool("publish_comment", body=comment)
         if i == 5:
             # 模拟供应商要求本轮上下文压缩，压缩后仍须从已确认字节继续。
             return httpx.Response(400, json={"error": {"code": "context_length_exceeded", "message": "上下文超限"}})
@@ -275,7 +304,13 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch):
             return tool(action="next")
         result = json.loads(last["output"])
         if result.get("diff_complete"):
-            return tool(action="complete", standards_checked=True, consistency_checked=True)
+            if related_paths == "checked":
+                # 模拟漏填的新字段，先验证运行器确实拒绝旧格式。
+                return tool(action="complete", standards_checked=True, consistency_checked=True)
+            return tool(action="complete", standards_checked=True, consistency_checked=True, related_paths=related_paths)
+        if "related_paths" in result.get("error", ""):
+            corrections.append(i)
+            return tool(action="complete", standards_checked=True, consistency_checked=True, related_paths=related_paths)
         if "page_id" in result:
             receipts.append(result["page"])
             return tool(action="next", reviewed_page=result["page_id"])
@@ -295,4 +330,5 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch):
     assert reads == [1] and summaries and receipts == [1, 2, 3, 4]
     assert any("压缩时的审核进度" in json.dumps(request["input"], ensure_ascii=False) for request in requests)
     assert any(kind == "review.continue" for kind, _ in logs)
-    assert published == ["未发现阻塞问题，审核通过"]
+    assert len(corrections) == (1 if related_paths == "checked" else 0)
+    assert published == [comment]

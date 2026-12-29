@@ -17,6 +17,15 @@ if TYPE_CHECKING:
     from .tool_results import ToolResultStore
 
 
+# 复核结果随原有完成调用提交，未确认缺陷时无需额外取证或列举检查项。
+_RELATED_PATHS = ("checked", "no_confirmed_defect")
+_COMPLETE_HINT = (
+    "完成适用标准、Skill 和一致性审核后调用 complete，standards_checked 和 consistency_checked 均设为 true。"
+    "related_paths 必填。有已确认缺陷时，按根因复核同类入口和调用链的正常、异常、重试及恢复路径后填 checked，"
+    "未确认缺陷直接填 no_confirmed_defect。"
+)
+
+
 def review_progress_tool() -> dict[str, Any]:
     """位置只能由服务端递进；不给模型指定路径、提交、偏移或声明任意完成比例的入口。"""
 
@@ -24,13 +33,17 @@ def review_progress_tool() -> dict[str, Any]:
         "type": "function", "name": "review_progress",
         "description": (
             "通用审核必用。next 读取当前完整 diff 的下一页；核对后以 reviewed_page 回传该页 page_id 并取下一页。"
-            "省略标识重读未确认页。全部核对后调用 complete 确认标准及一致性审核。"
+            "省略标识重读未确认页。全部核对后调用 complete 确认标准、关联路径及一致性审核。"
             "仅遇明确提前结束条件才可 stop，须提供 reason、evidence；引用命令证据时用 quote 摘录最近一次命令的原始结果。"
         ),
         "parameters": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
             "action": {"type": "string", "enum": ["next", "complete", "stop"]},
             "reviewed_page": {"type": "string"},
             "standards_checked": {"type": "boolean"}, "consistency_checked": {"type": "boolean"},
+            "related_paths": {
+                "type": "string", "enum": list(_RELATED_PATHS),
+                "description": "仅 complete 必填。checked 表示已逐个根因复核关联路径，no_confirmed_defect 表示未确认缺陷。",
+            },
             "reason": {"type": "string", "enum": ["gate", "skip", "configuration", "unavailable"]},
             "evidence": {"type": "string"}, "quote": {"type": "string"},
         }},
@@ -127,12 +140,14 @@ class ReviewProgress:
         if self.outcome:
             return f"审核登记结果 {self.outcome}。复核两端版本后按实际范围发布结论。"
         reminder = "提前结束已被拒绝，请调用工具继续审核。" if self.final_rejected else ""
-        return reminder + (
+        progress = (
             f"本轮 review_progress 已确认 {self.pages} 页，{self.offset}/"
             f"{self.size if self.file else '未知'} 字节。"
-            "用 next 继续，丢失页标识时不带 reviewed_page 重读。核对完毕后调用 complete。"
-            "登记前不得发布或直接结束。"
         )
+        # 末页确认后遇到压缩或补交时，只提示剩余检查，不要求重新读页。
+        step = (_COMPLETE_HINT if self.file is not None and self.offset == self.size
+                else "用 next 继续，丢失页标识时不带 reviewed_page 重读。核对完毕后调用 complete。")
+        return reminder + progress + step + "登记前不得发布或直接结束。"
 
     def require_ready(self, *, final: bool, managed: bool) -> None:
         """托管评论和无工具最终回答共用准入判断，防止被拒绝后直接退出。"""
@@ -185,12 +200,13 @@ class ReviewProgress:
         if action == "complete":
             if self.file is None or self.offset != self.size:
                 raise ValueError("差异尚未逐页核对完毕。" + self.hint())
-            if args.get("standards_checked") is not True or args.get("consistency_checked") is not True:
-                raise ValueError("请先完成通用标准、适用 Skill 和一致性审核，再同时确认两项检查")
+            if (args.get("standards_checked") is not True or args.get("consistency_checked") is not True
+                    or args.get("related_paths") not in _RELATED_PATHS):
+                raise ValueError("差异已核对，无需再传 reviewed_page。" + _COMPLETE_HINT)
             self.outcome = "complete"
             return {"outcome": self.outcome, "pages": self.pages}
         if self.offset == self.size:
-            return {"diff_complete": True, "pages": self.pages, "next": "检查适用标准和一致性后调用 complete"}
+            return {"diff_complete": True, "pages": self.pages, "next": _COMPLETE_HINT}
         return self._page()
 
     def _page(self) -> dict[str, Any]:
