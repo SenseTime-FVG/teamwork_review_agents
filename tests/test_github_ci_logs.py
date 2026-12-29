@@ -641,6 +641,7 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
         connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN inline_body")
         connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN layout_key")
         connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN comment_body_bytes")
+        connection.execute("ALTER TABLE preflight_log_uploads DROP COLUMN artifact_count")
         connection.execute("ALTER TABLE preflight_log_deliveries DROP COLUMN revision")
         connection.execute("ALTER TABLE preflight_log_deliveries DROP COLUMN cleanup_only")
         connection.execute("ALTER TABLE preflight_runs DROP COLUMN github_report_only")
@@ -654,6 +655,7 @@ def test_github_legacy_upload_table_adds_inline_material_without_losing_url(gith
     assert record["inline_body"] == ""
     assert record["layout_key"] == ""
     assert record["comment_body_bytes"] == 0
+    assert record["artifact_count"] is None
     # 升级不能把普通未发布的历史运行解释为共享门禁下已获准的异常报告。
     assert not case.store.get_preflight_run(case.result.run_id)["github_report_only"]
     case.store.enqueue_preflight_log_delivery(case.result.run_id)
@@ -1159,6 +1161,66 @@ async def test_github_cleanup_only_after_new_links(github_logs, monkeypatch, com
     assert case.store.get_preflight_log_upload("rerun")["status"] == "completed"
     assert case.remote.delete_ci_artifact.await_count == len(old)
     assert len(case.comments) == int(comments)
+
+
+@pytest.mark.parametrize("failure", ["link", "cleanup"])
+async def test_shrinking_retry_keeps_published_volumes(github_logs, monkeypatch, failure):
+    """同一尝试因新脱敏配置从三卷变一卷，发布前保留尾卷，清理重试保留当前入口。"""
+
+    case = github_logs
+    run_id = case.result.run_id
+    secret = "sensitive-" + "x" * 90
+    _use_short_log(case, (secret + "\n") * 2500)
+    monkeypatch.setattr("teamwork_review_agents.github_ci_logs.ARTIFACT_BYTES", 96 * 1024)
+    worker = PreflightLogWorker(lambda: case.config, case.store)
+    await PreflightExecutor(case.config, case.store)._publish_terminal_result(case.repository, case.result)
+    save = case.store.save_preflight_log_upload
+
+    def interrupt(*args, **fields):
+        """各卷均已登记，但保存整个目录时中断。"""
+
+        if fields["status"] == "completed":
+            raise OSError("模拟目录保存失败")
+        save(*args, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.store, "save_preflight_log_upload", interrupt)
+        await worker.drain()
+    assert len(case.artifacts) == 3
+    first = next(iter(case.artifacts))
+    case.repository.environment["NEW_SECRET"] = EnvironmentVariable(value=secret, secret=True)
+    if failure == "link":
+        case.remote.set_commit_status.side_effect = ProviderError("补链失败")
+    else:
+        remove = case.remote.delete_ci_artifact.side_effect
+
+        async def fail_second(*args, **kwargs):
+            """保留最后一卷供重启后续清。"""
+
+            if len(case.artifacts) == 2:
+                raise ProviderError("清理中断")
+            await remove(*args, **kwargs)
+
+        case.remote.delete_ci_artifact.side_effect = fail_second
+    case.store.update_preflight_log_delivery(run_id, 1, status="queued", attempts=1)
+    await worker.drain()
+    current = case.store.get_preflight_log_upload(run_id)
+    assert current["status"] == "completed" and current["artifact_count"] == 1
+    assert current["url"] in case.comments["1"] and secret not in case.artifacts[first]
+    if failure == "link":
+        case.remote.delete_ci_artifact.assert_not_awaited()
+        assert len(case.artifacts) == 3
+        case.remote.set_commit_status.side_effect = None
+    else:
+        assert len(case.artifacts) == 2
+        case.remote.delete_ci_artifact.side_effect = remove
+    case.store.update_preflight_log_delivery(run_id, 1, status="queued", attempts=2)
+    await PreflightLogWorker(lambda: case.config, StateStore(case.store.path)).drain()
+    assert case.store.get_preflight_log_delivery(run_id)["status"] == "completed"
+    assert list(case.artifacts) == [first]
+    assert list(case.store.preflight_log_artifacts(run_id, 1)) == [1]
+    assert case.store.get_preflight_log_upload(run_id) == current
+    assert case.remote.put_ci_artifact.await_count == 4
 
 
 async def test_github_cleanup_retry_preserves_live_report(github_logs, monkeypatch):

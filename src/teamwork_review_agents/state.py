@@ -507,6 +507,7 @@ class StateStore:
                     url TEXT,
                     inline_body TEXT NOT NULL DEFAULT '',
                     layout_key TEXT NOT NULL DEFAULT '',
+                    artifact_count INTEGER,
                     comment_body_bytes INTEGER NOT NULL DEFAULT 0,
                     error TEXT,
                     updated_at REAL NOT NULL,
@@ -516,6 +517,8 @@ class StateStore:
             """)
             self._ensure_column(connection, "preflight_log_uploads", "inline_body", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(connection, "preflight_log_uploads", "layout_key", "TEXT NOT NULL DEFAULT ''")
+            # 旧目录可能只展示搜索入口，无法从评论还原卷数，空值表示保留同次全部登记。
+            self._ensure_column(connection, "preflight_log_uploads", "artifact_count", "INTEGER")
             self._ensure_column(connection, "preflight_log_uploads", "comment_body_bytes", "INTEGER NOT NULL DEFAULT 0")
             # 只保存各卷摘要和入口，日志正文沿用原始记录，清理运行时级联删除。
             connection.execute("""
@@ -2393,6 +2396,7 @@ class StateStore:
         attempts: int, url: str | None = None, error: str | None = None,
         inline_body: str = "",
         layout_key: str = "",
+        artifact_count: int | None = None,
         comment_body_bytes: int = 0,
     ) -> None:
         """附件的传输状态独立于 CI 终态，失败不能改写测试结论。"""
@@ -2400,15 +2404,17 @@ class StateStore:
         with self.connect() as connection:
             connection.execute(
                 """INSERT INTO preflight_log_uploads
-                (run_id, ci_attempt, status, attempts, url, error, updated_at, inline_body, layout_key, comment_body_bytes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (run_id, ci_attempt, status, attempts, url, error, updated_at, inline_body, layout_key,
+                 artifact_count, comment_body_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, ci_attempt) DO UPDATE SET
                 status=excluded.status, attempts=excluded.attempts, url=excluded.url,
                 error=excluded.error, updated_at=excluded.updated_at, inline_body=excluded.inline_body,
-                layout_key=excluded.layout_key,
+                layout_key=excluded.layout_key, artifact_count=excluded.artifact_count,
                 comment_body_bytes=CASE WHEN excluded.comment_body_bytes>0 THEN excluded.comment_body_bytes
                     ELSE preflight_log_uploads.comment_body_bytes END""",
-                (run_id, ci_attempt, status, attempts, url, error, time.time(), inline_body, layout_key, comment_body_bytes),
+                (run_id, ci_attempt, status, attempts, url, error, time.time(), inline_body, layout_key,
+                 artifact_count, comment_body_bytes),
             )
 
     def preflight_log_artifacts(self, run_id: str, ci_attempt: int) -> dict[int, tuple[str, str]]:
@@ -2470,19 +2476,24 @@ class StateStore:
             ).fetchone() is not None
 
     def obsolete_preflight_artifacts(self, run: dict, layout_key: str) -> list[dict[str, Any]]:
-        """只查本 PR 已登记的旧卷，保留当前失败报告的所有卷及相同入口。"""
+        """同次重传按连续卷号保留新报告，其他运行也不能删除新报告正在使用的链接。"""
 
         with self.connect() as connection:
             rows = connection.execute(
-                """SELECT a.*, r.head_sha FROM preflight_runs AS r
+                """WITH active AS (
+                    SELECT part, preflight_log_artifacts.url AS url FROM preflight_log_artifacts
+                    JOIN preflight_log_uploads USING (run_id, ci_attempt)
+                    WHERE run_id=:keep AND ci_attempt=:attempt
+                      AND (artifact_count IS NULL OR part<=artifact_count)
+                )
+                SELECT a.*, r.head_sha, (a.run_id IS :keep AND a.ci_attempt=:attempt) AS same_attempt
+                FROM preflight_runs AS r
                 JOIN preflight_log_uploads AS u ON u.run_id=r.run_id
                 JOIN preflight_log_artifacts AS a ON a.run_id=u.run_id AND a.ci_attempt=u.ci_attempt
                 WHERE r.repository_id=:repo AND r.number=:number AND r.trigger_source='event' AND u.layout_key=:layout
-                AND NOT (a.run_id IS :keep AND a.ci_attempt=:attempt)
-                AND NOT EXISTS (
-                    SELECT 1 FROM preflight_log_artifacts AS keep
-                    WHERE keep.run_id=:keep AND keep.ci_attempt=:attempt AND keep.url!='' AND keep.url=a.url
-                ) ORDER BY a.url=''""",
+                AND NOT (a.run_id IS :keep AND a.ci_attempt=:attempt AND a.part IN (SELECT part FROM active))
+                AND a.url NOT IN (SELECT url FROM active WHERE url!='')
+                ORDER BY a.url=''""",
                 {"repo": run["repository_id"], "number": run["number"], "layout": layout_key,
                  "keep": run["run_id"] if run["status"] != "success" else None, "attempt": run["attempts"]},
             ).fetchall()
@@ -2497,7 +2508,8 @@ class StateStore:
                 WHERE run_id=:run_id AND ci_attempt=:ci_attempt AND part=:part AND url=:url
                   AND digest=:digest AND upload_scope=:upload_scope""", artifact,
             )
-            if deleted.rowcount:
+            # 同次缩卷仅撤销多余分卷，当前入口和投递重试仍依赖已完成的上传记录。
+            if deleted.rowcount and not artifact["same_attempt"]:
                 connection.execute(
                     """UPDATE preflight_log_uploads SET status='obsolete', url=NULL, inline_body='', updated_at=?
                     WHERE run_id=? AND ci_attempt=?""", (time.time(), artifact["run_id"], artifact["ci_attempt"]),

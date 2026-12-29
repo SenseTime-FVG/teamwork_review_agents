@@ -254,12 +254,12 @@ async def ensure_github_log_report(
         # 卷号放在侧栏可见的开头，同一执行的各卷使用相同后缀，方便搜索。
         run_tag = stable_hash(run_id, attempt)[:12]
 
-        async def save(status: str, **fields: str) -> None:
+        async def save(status: str, *, artifact_count: int | None = None, **fields: str) -> None:
             """状态与链接绑定执行尝试，不能更新到下一次运行。"""
 
             await asyncio.to_thread(
                 store.save_preflight_log_upload, run_id, attempt, status=status, attempts=tries,
-                layout_key=ARTIFACT_LAYOUT, **fields,
+                layout_key=ARTIFACT_LAYOUT, artifact_count=artifact_count, **fields,
             )
 
         await save("uploading")
@@ -296,7 +296,9 @@ async def ensure_github_log_report(
                 if not await asyncio.to_thread(_is_current, store, repository, run):
                     await save("obsolete")
                     return None
-                await save("completed", url=urls[0], inline_body=_report_links(urls, run_tag))
+                # 卷号从 1 连续递增。与入口原子保存实际卷数，补链成功后才允许清理旧尾卷。
+                await save("completed", url=urls[0], inline_body=_report_links(urls, run_tag),
+                           artifact_count=len(urls))
                 return urls[0]
         except Exception as exc:
             await save("failed", error=redactor.text(str(exc) or type(exc).__name__))
