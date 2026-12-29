@@ -16,6 +16,7 @@ from typing import Any
 
 from .config import AppConfig, RepositoryConfig
 from .filesystem import remove_tree
+from .github_artifact_scope import upgrade_artifact_scopes
 from .models import stable_hash
 from .preflight_cache import repository_cache_root
 from .repository_archive import archive_repository
@@ -798,6 +799,9 @@ def migrate_repository(
             if archive:
                 archive.mkdir(mode=0o700, parents=True)
                 archive_repository(connection, old, archive / "history.sqlite3")
+            elif remote_config and config.providers[old.provider].kind == "github":
+                # 同一实例同一项目才允许用旧配置核验上传目标，切换失败随主事务回滚。
+                upgrade_artifact_scopes(connection, old.id, config.providers[old.provider].base_url, old.project)
             for move in journal["moves"]:
                 if not move["exists"]:
                     continue

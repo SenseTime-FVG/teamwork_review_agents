@@ -14,7 +14,7 @@ from .config import AppConfig, RepositoryConfig
 from .environment import resolve_provider_token
 from .git_auth import git_credential_context
 from .process_control import hidden_process_options
-from .project_access import project_read_error, project_request
+from .project_access import project_path_key, project_read_error, project_request
 from .quick_setup import validate_repository_address
 from .repository_sync import ProjectCheckError, RepositorySync
 from .workspace import _run_git, repository_clone_url
@@ -26,17 +26,11 @@ def remote_changed(old: RepositoryConfig, new: RepositoryConfig) -> bool:
     return (old.provider, old.project, old.clone_url) != (new.provider, new.project, new.clone_url)
 
 
-def _project_path(kind: str, project: str) -> str:
-    """GitHub 所有者和仓库名不区分大小写，其他平台沿用完整路径。"""
-
-    return project.lower() if kind == "github" else project
-
-
 def project_identity(config: AppConfig, repo: RepositoryConfig) -> tuple[str, str, str]:
     """协议与凭证变更不影响同一平台项目的业务历史。"""
 
     provider = config.providers[repo.provider]
-    return provider.kind, provider.base_url.rstrip("/"), _project_path(provider.kind, repo.project)
+    return provider.kind, provider.base_url.rstrip("/"), project_path_key(provider.kind, repo.project)
 
 
 def checked_remote(config: AppConfig, repo: RepositoryConfig, old: RepositoryConfig) -> str:
@@ -46,7 +40,7 @@ def checked_remote(config: AppConfig, repo: RepositoryConfig, old: RepositoryCon
     url = repository_clone_url(provider, repo)
     validate_repository_address(provider.base_url, url)
     path = RepositoryConfig(id=repo.id, provider=repo.provider, project=url, workspace=repo.workspace).project
-    if (_project_path(provider.kind, path) != _project_path(provider.kind, repo.project)
+    if (project_path_key(provider.kind, path) != project_path_key(provider.kind, repo.project)
             or any(ch in path for ch in ("?", "#", "\\"))):
         raise ValueError("克隆地址与平台项目路径不一致，请在仓库详情重新填写远端地址")
     if provider.kind == "github" and len(path.split("/")) != 2:

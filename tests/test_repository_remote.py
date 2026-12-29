@@ -16,6 +16,7 @@ from teamwork_review_agents import repository_migration as migration
 from teamwork_review_agents import repository_remote as remote
 from teamwork_review_agents.config_manager import ConfigManager
 from teamwork_review_agents.events import detect_events
+from teamwork_review_agents.models import stable_hash
 from teamwork_review_agents.preflight_cache import repository_cache_root
 from teamwork_review_agents.webapp import create_app
 from teamwork_review_agents.workspace import ensure_isolated_clone, temporary_change_request_worktree
@@ -172,6 +173,44 @@ def test_github_case_only_update_preserves_history(case):
     assert (repository_cache_root(updated, updated.repositories[0]) / "download.bin").exists()
     assert not (case.root / "repository-archives").exists()
     assert_local_files(case)
+
+
+def test_github_case_only_update_upgrades_scopes_atomically(case, monkeypatch):
+    """旧版未确认分卷只能随同项目换址提交，配置写入失败时必须保持原指纹。"""
+
+    raw = yaml.safe_load(case.manager.path.read_text(encoding="utf-8"))
+    base = "https://sh.example/api/v3"
+    raw["providers"]["provider-main"].update(kind="github", base_url=base)
+    case.manager.path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    manager = ConfigManager(case.manager.path)
+    save(manager, project="Team/BoxRunner", clone_url="git@sh.example:Team/BoxRunner.git")
+    manager.store.save_preflight_log_upload("ci", 1, status="failed", attempts=1)
+    name = f"CI 第1卷 - {stable_hash('ci', 1)[:12]}"
+    legacy = stable_hash(base, "Team/BoxRunner", 7, name, "sha")
+    manager.store.reserve_preflight_log_artifact("ci", 1, 1, "digest", legacy)
+    manager.store.reserve_preflight_log_artifact("ci", 1, 2, "digest", "不匹配的目标")
+    original = migration._atomic_write
+
+    def fail(path, data, mode=0o600):
+        """在登记升级之后让配置发布失败。"""
+
+        if path == manager.path:
+            raise OSError("配置发布失败")
+        original(path, data, mode)
+
+    def scopes():
+        """同时检查匹配和不匹配的分卷。"""
+
+        with manager.store.connect() as db:
+            return [row[0] for row in db.execute("SELECT upload_scope FROM preflight_log_artifacts ORDER BY part")]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration, "_atomic_write", fail)
+        with pytest.raises(OSError, match="配置发布失败"):
+            save(manager, project=OLD, clone_url=OLD)
+    assert scopes() == [legacy, "不匹配的目标"]
+    save(manager, project=OLD, clone_url=OLD)
+    assert scopes() == [stable_hash(base, "team/boxrunner", 7, name, "sha"), "不匹配的目标"]
 
 
 def test_archived_worktrees_survive_next_migration(case):

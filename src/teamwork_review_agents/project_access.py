@@ -7,6 +7,12 @@ import httpx
 from .config import ProviderConfig
 
 
+def project_path_key(kind: str, project: str) -> str:
+    """GitHub 的所有者和仓库名忽略大小写，其他平台仍按完整路径比较。"""
+
+    return project.lower() if kind == "github" else project
+
+
 def project_request(provider: ProviderConfig, project: str, token: str) -> tuple[str, dict[str, str]]:
     """按平台编码项目路径，凭据只放在请求头中。"""
 
