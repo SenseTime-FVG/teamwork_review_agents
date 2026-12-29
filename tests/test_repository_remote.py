@@ -256,6 +256,56 @@ def test_reject_wrong_host_or_bad_credentials(case):
     assert_local_files(case)
 
 
+@pytest.mark.parametrize(("result", "hint"), [
+    (401, "认证失败"), (403, "访问被拒绝"), (404, "项目不存在或当前账号无权查看"),
+    (302, "重定向"), (429, "请求过于频繁"), (503, "平台服务异常"), (504, "请求超时"),
+    (200, "未返回有效项目信息"), (httpx.ReadTimeout, "请求超时"), (httpx.ConnectError, "连接失败"),
+])
+def test_project_failure_hints(tmp_path, monkeypatch, result, hint):
+    """仅向调用方报告平台和故障类别，代理地址、响应正文、异常及 Token 均不可见。"""
+
+    config = ConfigManager(write_config(tmp_path)).config
+    repo = config.repositories[0]
+    config.providers[repo.provider].kind = "gitlab"
+    secret = "private-test-token"
+    if isinstance(result, int):
+        response = httpx.Response(result, text=secret, headers={"Location": f"https://private.example/{secret}"})
+        request = Mock(return_value=response)
+    else:
+        request = Mock(side_effect=result(secret))
+    monkeypatch.setattr(remote.httpx, "get", request)
+    with pytest.raises(ValueError) as error:
+        remote._verify_api(config, repo, secret)
+    message = str(error.value)
+    assert "GitLab" in message and hint in message
+    assert secret not in message and "private.example" not in message
+    if isinstance(result, int):
+        assert f"HTTP {result}" in message
+    assert request.call_args.kwargs["follow_redirects"] is False
+    request.assert_called_once()
+
+
+def test_failed_remote_save_reports_upstream_status(case):
+    """校验失败会保留原配置、目录和历史，接口只返回安全提示。"""
+
+    app = create_app(case.manager.path, start_scheduler=False)
+    before = case.manager.path.read_bytes()
+    repo = case.manager.document()["repositories"][0]
+    repo.update(project=NEW, provider="beijing")
+    case.api.return_value = httpx.Response(403, text="target-provider-token")
+    with TestClient(app) as client:
+        response = client.put("/api/config/repositories/first", json={
+            "revision": case.manager.config.revision, "repository_id": "first", "repository": repo,
+        })
+    assert response.status_code == 422
+    assert "GitLab HTTP 403" in response.json()["detail"] and "Token 权限" in response.json()["detail"]
+    assert "target-provider-token" not in response.text
+    assert case.manager.path.read_bytes() == before
+    assert git(case.base, "remote", "get-url", "origin") == OLD
+    assert case.manager.store.load_event(case.event_id)
+    assert_local_files(case)
+
+
 def test_remote_api_requires_maintenance(case):
     """后台运行时拒绝远端切换，全量保存也不能绕过维护窗口。"""
 

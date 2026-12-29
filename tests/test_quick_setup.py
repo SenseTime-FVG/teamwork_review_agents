@@ -411,6 +411,22 @@ async def test_connection_probe_reads_only_and_cleans_credentials(setup_manager,
 
 
 @pytest.mark.asyncio
+async def test_connection_probe_reports_hidden_project(setup_manager, monkeypatch):
+    """向导与远端保存共用项目提示，API 失败仍单独显示 Git 验证结果。"""
+
+    config, repository_id = setup_manager.prepare_setup(draft(setup_manager))
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.get.return_value = httpx.Response(404, text="setup-test-secret")
+    monkeypatch.setattr(quick_setup.httpx, "AsyncClient", Mock(return_value=client))
+    monkeypatch.setattr(quick_setup, "_run_git", Mock())
+    api, git = await check_setup_connection(config, repository_id)
+    assert not api["ok"] and git["ok"]
+    assert "GitHub HTTP 404" in api["detail"] and "无权查看" in api["detail"]
+    assert "setup-test-secret" not in api["detail"]
+
+
+@pytest.mark.asyncio
 async def test_probe_errors_never_echo_upstream_secret(setup_manager, monkeypatch):
     """网络或 Git 错误可能包含敏感数据，只返回固定排障提示。"""
 
