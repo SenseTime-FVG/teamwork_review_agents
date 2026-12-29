@@ -20,6 +20,7 @@ from .managed_comments import ManagedCommentService
 from .managed_sandbox import wrap_managed_sandbox_command
 from .models import InvocationContext
 from .process_control import process_group_options, terminate_process
+from .review_progress import ReviewDiff
 from .state import StateStore
 from .subprocess_utils import ProcessLaunch, resolve_executable
 from .sandbox_environment import sandbox_executable_environment
@@ -289,6 +290,19 @@ class ModelToolExecutor:
                     return {"lines": [], "next_offset": None}
                 raise ValueError(result["stderr"] or "读取固定提交失败")
             return page.result()
+
+    async def read_review_diff(self, sink: ReviewDiff) -> None:
+        """用受控的完整三点差异建立审核进度，禁止模型指定路径、提交或过滤条件。"""
+
+        command, _, _ = read_command(self.context, {"action": "diff"}, full_review=True)
+        async with self._read_slots:
+            result = await self._run_process(
+                self._wrap(command, environment={**self.environment, "GIT_NO_LAZY_FETCH": "1"}),
+                cwd=self.repository.workspace, timeout_seconds=min(60, self.config.runtime.mcp_tool_timeout_seconds),
+                read_page=sink,
+            )
+        if result["timed_out"] or result["exit_code"] != 0:
+            raise ValueError(result["stderr"] or "固定版本完整差异读取失败")
 
     async def _wait_for_ci(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """CI 使用自己的固定期限，超时后不能让模型继续清理或重放。"""
@@ -613,7 +627,7 @@ class ModelToolExecutor:
         cwd: Path,
         timeout_seconds: int,
         input_text: str | None = None,
-        read_page: RepositoryPage | None = None,
+        read_page: RepositoryPage | ReviewDiff | None = None,
     ) -> dict[str, Any]:
         """流式排空输出，取消时终止完整进程树。"""
 
@@ -649,7 +663,11 @@ class ModelToolExecutor:
                     continue
                 if read_page is not None and target is stdout:
                     # 仅固定提交的结构化只读请求分页，命令和补丁仍须完整捕获。
-                    read_page.feed(chunk)
+                    try:
+                        read_page.feed(chunk)
+                    except (ValueError, OSError) as exc:
+                        # 暂存失败后仍要排空管道，避免 Git 阻塞在写入端导致回收卡住。
+                        capture_limit.set_result(ValueError(str(exc)))
                     continue
                 if len(stdout) + len(stderr) + len(chunk) > TOOL_CAPTURE_LIMIT_BYTES:
                     capture_limit.set_result(None)
@@ -674,6 +692,8 @@ class ModelToolExecutor:
         def capture_error() -> ToolResultError | ValueError:
             """保护触发不代表工具成功，禁止自动重复执行副作用。"""
 
+            if capture_limit.result() is not None:
+                return capture_limit.result()
             if read_page is not None:
                 # 只读请求的标准错误也不能无限累积，允许模型改用更窄的查询。
                 return ValueError("Git 标准错误输出过大，请缩小读取范围")

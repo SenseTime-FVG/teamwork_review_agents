@@ -48,6 +48,7 @@
 | [`design-context-fork-compaction.md`](design-context-fork-compaction.md) | 原对话副本摘要与 90% 默认阈值设计 | 上下文管理、模型运行器与协议适配 | 压缩请求结构、预算或隔离语义变化 |
 | [`design-review-comment-isolation.md`](design-review-comment-isolation.md) | 通用审核的评论读取隔离设计 | 通用审核 Prompt | 描述、评论正文和平台门禁的读取边界变化 |
 | [远端 CI 审核策略](design-review-remote-ci-policy.md) · [实施](implementation-plan-review-remote-ci-policy.md) | 仓库级通用审核的远端取证范围 | 仓库配置、审核模板、运行器及审核工具 | 策略可见性、审核材料、等待工具或自动合并门禁变化 |
+| [通用审核完成条件](design-review-progress.md) · [实施](implementation-plan-review-progress.md) | 完整差异、审核进度和提前结束 | 通用审核模板、托管模型与评论工具 | 分页确认、压缩后续审或部分结论的准入条件变化 |
 
 ### 仓库扫描与事件历史
 

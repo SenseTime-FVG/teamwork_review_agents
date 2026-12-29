@@ -53,6 +53,7 @@ from .model_tools import (
     teamwork_function_tools,
 )
 from .models import AgentResult, InvocationContext
+from .review_progress import ReviewProgress, review_progress_tool
 from .sub_agent_tools import configured_sub_agent_names
 from .reasoning_effort import next_reasoning_effort
 from .run_control import RunControl, RunStop, active_run_control, cancellation_stop
@@ -426,8 +427,13 @@ class CodexModelRunner:
             or self.config.runtime.agent_idle_timeout_seconds
         )
 
+        # 审核进度独立于会话摘要和模型候选，随本次运行清理。
+        review = None
+        if agent.uses_general_review and context and context.event and not context.preflight_run_id:
+            review = ReviewProgress(context, redactor, self.config.runtime.context_compaction.tool_output_inline_bytes)
         main_task = asyncio.create_task(
             self._agent_loop(
+                review=review,
                 run_id=run_id,
                 root_run_id=root_run_id,
                 parent_run_id=parent_run_id,
@@ -598,10 +604,13 @@ class CodexModelRunner:
                 await asyncio.gather(watchdog_task, return_exceptions=True)
             finally:
                 active_run_control.reset(control_token)
+                if review is not None:
+                    review.close()
 
     async def _agent_loop(
         self,
         *,
+        review: ReviewProgress | None = None,
         run_id: str,
         root_run_id: str,
         parent_run_id: str | None,
@@ -904,6 +913,8 @@ class CodexModelRunner:
             allow_ci_wait=context.allow_ci_wait if context is not None else True,
         )
         diagnosis = context is not None and context.preflight_run_id is not None
+        if review is not None:
+            tools = [*tools, review_progress_tool()]
         if diagnosis:
             from .ci_diagnosis_tools import ci_diagnosis_tools
 
@@ -1042,7 +1053,7 @@ class CodexModelRunner:
                 if isinstance(item, dict):
                     message_text = _response_item_text(item)
                     message_key = str(item.get("id") or message_text)
-                    if message_text and message_key not in round_message_keys:
+                    if review is None and message_text and message_key not in round_message_keys:
                         round_message_keys.add(message_key)
                         round_message_parts.append(message_text)
                         message_event = {
@@ -1173,7 +1184,11 @@ class CodexModelRunner:
                 raise ContextCompactionError("摘要请求返回了工具调用或无效输出，已拒绝执行；原历史保留")
             if incomplete or summary_response.get("status") in {"failed", "incomplete", "cancelled"}:
                 raise ContextCompactionError("摘要生成未完整结束；原历史保留")
-            return _response_text(summary_response)
+            summary = _response_text(summary_response)
+            if review is not None and summary.strip():
+                # 随候选摘要一起校验预算，普通翻页不改写指令前缀，便于复用输入缓存。
+                summary += "\n压缩时的审核进度（以之后的新工具结果为准）：" + review.hint()
+            return summary
 
         async def report_summary_rewrite(diagnostic: dict[str, Any]) -> None:
             """收短只调整摘要请求，运行日志记录原因、预算及次数。"""
@@ -1247,6 +1262,9 @@ class CodexModelRunner:
                     "request_round": request_round, "repeated_error_rounds": repeated_error_rounds,
                     "message": round_budget_hint,
                 })
+            if review is not None and (review.final_rejected or review.outcome):
+                # 此提示不含差异正文或页标识，拒绝提前结束后才额外纠正。
+                round_budget_hint += "\n" + review.hint()
             await emit("system", "model.request_started", {
                 "request_round": request_round,
                 "provider_id": current_selection.provider_id if current_selection else self.provider_id,
@@ -1486,6 +1504,14 @@ class CodexModelRunner:
                 final_message = _response_text(response)
                 if not final_message:
                     raise RuntimeError("Codex 模型回合没有返回最终消息或函数调用")
+                if review is not None:
+                    try:
+                        review.require_ready(final=True, managed=agent.managed_comment)
+                    except ValueError as exc:
+                        # 不把未通过检查的回答作为最终消息，也不重放任何已执行的工具。
+                        review.final_rejected = True
+                        await emit("system", "review.continue", {"request_round": request_round, "message": str(exc)})
+                        continue
                 if schema is not None:
                     _validate_output_schema(final_message, schema)
                 if final_message != "".join(round_message_parts):
@@ -1558,18 +1584,21 @@ class CodexModelRunner:
                     await emit("stdout", "item.updated", {"item": linked_item})
 
                 try:
-                    tool_result = await tool_executor.execute(
-                        name,
-                        arguments,
-                        invoke_agent_started_callback=(
-                            report_invoke_agent_started
-                            if name == "invoke_agent"
-                            else None
-                        ),
-                    )
+                    if review is not None and name == "review_progress":
+                        tool_result = await review.execute(arguments, tool_executor, tool_results)
+                    else:
+                        if review is not None and name == "publish_comment":
+                            review.require_ready(final=False, managed=agent.managed_comment)
+                        tool_result = await tool_executor.execute(
+                            name, arguments,
+                            invoke_agent_started_callback=report_invoke_agent_started if name == "invoke_agent" else None,
+                        )
                     check_stop()
                     # 送模正文和补读文件使用同一份脱敏结果，不在文件中留下凭据。
                     tool_result = redactor.data(tool_result)
+                    if review is not None:
+                        review.final_rejected = False
+                        review.observe(name, tool_result, arguments)
                     output_text = json.dumps(tool_result, ensure_ascii=False)
                     completed_item = _tool_log_item(
                         name,
@@ -1590,6 +1619,8 @@ class CodexModelRunner:
                 except Exception as exc:
                     check_stop()
                     error = redactor.text(str(exc))
+                    if review is not None and name == "read_review_status":
+                        review.status_errors += 1
                     if diagnosis:
                         diagnosis_errors.append((name, type(exc).__name__, error))
                     output_text = json.dumps(
