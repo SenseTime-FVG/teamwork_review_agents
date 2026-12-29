@@ -105,6 +105,20 @@ def test_general_review_renders_exclusive_final_policy() -> None:
         assert "本轮操作模式：审核并自动合并" not in rendered
 
 
+@pytest.mark.parametrize("policy", ["check", "ignore"])
+@pytest.mark.parametrize("auto_merge", ["true", "false"])
+def test_general_review_checks_related_paths_without_changing_reporting(policy: str, auto_merge: str) -> None:
+    """所有通用审核模式都按根因复核，保留全量审核、非阻塞建议和无缺陷出口。"""
+
+    template = (PROJECT_ROOT / "prompts/general-review.md").read_text(encoding="utf-8")
+    rendered = render_prompt(template, {"REVIEW_AUTO_MERGE": auto_merge, "REVIEW_REMOTE_CI_POLICY": policy})
+    assert "必须审核完整 diff" in rendered and "不读取任何人工或机器人顶层评论" in rendered
+    assert "横向排查" in rendered and "纵向追踪" in rendered
+    assert "同一根因合并说明" in rendered and "即使代码审核通过也要报告" in rendered
+    assert "可以没有任何问题或建议" in rendered
+    assert "related_paths" in rendered and "no_confirmed_defect" in rendered and "checked" in rendered
+
+
 @pytest.mark.parametrize("auto_merge", ["true", "false", None])
 def test_general_review_ci_only_binds_current_source_commit(
     auto_merge: str | None,
