@@ -38,6 +38,7 @@ from .rules import rule_matches
 from .state import (
     CANCEL_SOURCE_ADMINISTRATOR,
     CANCEL_SOURCE_SERVICE_SHUTDOWN,
+    PreflightRerunConflict,
     ScanReplacement,
     StateStore,
 )
@@ -978,6 +979,14 @@ class Orchestrator:
                     invocation
                     for invocation in plan_rule_invocations(self.config.rules, candidates, suppressed=claimed)
                     if invocation.events[0].id in claimed_ids
+                    # 重跑只恢复门禁关联的审核，不能重复触发同事件下的其他操作。
+                    and (
+                        not invocation.events[0].preflight_rerun_of
+                        or (
+                            invocation.rule.run_preflight and repository.preflight.enabled
+                            and invocation.events[0].current_snapshot.state == "opened"
+                        )
+                    )
                 ]
                 planned_matched_event_ids = {
                     event.id
@@ -1073,7 +1082,7 @@ class Orchestrator:
                             for event in invocation.events:
                                 matched_event_ids.add(event.id)
                                 errors_by_event[event.id].append(str(exc))
-                                retryable_by_event[event.id] = True
+                                retryable_by_event[event.id] = not isinstance(exc, PreflightRerunConflict)
                     else:
                         if preflight_result.status != "waiting_for_space":
                             await asyncio.to_thread(

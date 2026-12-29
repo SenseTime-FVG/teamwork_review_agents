@@ -16,7 +16,7 @@ import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
 import { agentTimingLive, durationLabel, eventTimeline, queueReasonLabel, shouldRefreshEventDetail } from "./agentPerformance";
 import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
-import { ciExecutionSummary, ciReason } from "./ciAnalysis";
+import { ciExecutionSummary, ciReason, rerunCandidate } from "./ciAnalysis";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { buildRunTimeline } from "./runTimeline";
 import type { MessageFilter } from "./runTimeline";
@@ -2531,6 +2531,10 @@ function Overview(props: {
       />
       <EventDetailDrawer
         event={selectedEvent}
+        onRerun={(event_id) => {
+          setSelectedEvent({ event_id });
+          props.onRefreshEvents();
+        }}
         diagnosisRefresh={diagnosisRefresh}
         onDiagnosisRefresh={refreshEventDiagnosis}
         active={selectedExecution === null}
@@ -9443,6 +9447,7 @@ function RetryDiagnosisButton({ runId, attempt, onRefresh }: {
 
 function EventDetailDrawer(props: {
   event: EventSelection | null;
+  onRerun: (eventId: string) => void;
   diagnosisRefresh: number;
   onDiagnosisRefresh: () => void;
   active: boolean;
@@ -9455,11 +9460,36 @@ function EventDetailDrawer(props: {
   const [detail, setDetail] = useState<EventDetailRecord | null>(null);
   const drawer = useDrawerPosition(`event:${event?.event_id}`, !!detail);
   const [error, setError] = useState("");
+  // 确认期间固定用户看到的事件和运行，避免轮询刷新后重跑了别的提交。
+  const [rerun, setRerun] = useState<{ eventId: string; ci: EventPreflightSummary } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [rerunError, setRerunError] = useState("");
+  useUpdateGuard(!!rerun, submitting);
+  const candidate = rerunCandidate(detail);
+
+  async function confirmRerun() {
+    if (!rerun || submitting) return;
+    setSubmitting(true);
+    try {
+      const result = await api<{ event_id: string }>(
+        `/api/events/${encodeURIComponent(rerun.eventId)}/preflight/rerun`,
+        { method: "POST", body: JSON.stringify({ run_id: rerun.ci.run_id }) },
+      );
+      props.onRerun(result.event_id);
+    } catch (reason) {
+      setRerunError(reason instanceof Error ? reason.message : "提交 CI 重跑失败");
+    } finally {
+      setSubmitting(false);
+      setRerun(null);
+    }
+  }
 
   useBodyScrollLock(event !== null);
 
   useEffect(() => {
     const eventId = event?.event_id;
+    setRerunError("");
+    setRerun(null);
     if (!eventId) {
       setDetail(null);
       setError("");
@@ -9493,13 +9523,13 @@ function EventDetailDrawer(props: {
   }, [event?.event_id, props.diagnosisRefresh]);
 
   useEffect(() => {
-    if (!event || !active) return undefined;
+    if (!event || !active || rerun) return undefined;
     const closeOnEscape = (keyboardEvent: KeyboardEvent) => {
       if (keyboardEvent.key === "Escape") onClose();
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [active, event, onClose]);
+  }, [active, event, onClose, rerun]);
 
   if (!event) return null;
   const current = detail ?? ("event_type" in event ? event : null);
@@ -9574,8 +9604,20 @@ function EventDetailDrawer(props: {
               <section className="event-detail-section">
                 <div className="event-detail-section-title">
                   <div><span className="eyebrow">PREFLIGHT / CI</span><h3>本地检查记录</h3></div>
-                  <span className="event-detail-count">{preflights.length}</span>
+                  <div className="event-ci-actions">
+                    {candidate && <button type="button" className="button secondary compact"
+                      disabled={submitting || !!candidate.rerun_blocked_reason}
+                      title={candidate.rerun_blocked_reason} onClick={() => {
+                        setRerunError("");
+                        setRerun({ eventId: detail.event_id, ci: candidate });
+                      }}>强制重新运行 CI</button>}
+                    <span className="event-detail-count">{preflights.length}</span>
+                  </div>
                 </div>
+                {rerunError && <p className="diagnosis-retry-error" role="alert">{rerunError}</p>}
+                {!rerunError && candidate?.rerun_blocked_reason && (
+                  <p className="ci-rerun-hint">{candidate.rerun_blocked_reason}</p>
+                )}
                 {preflights.length === 0 ? (
                   <div className="event-detail-empty">本事件没有关联的 Preflight / CI 记录。</div>
                 ) : (
@@ -9642,6 +9684,23 @@ function EventDetailDrawer(props: {
           )}
         </div>
       </aside>
+      <AgentActionConfirmationDialog
+        model={rerun && {
+          eyebrow: "PREFLIGHT / CI",
+          title: "强制重新运行 CI",
+          description: "将按当前仓库配置重新执行本地检查，保留原有结果和日志。",
+          details: [
+            { label: "目标", value: `${rerun.ci.repository_id} · #${rerun.ci.number}` },
+            { label: "源提交", value: rerun.ci.head_sha, mono: true },
+          ],
+          impactTitle: "将更新平台 CI 状态",
+          impact: "本次跳过历史结果。通过后按规则启动审核，失败时按仓库配置诊断和更新评论。",
+          confirmLabel: "确认重跑",
+        }}
+        busy={submitting}
+        onCancel={() => setRerun(null)}
+        onConfirm={() => void confirmRerun()}
+      />
     </div>
   );
 }

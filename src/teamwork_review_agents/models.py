@@ -88,6 +88,8 @@ class ChangeEvent(BaseModel):
     source_occurred_at: datetime | None = None
     source_event_id: str | None = None
     source_event_occurred_at: datetime | None = None
+    # 仅强制重跑入口写入原 CI 编号，普通事件重放不继承本次请求。
+    preflight_rerun_of: str | None = None
     deduplication_occurred_at: datetime | None = None
     # 精简事件移除平台响应后仍须区分同仓库、不同 Fork 和来源不明的分支。
     deduplication_project: tuple[str, ...] = ()

@@ -813,6 +813,8 @@ export type EventAgentRunSummary = QueueTiming & {
 };
 
 export type EventPreflightSummary = QueueTiming & {
+  // 后台已发现更新的提交、检查记录或关闭状态时禁用旧入口。
+  rerun_blocked_reason?: string;
   // 同一运行在不同事件中可分别表示新执行和复用。
   reuse_reason?: string;
   // 历史记录可能没有本轮命令的采样峰值。

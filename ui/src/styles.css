@@ -799,6 +799,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .event-check-statuses { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 /* 操作和详情入口是同级按钮，共用卡片的第一行，避免嵌套按钮和误触详情。 */
 .event-ci-row { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; gap: 6px; }
+/* 重跑按钮和记录数位于标题右侧，窄屏允许换行。 */
+.event-ci-actions { display: flex; align-items: center; justify-content: end; flex-wrap: wrap; gap: 10px; }
+.ci-rerun-hint { margin: 0 0 10px; color: var(--muted); font-size: 11px; }
 .event-ci-row > .button { justify-self: end; }
 @container (min-width: 610px) {
   .event-ci-row > button { grid-area: 1 / 1; }
