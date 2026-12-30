@@ -121,6 +121,28 @@ def test_general_review_checks_related_paths_without_changing_reporting(policy: 
     assert "stop(reason=gate)" in rendered and "stop(reason=skip)" in rendered
 
 
+@pytest.mark.parametrize("policy", ["check", "ignore"])
+@pytest.mark.parametrize("auto_merge", ["true", "false", None])
+def test_review_keeps_approval_restriction_out_of_comment(policy: str, auto_merge: str | None) -> None:
+    """禁止正式审批，保留真实门禁报告，避免在评论中复述操作限制。"""
+
+    template = (PROJECT_ROOT / "prompts/general-review.md").read_text(encoding="utf-8")
+    values = {"REVIEW_REMOTE_CI_POLICY": policy}
+    if auto_merge is not None:
+        values["REVIEW_AUTO_MERGE"] = auto_merge
+    rendered = render_prompt(template, values)
+    assert "不执行 GitLab 或 GitHub 的正式 Approval/Approve 操作" in rendered
+    comment = rendered.split("# 八、发布审核评论", 1)[1].split("# 九、", 1)[0]
+    example, rules = comment.split("评论要求：", 1)
+    assert "不附加关于评论效力、正式审批或合并授权的声明" in rules
+    assert "必要审批不足" in rules
+    assert "正式审批" not in example and "合并授权" not in example
+    if policy == "ignore" and auto_merge != "true":
+        # 只核对通过结论，忽略条件模板产生的空行。
+        conclusion = example.split("### 结论", 1)[1].split("或：", 1)[0].strip()
+        assert conclusion == "代码审核通过。当前未启用自动合并。"
+
+
 @pytest.mark.parametrize("auto_merge", ["true", "false", None])
 def test_general_review_ci_only_binds_current_source_commit(
     auto_merge: str | None,
