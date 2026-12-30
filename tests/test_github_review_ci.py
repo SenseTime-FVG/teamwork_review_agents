@@ -75,6 +75,17 @@ def review(configured_app_factory, snapshot_factory, monkeypatch):
     return SimpleNamespace(detail=detail, refs=refs, replies=replies, read=read, calls=calls)
 
 
+@pytest.mark.parametrize("field", ["head", "base"])
+async def test_missing_review_ref_is_retryable(review, field):
+    """详情缺少引用不能判为换版，恢复后仍可复核同一提交。"""
+
+    original = review.detail.pop(field)
+    with pytest.raises(ValueError, match="无法核实审核版本"):
+        await review.read()
+    review.detail[field] = original
+    assert (await review.read())["status"] == "success"
+
+
 @pytest.mark.parametrize("sha,kind", [(MERGE, "check-runs"), (QUEUE, "check-suites"), (QUEUE, "status")])
 async def test_review_includes_merge_and_queue_failures(review, sha, kind):
     """源提交成功时，合并检查、队列套件或提交状态的有效失败都须优先。"""

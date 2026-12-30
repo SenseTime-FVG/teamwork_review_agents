@@ -117,6 +117,8 @@ def test_general_review_checks_related_paths_without_changing_reporting(policy: 
     assert "同一根因合并说明" in rendered and "即使代码审核通过也要报告" in rendered
     assert "可以没有任何问题或建议" in rendered
     assert "related_paths" in rendered and "no_confirmed_defect" in rendered and "checked" in rendered
+    assert "登记 `complete` 后用 `read_review_status`" in rendered
+    assert "stop(reason=gate)" in rendered and "stop(reason=skip)" in rendered
 
 
 @pytest.mark.parametrize("auto_merge", ["true", "false", None])

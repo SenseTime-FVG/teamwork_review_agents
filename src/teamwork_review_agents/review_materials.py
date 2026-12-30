@@ -21,6 +21,14 @@ from .workspace import WorkspaceError, _run_git
 _SKIP = {"dependency(auto-update)", "doc(auto-update)", "auto-update"}
 
 
+def review_sha(value: object) -> str | None:
+    """版本复核只接受完整提交，缺失或截短的引用留待重查。"""
+
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value):
+        return value.lower()
+    return None
+
+
 def omit_remote_ci(payload: dict[str, Any]) -> None:
     """只清理发给审核模型的副本，保留可独立确认的非 CI 阻断原因。"""
 
@@ -68,10 +76,14 @@ async def platform_facts(
         facts = {"title": safe.text(title)[:512], "state": state, "title_truncated": len(title) > 512}
         if state != ("open" if github else "opened") or title.strip() in _SKIP:
             return {**facts, "skip": True}
-        head = (detail.get("head") or {}).get("sha") if github else detail.get("sha")
+        head = review_sha((detail.get("head") or {}).get("sha") if github else detail.get("sha"))
         target = (detail.get("base") or {}).get("ref") if github else detail.get("target_branch")
-        if head != event.current_snapshot.head_sha or target != event.current_snapshot.target_branch:
+        # 任一端明确变化就跳过，平台漏字段不能误判为永久换版。
+        if ((head and head != event.current_snapshot.head_sha.lower())
+                or (target and target != event.current_snapshot.target_branch)):
             return {**facts, "baseline_changed": True}
+        if not head or not target:
+            raise ValueError("平台未返回完整源 SHA 或目标分支，无法核实审核版本")
         body = detail.get("body" if github else "description")
         source = detail.get("head") or {} if github else {}
         project_id = (source.get("repo") or {}).get("full_name") if github else detail.get("source_project_id")
@@ -110,9 +122,7 @@ async def platform_facts(
             facts["ci"] = ci if isinstance(ci, dict) else {"status": "unknown"}
             if facts["ci"]["status"] == "head_changed":
                 facts["baseline_changed"] = True
-        facts["target_sha"] = branch if isinstance(branch, str) and re.fullmatch(
-            r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", branch,
-        ) else None
+        facts["target_sha"] = review_sha(branch)
         return safe.data(facts)
 
 
