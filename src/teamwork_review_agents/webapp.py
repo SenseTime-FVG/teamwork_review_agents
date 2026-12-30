@@ -1891,27 +1891,25 @@ def create_app(
             limit=limit,
         )
 
-    @app.get("/api/preflight-runs/{run_id}/stream")
-    async def stream_preflight_logs(
-        run_id: str,
-        after_id: int = Query(default=0, ge=0),
-    ) -> StreamingResponse:
-        """持续推送 CI 阶段与命令输出，终态日志排空后主动结束。"""
+    async def stream_logs(run_id: str, after_id: int, *, preflight: bool) -> StreamingResponse:
+        """共用日志游标、心跳和结束判断，只有正常终态需要等待迟到的尾部日志。"""
 
-        if await asyncio.to_thread(manager.store.get_preflight_run, run_id) is None:
-            raise HTTPException(status_code=404, detail="本地 CI 运行记录不存在")
+        store = manager.store
+        if await asyncio.to_thread(store.log_run_status, run_id, preflight=preflight) is None:
+            raise HTTPException(status_code=404, detail="本地 CI 运行记录不存在" if preflight else "运行记录不存在")
+        if preflight:
+            list_logs = store.list_preflight_logs
+            terminal_states = {"success", "failure", "timed_out", "error", "cancelled", "superseded"}
+        else:
+            list_logs = store.list_run_logs
+            terminal_states = {"completed", "failed", "timed_out", "cancelled"}
 
         async def generate() -> AsyncIterator[str]:
             cursor = after_id
             idle_after_terminal = 0
             heartbeat_ticks = 0
             while not runtime.restarting:
-                logs = await asyncio.to_thread(
-                    manager.store.list_preflight_logs,
-                    run_id,
-                    after_id=cursor,
-                    limit=500,
-                )
+                logs = await asyncio.to_thread(list_logs, run_id, after_id=cursor, limit=500)
                 for log in logs:
                     cursor = int(log["id"])
                     heartbeat_ticks = 0
@@ -1920,28 +1918,22 @@ def create_app(
                         f"event: {log['event_type']}\n"
                         f"data: {json.dumps(log, ensure_ascii=False)}\n\n"
                     )
-                run = await asyncio.to_thread(
-                    manager.store.get_preflight_run,
-                    run_id,
-                )
-                terminal = run and run.get("status") in {
-                    "success",
-                    "failure",
-                    "timed_out",
-                    "error",
-                    "cancelled",
-                    "superseded",
-                }
-                if terminal and not logs:
+                status = await asyncio.to_thread(store.log_run_status, run_id, preflight=preflight)
+                if status is None:
+                    # 运行和日志已级联删除，发完本批后不再轮询，也不让页面继续请求详情。
+                    yield 'event: end\ndata: {"reason":"removed"}\n\n'
+                    return
+                if not logs and status in terminal_states:
                     idle_after_terminal += 1
                     if idle_after_terminal >= 2:
                         yield "event: end\ndata: {}\n\n"
                         return
                 else:
                     idle_after_terminal = 0
-                if not logs and not terminal:
+                if not logs and status not in terminal_states:
                     heartbeat_ticks += 1
                     if heartbeat_ticks >= 30:
+                        # 定期注释帧避免反向代理关闭安静但仍在运行的日志流。
                         yield ": heartbeat\n\n"
                         heartbeat_ticks = 0
                 await asyncio.sleep(0.5)
@@ -1954,6 +1946,15 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.get("/api/preflight-runs/{run_id}/stream")
+    async def stream_preflight_logs(
+        run_id: str,
+        after_id: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
+        """持续推送 CI 阶段与命令输出，终态日志排空后主动结束。"""
+
+        return await stream_logs(run_id, after_id, preflight=True)
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run(run_id: str) -> dict[str, Any]:
@@ -1996,58 +1997,7 @@ def create_app(
         run_id: str,
         after_id: int = Query(default=0, ge=0),
     ) -> StreamingResponse:
-        if await asyncio.to_thread(manager.store.get_run, run_id) is None:
-            raise HTTPException(status_code=404, detail="运行记录不存在")
-
-        async def generate() -> AsyncIterator[str]:
-            cursor = after_id
-            idle_after_terminal = 0
-            heartbeat_ticks = 0
-            while not runtime.restarting:
-                logs = await asyncio.to_thread(
-                    manager.store.list_run_logs,
-                    run_id,
-                    after_id=cursor,
-                    limit=500,
-                )
-                for log in logs:
-                    cursor = int(log["id"])
-                    heartbeat_ticks = 0
-                    yield (
-                        f"id: {cursor}\n"
-                        f"event: {log['event_type']}\n"
-                        f"data: {json.dumps(log, ensure_ascii=False)}\n\n"
-                    )
-                run = await asyncio.to_thread(manager.store.get_run, run_id)
-                terminal = run and run.get("status") in {
-                    "completed",
-                    "failed",
-                    "timed_out",
-                    "cancelled",
-                }
-                if terminal and not logs:
-                    idle_after_terminal += 1
-                    if idle_after_terminal >= 2:
-                        yield "event: end\ndata: {}\n\n"
-                        return
-                else:
-                    idle_after_terminal = 0
-                if not logs and not terminal:
-                    heartbeat_ticks += 1
-                    if heartbeat_ticks >= 30:
-                        # 定期注释帧避免反向代理关闭安静但仍在运行的日志流。
-                        yield ": heartbeat\n\n"
-                        heartbeat_ticks = 0
-                await asyncio.sleep(0.5)
-
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        return await stream_logs(run_id, after_id, preflight=False)
 
     @app.get("/api/events")
     async def events(

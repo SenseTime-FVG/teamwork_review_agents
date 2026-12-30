@@ -1,5 +1,6 @@
 """运行按最后引用清理，独立任务按结束时间和数量清理。"""
 
+import asyncio
 import json
 import sqlite3
 import sys
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from teamwork_review_agents.cli import main
@@ -17,6 +19,7 @@ from teamwork_review_agents.events import create_manual_replay_event, detect_eve
 from teamwork_review_agents.models import CommitStatusTarget
 from teamwork_review_agents.preflight import PreflightExecutor, preflight_idempotency_key
 from teamwork_review_agents.state import StateStore
+from teamwork_review_agents.webapp import create_app
 
 
 @pytest.fixture
@@ -54,6 +57,74 @@ def agent(db, name, *, root=None, event=None, end=200, status="completed"):
          status,prompt,events,started_at,finished_at)
         VALUES (?,?,?,?,?,'review','resource',?,?,'','[1]',1,?)""",
         (name, root or name, root, name, event, "event" if event else "schedule", status, end))
+
+
+@pytest.fixture(params=["ci", "agent"])
+async def log_stream(request, configured_app_factory):
+    """直接逐帧读取路由响应，避免测试客户端缓冲整条流后才返回。"""
+
+    app = create_app(configured_app_factory().config_path, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        store = app.state.config_manager.store
+        is_ci = request.param == "ci"
+        with store.connect() as db:
+            (ci if is_ci else agent)(db, "expired", end=5)
+        name = "stream_preflight_logs" if is_ci else "stream_run_logs"
+        endpoint = next(route.endpoint for route in app.routes if route.name == name)
+        append = store.append_preflight_log if is_ci else store.append_run_log
+        yield store, endpoint, append
+
+
+async def test_log_stream_ends_when_run_is_pruned(log_stream):
+    """清理发生在首帧之后，已读取的尾帧仍送达，随后结束且无法重新连接。"""
+
+    store, endpoint, append = log_stream
+    for text in ("首行", "尾行"):
+        append("expired", stream="stdout", event_type="output", payload=text)
+    response = await endpoint("expired", after_id=0)
+    frames = response.body_iterator
+    assert "首行" in await anext(frames)
+    assert sum(prune(store)) == 1
+    assert "尾行" in await anext(frames)
+    async with asyncio.timeout(2):
+        assert await anext(frames) == 'event: end\ndata: {"reason":"removed"}\n\n'
+        assert await anext(frames, None) is None
+    with pytest.raises(HTTPException) as error:
+        await endpoint("expired", after_id=0)
+    assert error.value.status_code == 404
+
+
+async def test_log_stream_drains_late_logs_without_loading_details(log_stream, monkeypatch):
+    """终态第一次空读之后仍接收补写的日志，全程不加载详情或聚合阶段耗时。"""
+
+    store, endpoint, append = log_stream
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("日志订阅不应查询完整运行详情")
+
+    monkeypatch.setattr(store, "get_run", unexpected)
+    monkeypatch.setattr(store, "get_preflight_run", unexpected)
+    monkeypatch.setattr("teamwork_review_agents.state.agent_performance", unexpected)
+    cursor = append("expired", stream="stdout", event_type="output", payload="已读")
+    method = "list_preflight_logs" if endpoint.__name__ == "stream_preflight_logs" else "list_run_logs"
+    read = getattr(store, method)
+    pending = True
+
+    def read_then_append(*args, **kwargs):
+        nonlocal pending
+        logs = read(*args, **kwargs)
+        if pending:
+            assert not logs
+            pending = False
+            append("expired", stream="stdout", event_type="output", payload="补写")
+        return logs
+
+    monkeypatch.setattr(store, method, read_then_append)
+    response = await endpoint("expired", after_id=cursor)
+    async with asyncio.timeout(5):
+        output, end = [frame async for frame in response.body_iterator]
+    assert "补写" in output and "已读" not in output
+    assert end == "event: end\ndata: {}\n\n"
 
 
 def test_run_retention_config():

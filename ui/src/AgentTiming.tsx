@@ -49,7 +49,8 @@ export function AgentTiming({ run, active }: TimingProps) {
   const phases = report ? agentPhases(report) : [];
   const snapshot = snapshots[report?.snapshot_status ?? ""];
   const usage = report && contextUsage(report);
-  const live = agentTimingLive(run);
+  // 记录被清理后只展示最后一次采样，停止提示阶段数据正在刷新。
+  const live = active && agentTimingLive(run);
   return <section className="event-detail-section agent-timing">
     <div className="agent-timing-header">
       <div className="agent-timing-total">

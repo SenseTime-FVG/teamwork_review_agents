@@ -34,11 +34,11 @@ test("只有最新等待显示动态秒数，到点显示探测中，后续日�
   assert.equal(codexVersionProbeWaitText([{ ...retry, payload: "{}" }], true, 110), "");
 });
 
-test("消息页用本地计时器刷新等待，停止运行后不继续显示", () => {
+test("消息页用本地计时器刷新等待，停止运行或记录清理后不继续显示", () => {
   const feed = readFileSync(new URL("../src/RunMessageFeed.tsx", import.meta.url), "utf8");
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(feed, /window\.setInterval\(\(\) => setNow\(Date\.now\(\) \/ 1000\), 1000\)/);
   assert.match(feed, /window\.clearInterval\(timer\)/);
   assert.match(feed, /className="alert run-version-wait-note"/);
-  assert.match(app, /running=\{detail\.status === "running"\}/);
+  assert.match(app, /running=\{!removed && detail\.status === "running"\}/);
 });
