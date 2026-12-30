@@ -7,6 +7,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from .agent_capacity import AgentCapacity
 from .ci_diagnosis_tools import failure_excerpt
 from .config import AppConfig
 from .environment import SecretRedactor, resolve_environment, resolve_provider_token
@@ -164,7 +165,8 @@ async def _run_diagnosis(
 class DiagnosisRetryManager:
     """管理显式发起的诊断，不重新入队原事件或启动 Preflight。"""
 
-    def __init__(self) -> None:
+    def __init__(self, capacity: AgentCapacity | None = None) -> None:
+        self.capacity = capacity
         self._tasks: dict[asyncio.Task[None], tuple[str, AgentExecutor]] = {}
 
     def has_active_operations(self, repository_id: str | None = None) -> bool:
@@ -196,7 +198,8 @@ class DiagnosisRetryManager:
         event = await asyncio.to_thread(store.load_event_context, run["event_id"]) if run["event_id"] else None
         if not event or event.repository_id != repository.id or event.number != run["number"]:
             raise ValueError("缺少匹配的原始 CI 事件，无法重新诊断")
-        executor = AgentExecutor(config, store)
+        # 手动重试与普通审核使用同一组动态名额。
+        executor = AgentExecutor(config, store, capacity=self.capacity)
         attempt = await asyncio.to_thread(
             store.retry_preflight_diagnosis, run_id, settings.failure_diagnosis_agent,
             expected_attempt=expected_attempt, ci_attempt=run["attempts"],

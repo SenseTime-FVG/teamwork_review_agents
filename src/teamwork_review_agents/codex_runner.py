@@ -12,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
+from .agent_resources import watch_agent_process
 from .agent_home import (
     TemporaryAgentHome,
     TemporaryCodexHome,
@@ -718,6 +719,7 @@ class CodexRunner:
             limit=_CODEX_STREAM_LIMIT_BYTES,
             **process_group_options(),
         )
+        watch_agent_process(process)
         assert process.stdin is not None
         assert process.stdout is not None
         assert process.stderr is not None

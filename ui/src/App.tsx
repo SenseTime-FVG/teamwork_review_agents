@@ -17,7 +17,7 @@ import {
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
 import { agentTimingLive, durationLabel, eventTimeline, queueReasonLabel, shouldRefreshEventDetail } from "./agentPerformance";
-import { AgentTiming, EventElapsed, TotalElapsed } from "./AgentTiming";
+import { AgentTiming, EventElapsed, HostCapacity, TotalElapsed } from "./AgentTiming";
 import { ciExecutionSummary, ciReason, rerunCandidate } from "./ciAnalysis";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
 import { buildRunTimeline } from "./runTimeline";
@@ -368,8 +368,11 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
       ...scannerInput,
     },
     runtime: {
-      max_concurrent_agents: 5,
-      agent_concurrency_limit: 5,
+      max_concurrent_agents: 8,
+      agent_concurrency_limit: 8,
+      agent_dynamic_concurrency: true,
+      agent_min_concurrency: 1,
+      agent_sample_interval_seconds: 5,
       lock_timeout_seconds: 300,
       lock_ttl_seconds: 120,
       max_sub_agent_depth: 2,
@@ -2125,6 +2128,7 @@ function Overview(props: {
           </DelayedTooltipButton>
         </div>
       </section>
+      {props.status.agent_capacity && <HostCapacity capacity={props.status.agent_capacity} />}
       {health.alerts.map((alert) => (
         <div className="alert error runtime-health-alert" role="alert" key={alert.key}>
           <div>{alert.message}</div>
@@ -2602,6 +2606,11 @@ function GlobalEnvironment(props: {
   const defaultModelPlaceholder = defaultProvider?.driver === "codex_cli"
     ? `${props.document.runtime.codex?.execution_mode === "cli" ? "CLI" : "基座"}默认模型（${resolvedDefaultModel ?? "暂未解析"}）`
     : `Provider 默认模型（${resolvedDefaultModel ?? "暂未解析"}）`;
+  const runtime = props.document.runtime;
+  const dynamicAgents = runtime.agent_dynamic_concurrency ?? true;
+  // 只有主动修改动态最大值时才同步两个旧上限，其他编辑保留原配置。
+  const globalLimit = runtime.max_concurrent_agents ?? 8;
+  const runtimeLimit = runtime.agent_concurrency_limit ?? 8;
   function patchSection(section: "scanner" | "runtime" | "web", key: string, value: unknown) {
     props.onChange({
       ...props.document,
@@ -2697,6 +2706,32 @@ function GlobalEnvironment(props: {
         onChange={(global) => props.onChange({ ...props.document, environment: { global } })}
       />
       <section className="section-card">
+        <div className="section-title-row">
+          <div><h2>Agent 并发</h2><p>所有仓库共享根 Agent 名额。子 Agent 复用父任务名额，CI 命令单独调度。</p></div>
+          <Toggle label="启用动态并发" checked={dynamicAgents} onChange={value => patchSection("runtime", "agent_dynamic_concurrency", value)} />
+        </div>
+        <div className="form-grid three">
+          {dynamicAgents ? <>
+            <Field label="最小并发" type="number" min={1} max={8} value={runtime.agent_min_concurrency ?? 1}
+              onChange={value => patchSection("runtime", "agent_min_concurrency", Number(value))}
+              help="严重内存压力或可用内存不足 1 GiB 时暂停新任务，已启动的任务继续运行。" />
+            <Field label="最大并发" type="number" min={1} max={8} value={Math.min(8, globalLimit, runtimeLimit)}
+              onChange={value => props.onChange({ ...props.document, runtime: {
+                ...runtime, max_concurrent_agents: Number(value), agent_concurrency_limit: Number(value),
+              } })}
+              help={`取全局上限（${globalLimit}）、运行上限（${runtimeLimit}）和 8 的最小值。编辑此项将同步两个上限。`} />
+          </> : <>
+            <Field label="全局并发上限" type="number" min={1} value={globalLimit}
+              onChange={value => patchSection("runtime", "max_concurrent_agents", Number(value))} help="固定并发取两个上限的较小值。" />
+            <Field label="Agent 运行并发数" type="number" min={1} value={runtimeLimit}
+              onChange={value => patchSection("runtime", "agent_concurrency_limit", Number(value))} />
+          </>}
+          <Field label="主机采样间隔（秒）" type="number" min={1} max={30} value={runtime.agent_sample_interval_seconds ?? 5}
+            onChange={value => patchSection("runtime", "agent_sample_interval_seconds", Number(value))}
+            help={dynamicAgents ? "每 1 至 30 秒采样。负载持续偏高 10 秒后降档，资源充足时每 30 秒增加一个名额。" : "固定并发下仅用于展示主机负载。"} />
+        </div>
+      </section>
+      <section className="section-card">
         <div className="section-title-row"><div><h2>后台与扫描设置</h2><p>这些值保存后由常驻进程热加载。</p></div></div>
         <div className="form-grid three">
           <Field label="扫描间隔（分钟）" type="number" value={Number(props.document.scanner.interval_seconds) / 60} onChange={(value) => patchSection("scanner", "interval_seconds", Math.round(Number(value) * 60))} help="默认每 5 分钟扫描一次；服务启动后会先立即扫描" />
@@ -2704,7 +2739,6 @@ function GlobalEnvironment(props: {
           <Field label="每个仓库每轮最多扫描 MR / PR" type="number" value={Number(props.document.scanner.max_items_per_repository ?? 100)} onChange={(value) => patchSection("scanner", "max_items_per_repository", Number(value))} help="默认 100 条；后台自动分页，并在到达上次成功扫描时间后提前停止" />
           <Field label="配置检测（秒）" type="number" value={Number(props.document.web.config_poll_seconds)} onChange={(value) => patchSection("web", "config_poll_seconds", Number(value))} />
           <Field label="日志保留（天）" type="number" min={1} help="默认 30 天，适用于实时日志、Agent 消息副本和 CI 输出。运行记录先清理时，日志也会一起删除。" value={Number(props.document.web.log_retention_days)} onChange={(value) => patchSection("web", "log_retention_days", Number(value))} />
-          <Field label="全局并发上限" type="number" value={Number(props.document.runtime.max_concurrent_agents ?? 5)} onChange={(value) => patchSection("runtime", "max_concurrent_agents", Number(value))} help="默认 5；与运行时 Agent 并发数取较小值" />
           {/* 事件保留期独立于日志，所有仓库共用条数上限。 */}
           <Field label="事件保留（天）" type="number" min={1} value={Number(props.document.web.event_retention_days)} onChange={(value) => patchSection("web", "event_retention_days", Number(value))} help="默认 60 天，从事件最后更新时间起算。到期或超过总条数上限时清理，已清理事件无法从历史列表重放。" />
           <Field label="未触发事件保留（天）" type="number" min={1} value={Number(props.document.web.unmatched_event_retention_days)} onChange={(value) => patchSection("web", "unmatched_event_retention_days", Number(value))} help="未触发和已去重事件默认保留 30 天，同样计入总条数。" />
@@ -2724,7 +2758,6 @@ function GlobalEnvironment(props: {
             value={props.document.runtime.ci_step_concurrency_limit ?? ""}
             onChange={value => patchSection("runtime", "ci_step_concurrency_limit", value ? Number(value) : null)}
             help="自动 CI 和手动预热共用名额。与共享电脑模式取较小值，设为 1 可让所有 CI 命令串行执行。" />
-          <Field label="Agent 运行并发数" type="number" value={Number(props.document.runtime.agent_concurrency_limit ?? 5)} onChange={(value) => patchSection("runtime", "agent_concurrency_limit", Number(value))} help="与全局并发上限取较小值" />
           <Field label="基础仓库初始化无进展超时（秒）" type="number" value={Number(props.document.runtime.repository_initialization_timeout_seconds ?? 1800)} onChange={(value) => patchSection("runtime", "repository_initialization_timeout_seconds", Number(value))} help="仅连续无有效进展才超时；持续下载不受总耗时限制。" />
           <Field label="Git 无进展超时（秒）" type="number" value={Number(props.document.runtime.git_timeout_seconds ?? 600)} onChange={(value) => patchSection("runtime", "git_timeout_seconds", Number(value))} help="用于 fetch、运行 clone 和工作区操作；仓库锁等待另行计时。" />
           <Field label="默认无进展超时（秒）" type="number" value={Number(props.document.runtime.agent_idle_timeout_seconds ?? 300)} onChange={(value) => patchSection("runtime", "agent_idle_timeout_seconds", Number(value))} />

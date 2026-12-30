@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
+from .agent_resources import watch_agent_process
 from .agent_reads import READ_LIMIT, RepositoryPage, batch_requests, read_command
 from .config import AgentConfig, AppConfig, RepositoryConfig
 from .managed_comments import ManagedCommentService
@@ -647,6 +648,7 @@ class ModelToolExecutor:
             env=launch.environment,
             **process_group_options(),
         )
+        watch_agent_process(process)
         assert process.stdout is not None
         assert process.stderr is not None
         stdout = bytearray()

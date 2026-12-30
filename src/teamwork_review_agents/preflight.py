@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import yaml
 
+from .agent_resources import watch_agent_process
 from .ci_performance import CIExecutionClock, CIMemorySampler, ScriptStages, command_capacity
 from .ci_snapshot import CISnapshot
 from .workspace_snapshot import WorkspaceSnapshotError, WorkspaceSnapshotCancelled
@@ -643,7 +644,8 @@ async def _execute_serial_steps(
                 error=str(exc),
             )
 
-        # 准备和正式命令走同一个入口，独立的 Agent 工作区准备不参与统计。
+        # 工作区准备也共用此入口，独立 Agent 与 CI 只登记各自的命令。
+        watch_agent_process(process)
         if memory is not None:
             memory.watch(process)
         assert process.stdout is not None

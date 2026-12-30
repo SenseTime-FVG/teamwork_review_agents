@@ -243,6 +243,9 @@ export type RuntimeConfig = Record<string, unknown> & {
   remote_ci_wait_timeout_seconds?: number;
   max_concurrent_agents?: number;
   agent_concurrency_limit?: number;
+  agent_dynamic_concurrency?: boolean;
+  agent_min_concurrency?: number;
+  agent_sample_interval_seconds?: number;
   ci_step_concurrency_limit?: number | null;
   ci_shared_host?: boolean;
   codex_binary?: string;
@@ -478,7 +481,25 @@ export type ConfigDocument = {
   scheduled_rules: ScheduledRule[];
 };
 
+// 额度由整台主机共享，不随概览的仓库筛选改变。
+export type AgentCapacity = {
+  dynamic: boolean;
+  limit: number;
+  maximum: number;
+  reason: string;
+  target: number;
+  target_reason: string;
+  cpu_percent: number | null;
+  available_bytes: number | null;
+  ci_limit: number | null;
+  ci_reason: string;
+  agents: number;
+  waiting: number;
+  ci_commands: number;
+};
+
 export type RuntimeStatus = {
+  agent_capacity?: AgentCapacity | null;
   // 保存版本可能比调度器已应用的 config_revision 领先一个周期。
   saved_config_revision?: string;
   ui_version?: string | null;
@@ -714,6 +735,8 @@ export type AgentPerformance = {
 };
 
 export type RunDetail = RunSummary & {
+  // 没有采样的历史任务不推断为零占用。
+  resource_usage?: { peak_rss_bytes: number; cpu_seconds: number; cpu_percent: number; samples: number } | null;
   performance?: AgentPerformance | null;
   waits?: Array<{ kind: string; wait_key: string; started_at: number; deadline: number; status: string; detail: Record<string, unknown> }>;
   prompt: string;

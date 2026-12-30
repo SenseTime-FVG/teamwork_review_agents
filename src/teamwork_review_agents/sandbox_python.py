@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from .agent_resources import watch_agent_process
 from .codex_executable import CodexRuntimeError, active_codex_executable
 from .process_control import process_group_options, terminate_process
 from .subprocess_utils import WINDOWS_REQUIRED_ENVIRONMENT_NAMES, selected_environment
@@ -127,6 +128,7 @@ def inspect_sandbox_python(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     env=diagnostic, **process_group_options(),
                 ) as process:
+                    watch_agent_process(process)
                     try:
                         output, errors = process.communicate(timeout=20)
                     except subprocess.TimeoutExpired:

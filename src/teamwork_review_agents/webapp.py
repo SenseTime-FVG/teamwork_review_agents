@@ -353,7 +353,7 @@ def create_app(
     latest_sync: RepositorySync | None = None
     sync_task: asyncio.Task[None] | None = None
     manual_preflight_manager = ManualPreflightManager(manager)
-    diagnosis_retries = DiagnosisRetryManager()
+    diagnosis_retries = DiagnosisRetryManager(runtime.capacity)
     agent_workspace_warmup_manager = AgentWorkspaceWarmupManager(manager)
     model_provider_credentials = ModelProviderCredentialStore(
         manager.config.database.path.parent / "model-provider-credentials"

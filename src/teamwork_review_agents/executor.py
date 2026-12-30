@@ -11,7 +11,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
+from .agent_capacity import AgentCapacity
 from .agent_home import TemporaryAgentHome
+from .agent_resources import AgentResources
 from .agent_workspace import (
     AgentWorkspacePreparationResult,
     agent_repository_cache_environment,
@@ -203,9 +205,11 @@ def _schedule_payload(
 class AgentExecutor:
     """统一执行根 Agent 和 CLI/MCP/内嵌模式调起的 sub-agent。"""
 
-    def __init__(self, config: AppConfig, store: StateStore) -> None:
+    def __init__(self, config: AppConfig, store: StateStore, *, capacity: AgentCapacity | None = None) -> None:
         self.config = config
         self.store = store
+        # 独立执行也遵守整机上限，常驻服务在创建编排器时注入共享实例。
+        self.capacity = capacity or AgentCapacity(lambda: self.config.runtime)
         self._git_acceleration: dict[str, GitAcceleration] = {}
         self._provider_runners: dict[str, CodexRunner | CodexModelRunner] = {}
         # 保留旧调用方读取 runner 的兼容视图；实际运行按每个 Agent 的 Provider 路由。
@@ -397,9 +401,16 @@ class AgentExecutor:
             check = queue_check if loop.time() >= next_recheck else None
             if check:
                 next_recheck = loop.time() + 2
+            if depth == 0 and self.capacity.runtime().agent_dynamic_concurrency:
+                await self.capacity.refresh()
+                if defer_on_update and self.update_pending():
+                    raise RunDeferredForUpdate
+            limits = self.capacity.runtime()
             admission = asyncio.create_task(asyncio.to_thread(
                 self.store.try_acquire_agent_run_capacity, run_id,
-                global_limit=runtime.max_concurrent_agents, runtime_limit=runtime.agent_concurrency_limit,
+                global_limit=limits.max_concurrent_agents, runtime_limit=limits.agent_concurrency_limit,
+                host_limit=self.capacity.limit if limits.agent_dynamic_concurrency else None,
+                host_reason=self.capacity.queue_reason(),
                 agent_limit=self.config.agents[agent_name].max_concurrent_runs,
                 acquire_global=depth == 0, lock_groups=groups, queue_check=check,
             ))
@@ -867,6 +878,8 @@ class AgentExecutor:
             async with self._admit(
                 reservation.run_id, agent_name, depth, defer_on_update, lease, git_admin_lease,
                 queue_check,
+            ), AgentResources(
+                lambda data: self.store.update_agent_resources(reservation.run_id, reservation.attempts, data)
             ), RepositoryCacheUsage(
                 repository_cache_root(self.config, configured_repository)
                 if configured_repository.agent_workspace.cache_enabled and preflight_run_id is None else None,

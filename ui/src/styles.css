@@ -1016,6 +1016,22 @@ tbody tr:last-child td { border-bottom: 0; }
 .agent-phases dt::before { width: 8px; height: 8px; border-radius: 2px; background: var(--phase-color); content: ""; }
 .agent-phases dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; margin: 5px 0 0; color: var(--bright); font-size: 13px; font-weight: 600; }
 .agent-phases dd span { color: #a5b4c8; font-size: 11px; font-weight: 400; }
+/* 调度数据使用整机范围。窄屏按指标换行，保留占用和上限的对应关系。 */
+.host-capacity {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 16px 28px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 22px;
+}
+.host-policy { display: grid; gap: 5px; font-size: 13px; }
+.host-policy span { color: var(--accent); font-size: 12px; }
+.host-policy .paused { color: var(--orange); }
+.capacity-metrics { display: flex; flex-wrap: wrap; gap: 14px; margin: 0; flex: 1 1 520px; }
+.capacity-metrics > div { flex: 1 1 100px; }
+.host-capacity .capacity-metrics > div:first-child { flex: 1.6 1 172px; }
+.capacity-metrics dt, .capacity-metrics small, .host-policy small { color: var(--muted); font-size: 11px; font-weight: 400; }
+.capacity-metrics dd { margin: 5px 0 0; color: var(--bright); font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.capacity-metrics small { margin-left: 4px; white-space: nowrap; }
+.agent-resources { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+
 .agent-timing-note, .agent-context-usage { margin-top: 14px; color: var(--muted); font-size: 11px; }
 .agent-context-usage { border-top: 1px solid var(--line-soft); padding-top: 12px; }
 .agent-context-usage > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
