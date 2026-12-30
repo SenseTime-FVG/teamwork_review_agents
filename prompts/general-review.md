@@ -139,6 +139,8 @@
 - 差异全部核对后完成适用标准、指定 Skill、关联路径复核和一致性审核。有 `review_progress` 时在同一次 `action=complete` 中将 `standards_checked` 与 `consistency_checked` 设为 true，并填写 `related_paths`。有已确认缺陷（包括非阻塞缺陷）时，按第五节逐个根因复核完毕填 `checked`。没有确认缺陷时直接填 `no_confirmed_defect`，仍按原标准报告有依据的建议。确认表示已执行检查，不代表审核通过。最后仍按第三节复核实时版本和门禁。
 - 只有规则明确要求提前结束时才用 `action=stop`。用 `evidence` 说明具体证据，`reason` 选择 `gate`（已确认的独立门禁阻断）、`configuration`（必要配置错误）、`unavailable`（必需的取证手段经补查仍不可用）或 `skip`（必须无评论结束）。应先核实平台状态。提前终止时不得声称完整通过；规定不评论的情形直接结束。
 - 优先用 `read_review_status` 核实。必须通过 gh 或 glab 补查的门禁，以及显式指定的 Skill 或目录配置错误，需在 `quote` 中摘录最近一次相应命令输出的具体依据。差异读取失败先重试，始终无法核实源或目标版本时不发评论。
+- 同时提供 `review_progress` 和 `publish_comment` 时，登记 `complete` 后用 `read_review_status` 做第三节的最终复核。发布前须在同一次查询中确认两端 SHA，不能拼接之前的结果。查询失败或引用缺失时重试，连续两次无法确认或本轮无此工具时，说明原因并登记 `stop(reason=skip)`，不发评论、不合并。
+- 最终复核出现明确阻断时，即使已登记 `complete`，也须根据最新证据登记 `stop(reason=gate)`，仅报告门禁原因和已审范围。再次复核后以最新状态为准，门禁解除可沿用已核对的进度，无需重读差异。
 {%- if not ignore_remote_ci %}
 - 当前源版本有效的远端 CI 明确失败时，同样按 `gate` 提前结束。
 {%- endif %}

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 
 from .environment import SecretRedactor, StreamingRedactor
 from .models import InvocationContext
+from .review_materials import review_sha
 
 if TYPE_CHECKING:
     from .model_tools import ModelToolExecutor
@@ -74,7 +75,7 @@ class ReviewDiff:
 
 
 class ReviewProgress:
-    """每次审核独享一次固定差异、一个待确认页面和一个终态。"""
+    """本轮固定差异和已审进度独立于发布前的实时版本与门禁。"""
 
     def __init__(self, context: InvocationContext, redactor: SecretRedactor, inline_bytes: int) -> None:
         self.context = context
@@ -83,13 +84,24 @@ class ReviewProgress:
         self.file: BinaryIO | None = None
         self.size = self.offset = self.end = self.pages = 0
         self.page_id = ""
-        self.outcome = ""
+        self._review_outcome = ""
+        self._gate_registered = False
+        self._versions_verified = False
+        self.status_available = True
         self.published = False
         self.gate = self.skip = False
         self.status_errors = self.diff_errors = 0
         self.command_output = ""
         self.command_failed = self.platform_query = False
         self.final_rejected = False
+
+    @property
+    def outcome(self) -> str:
+        """门禁临时覆盖审核结论，解除后回到已经完成或尚待继续的进度。"""
+
+        if self.skip:
+            return "skip"
+        return "gate" if self._gate_registered else self._review_outcome
 
     def close(self) -> None:
         """成功、取消及失败均由运行器回收。"""
@@ -115,20 +127,41 @@ class ReviewProgress:
             self.platform_query = False
             if self.skip:
                 return
-            self.status_errors = 0 if result.get("target_sha") else self.status_errors + 1
-            self.skip = bool(result.get("skip") or result.get("baseline_changed") or (
-                result.get("target_sha") and result["target_sha"] != self.context.review_target_sha
-            ))
+            # 同一次查询必须同时给出两个完整提交。缺失可重试，已确认变化则永久跳过。
+            self._gate_registered = False
+            event = self.context.event
+            source = review_sha(event.current_snapshot.head_sha) if event else None
+            target = review_sha(self.context.review_target_sha)
+            head = review_sha(result.get("head_sha"))
+            branch = review_sha(result.get("target_sha"))
+            self.skip = bool(
+                result.get("skip") or result.get("baseline_changed")
+                or (head and source and head != source) or (branch and target and branch != target)
+            )
+            self._versions_verified = bool(head and branch and head == source and branch == target and not self.skip)
+            if self.skip:
+                return
+            self.status_errors = 0 if self._versions_verified else self.status_errors + 1
             self.gate = bool(
                 result.get("draft") or result.get("has_conflicts") or result.get("mergeable") is False
                 or result.get("merge_status") in {"conflict", "dirty", "draft", "draft_status", "not_approved",
                                                    "discussions_not_resolved", "requested_changes", "locked_paths"}
                 or (not self.context.ignore_review_remote_ci and (result.get("ci") or {}).get("status") == "failure")
             )
-            if self.skip:
-                self.outcome = "skip"
-            elif not self.gate and self.outcome == "gate" and not self.published:
-                self.outcome = ""
+
+    def _publication_error(self) -> str:
+        """平台复核不足时只要求补查，保留已确认页和审核结果。"""
+
+        if not self.status_available:
+            return "当前运行无权使用 read_review_status 核实两端 SHA，请说明原因并登记 stop(reason=skip)，不发布评论。"
+        if not self._versions_verified:
+            message = "请调用 read_review_status，在同一次复核中确认源、目标 SHA 均与本轮一致。"
+            if self.status_errors >= 2:
+                message += "连续无法确认版本，可说明原因并登记 stop(reason=skip)，不发布评论。"
+            return message
+        if self.gate and not self._gate_registered:
+            return "最新复核确认门禁阻断，请用 review_progress 登记 stop(reason=gate) 和具体证据，仅报告阻断及已审范围。"
+        return ""
 
     def hint(self) -> str:
         """不把仓库内容、模型声明或未确认页标识插入系统指令。"""
@@ -138,7 +171,11 @@ class ReviewProgress:
         if self.published:
             return "本轮审核评论已发布，不要重复发布。按原任务完成后续处理。"
         if self.outcome:
-            return f"审核登记结果 {self.outcome}。复核两端版本后按实际范围发布结论。"
+            instruction = self._publication_error() or (
+                "仅报告门禁阻断和已审范围，不得声称整体通过或合并。" if self.outcome == "gate"
+                else "已核实两端版本，按实际审核范围发布结论。"
+            )
+            return f"审核登记结果 {self.outcome}。{instruction}"
         reminder = "提前结束已被拒绝，请调用工具继续审核。" if self.final_rejected else ""
         progress = (
             f"本轮 review_progress 已确认 {self.pages} 页，{self.offset}/"
@@ -152,13 +189,19 @@ class ReviewProgress:
     def require_ready(self, *, final: bool, managed: bool) -> None:
         """托管评论和无工具最终回答共用准入判断，防止被拒绝后直接退出。"""
 
-        if self.outcome == "skip":
-            if final:
-                return
+        # 发布后的合并复核可能又遇到状态变化，允许结束，但再次写评论仍需校验。
+        if final and (self.published or self.skip):
+            return
+        if self.skip:
             raise ValueError("当前版本已失效或无需审核，禁止发布评论")
         if not self.outcome:
             raise ValueError(self.hint())
-        if final and managed and not self.published:
+        if final and not managed:
+            return
+        error = self._publication_error()
+        if error:
+            raise ValueError(error)
+        if final:
             raise ValueError("尚未成功发布本轮托管评论，请先调用 publish_comment。")
 
     async def execute(self, args: dict[str, Any], executor: ModelToolExecutor, store: ToolResultStore) -> dict[str, Any]:
@@ -203,7 +246,9 @@ class ReviewProgress:
             if (args.get("standards_checked") is not True or args.get("consistency_checked") is not True
                     or args.get("related_paths") not in _RELATED_PATHS):
                 raise ValueError("差异已核对，无需再传 reviewed_page。" + _COMPLETE_HINT)
-            self.outcome = "complete"
+            # 开审时的状态不能授权发布。重复提交 complete 由上方的已登记分支处理。
+            self._review_outcome = "complete"
+            self._versions_verified = False
             return {"outcome": self.outcome, "pages": self.pages}
         if self.offset == self.size:
             return {"diff_complete": True, "pages": self.pages, "next": _COMPLETE_HINT}
@@ -235,20 +280,25 @@ class ReviewProgress:
         evidence = args.get("evidence")
         if not isinstance(evidence, str) or not evidence.strip():
             raise ValueError("提前停止必须说明具体阻断证据或不可恢复的取证错误")
-        if self.published or self.outcome == "skip":
+        if self.skip or (self.published and not (reason == "gate" and self.gate)):
             return {"outcome": self.outcome, "published": self.published}
         quote = args.get("quote")
         verified = isinstance(quote, str) and bool(quote.strip()) and quote.strip() in self.command_output
         if reason in ("gate", "skip"):
-            if not (self.gate and reason == "gate" or reason == "skip" and self.status_errors >= 2
-                    or self.platform_query and verified and not self.command_failed):
+            can_skip = self.status_errors >= 2 or not self.status_available
+            if not ((self.gate and reason == "gate") or (can_skip and reason == "skip")
+                    or (self.platform_query and verified and not self.command_failed)):
                 raise ValueError("请用 read_review_status 核实阻断或用 quote 摘录最近一次 gh/glab 查询的具体依据")
         elif reason == "unavailable":
             if self.diff_errors < 2:
                 raise ValueError("请重试必需差异查询。无法可靠确认版本时按 skip 处理，补充测试受限不能中止审核")
         elif reason != "configuration" or not self.context.review_has_requirements or not verified:
             raise ValueError("配置错误须有显式指定的 Skill 或文档目录，用 quote 提供核对结果，其他情况请继续审核")
-        self.outcome = reason
-        self.skip = reason == "skip"
+        if reason == "skip":
+            self.skip = True
+        elif reason == "gate":
+            self._gate_registered = True
+        else:
+            self._review_outcome = reason
         return {"outcome": reason, "confirmed_pages": self.pages, "remaining_bytes": self.size - self.offset
                 if self.file else None, "message": "禁止给出整体通过结论或合并，按实际范围和具体证据处理"}

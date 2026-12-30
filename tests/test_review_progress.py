@@ -47,6 +47,136 @@ def progress(reader):
         state.close()
 
 
+@pytest.fixture
+def versions(reader):
+    """同一次平台查询返回的两端真实提交。"""
+
+    return {"head_sha": reader.context.event.current_snapshot.head_sha, "target_sha": reader.context.review_target_sha}
+
+
+@pytest.fixture
+async def completed(progress, reader, store, versions):
+    """模拟开审时已核实版本，并完整核对本轮差异。"""
+
+    progress.observe("read_review_status", versions)
+    page = await progress.execute({"action": "next"}, reader, store)
+    await progress.execute({
+        "action": "complete", "reviewed_page": page["page_id"], "standards_checked": True,
+        "consistency_checked": True, "related_paths": "no_confirmed_defect",
+    }, reader, store)
+    return progress
+
+
+@pytest.mark.parametrize("missing", ["head_sha", "target_sha"])
+async def test_publish_requires_fresh_pair_after_completion(completed, versions, missing, reader, store):
+    """登记前的查询、半份版本和后续失败都不能放行，恢复时保留完整进度。"""
+
+    with pytest.raises(ValueError, match="read_review_status"):
+        completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", versions)
+    completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", {**versions, missing: None})
+    with pytest.raises(ValueError, match="read_review_status"):
+        completed.require_ready(final=False, managed=True)
+    # 另一次只查到缺失的一端也不能拼成一对有效版本。
+    completed.observe("read_review_status", {missing: versions[missing]})
+    with pytest.raises(ValueError, match="skip"):
+        completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", {**versions, "ci": {"status": "unknown"}})
+    completed.require_ready(final=False, managed=True)
+    assert completed.outcome == "complete" and completed.pages == 1 and completed.offset == completed.size
+    with pytest.raises(ValueError):
+        await completed.execute({"action": "stop", "reason": "skip", "evidence": "上一次查询失败"}, reader, store)
+
+
+@pytest.mark.parametrize("blocker", [{"draft": True}, {"has_conflicts": True}, {"ci": {"status": "failure"}}])
+async def test_new_gate_requires_registration_and_clear_restores_completion(completed, reader, store, versions, blocker):
+    """新增门禁必须专门登记，阻断消失后无需重新审核或补交完成条件。"""
+
+    completed.observe("read_review_status", {**versions, **blocker})
+    with pytest.raises(ValueError, match="gate"):
+        completed.require_ready(final=False, managed=True)
+    gate = {"action": "stop", "reason": "gate", "evidence": "平台已确认阻断"}
+    await completed.execute(gate, reader, store)
+    assert completed.outcome == "gate"
+    completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", {**versions, "target_sha": None, **blocker})
+    with pytest.raises(ValueError, match="read_review_status"):
+        completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", versions)
+    assert completed.outcome == "complete" and completed.pages == 1
+    completed.require_ready(final=False, managed=True)
+
+
+@pytest.mark.parametrize("changed", ["head_sha", "target_sha"])
+async def test_version_change_after_completion_is_permanent(completed, versions, changed):
+    """已经确认的任一端变化不能靠后来的同值刷新撤销。"""
+
+    completed.observe("read_review_status", {**versions, changed: "0" * 40})
+    completed.observe("read_review_status", versions)
+    with pytest.raises(ValueError, match="禁止发布"):
+        completed.require_ready(final=False, managed=True)
+    completed.require_ready(final=True, managed=True)
+
+
+async def test_repeated_missing_version_can_finish_without_comment(completed, reader, store, versions):
+    """暂时无法读取目标引用时允许重查，两次失败后可无评论退出。"""
+
+    skip = {"action": "stop", "reason": "skip", "evidence": "无法确认目标引用"}
+    completed.observe("read_review_status", {**versions, "target_sha": None})
+    with pytest.raises(ValueError):
+        await completed.execute(skip, reader, store)
+    completed.observe("read_review_status", {**versions, "target_sha": None})
+    await completed.execute(skip, reader, store)
+    completed.require_ready(final=True, managed=True)
+    with pytest.raises(ValueError):
+        completed.require_ready(final=False, managed=True)
+
+
+async def test_no_platform_tool_cannot_authorize_comment(completed, reader, store):
+    """未开放实时读取权限时，保留无评论出口，不能凭 CLI 输出授予发布资格。"""
+
+    completed.status_available = False
+    completed.observe("execute_command", {"stdout": "REVIEW_REQUIRED"}, {"command": "gh pr view 7"})
+    await completed.execute({
+        "action": "stop", "reason": "gate", "evidence": "缺少审批", "quote": "REVIEW_REQUIRED",
+    }, reader, store)
+    with pytest.raises(ValueError, match="skip"):
+        completed.require_ready(final=False, managed=True)
+    await completed.execute({"action": "stop", "reason": "skip", "evidence": "无法核验版本"}, reader, store)
+    completed.require_ready(final=True, managed=True)
+
+
+async def test_ignore_policy_still_checks_versions_and_independent_gates(completed, reader, store, versions):
+    """忽略检查结果的仓库仍须处理独立门禁，旧登记不能授权新的阻断。"""
+
+    reader.context.ignore_review_remote_ci = True
+    completed.observe("read_review_status", {**versions, "ci": {"status": "failure"}})
+    completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", {**versions, "draft": True})
+    await completed.execute({"action": "stop", "reason": "gate", "evidence": "草稿"}, reader, store)
+    completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", {**versions, "merge_status": "not_approved"})
+    with pytest.raises(ValueError, match="gate"):
+        completed.require_ready(final=False, managed=True)
+    completed.observe("read_review_status", {**versions, "target_sha": "1234"})
+    with pytest.raises(ValueError, match="read_review_status"):
+        completed.require_ready(final=False, managed=True)
+
+
+async def test_after_publication_refresh_only_guards_further_writes(progress, reader, store, versions):
+    """已有阻断评论后，失败的复查不能授权更新，也不应强迫模型再审核一次。"""
+
+    progress.observe("read_review_status", {**versions, "draft": True})
+    await progress.execute({"action": "stop", "reason": "gate", "evidence": "草稿"}, reader, store)
+    progress.require_ready(final=False, managed=True)
+    progress.observe("publish_comment", {"comment_id": "1"})
+    progress.observe("read_review_status", {"error": "平台超时"})
+    with pytest.raises(ValueError):
+        progress.require_ready(final=False, managed=True)
+    progress.require_ready(final=True, managed=True)
+
+
 async def test_file_budget_rejects_incomplete_diff(reader, progress, store):
     """预算不足时不保留半页，也不占用后续重试空间。"""
 
@@ -61,7 +191,7 @@ async def test_file_budget_rejects_incomplete_diff(reader, progress, store):
     assert progress.file is None and store.remaining_file_bytes == 1
 
 
-async def test_all_diff_pages_required(reader, progress, store):
+async def test_all_diff_pages_required(reader, progress, store, versions):
     """工作目录未提交改动不进入差异，不能跳页，也不能仅凭到达末页发通过评论。"""
 
     (reader.repository.workspace / "feature").write_text("工作目录修改")
@@ -84,6 +214,7 @@ async def test_all_diff_pages_required(reader, progress, store):
             await progress.execute({**complete, field: False}, reader, store)
     # 没有确认缺陷可在原有完成调用中直接登记，不要求额外取证。
     await progress.execute(complete, reader, store)
+    progress.observe("read_review_status", versions)
     progress.require_ready(final=False, managed=True)
     with pytest.raises(ValueError):
         progress.require_ready(final=True, managed=True)
@@ -91,7 +222,7 @@ async def test_all_diff_pages_required(reader, progress, store):
     progress.require_ready(final=True, managed=True)
 
 
-async def test_related_paths_required_before_publish_or_finish(reader, progress, store):
+async def test_related_paths_required_before_publish_or_finish(reader, progress, store, versions):
     """确认末页后遗漏复核结果时，保留页进度并拦截评论与直接结束。"""
 
     field = review_progress_tool()["parameters"]["properties"]["related_paths"]
@@ -110,6 +241,7 @@ async def test_related_paths_required_before_publish_or_finish(reader, progress,
     # 同轮补交只提交完成条件，不重读差异，也不要求列出检查清单。
     result = await progress.execute({**complete, "related_paths": "checked"}, reader, store)
     assert result["outcome"] == "complete" and result["pages"] == 1
+    progress.observe("read_review_status", versions)
     progress.require_ready(final=False, managed=True)
 
 
@@ -184,19 +316,19 @@ async def test_configuration_error_requires_explicit_configuration(reader, progr
 
 
 @pytest.mark.parametrize("ignore", [True, False])
-async def test_early_stop_and_stale_version(reader, progress, store, ignore):
+async def test_early_stop_and_stale_version(reader, progress, store, ignore, versions):
     """按本轮固定策略认定门禁，关闭和换版本时禁止发布。"""
 
     reader.context.ignore_review_remote_ci = ignore
     gate = {"action": "stop", "reason": "gate", "evidence": "平台检查失败"}
-    progress.observe("read_review_status", {"ci": {"status": "failure"}, "target_sha": reader.context.review_target_sha})
+    progress.observe("read_review_status", {**versions, "ci": {"status": "failure"}})
     if ignore:
         with pytest.raises(ValueError):
             await progress.execute(gate, reader, store)
-        progress.observe("read_review_status", {"draft": True})
+        progress.observe("read_review_status", {**versions, "draft": True})
     await progress.execute(gate, reader, store)
     progress.require_ready(final=False, managed=True)
-    progress.observe("read_review_status", {"target_sha": reader.context.review_target_sha})
+    progress.observe("read_review_status", versions)
     with pytest.raises(ValueError):
         progress.require_ready(final=False, managed=True)
     progress.observe("read_review_status", {"target_sha": "0" * 40})
@@ -232,7 +364,7 @@ async def test_optional_tests_cannot_end_review(reader, progress, store, monkeyp
 
 
 @pytest.mark.parametrize("related_paths", ["checked", "no_confirmed_defect"])
-async def test_model_must_resume_review_after_compaction(reader, monkeypatch, related_paths):
+async def test_model_must_resume_review_after_compaction(reader, monkeypatch, related_paths, versions):
     """压缩后继续读页。缺陷复核允许补交，无缺陷直接完成，均只发布一次。"""
 
     config = reader.config
@@ -245,6 +377,7 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
     ModelProviderCredentialStore(config.database.path.parent / "model-provider-credentials").replace("test", "test-key")
     agent = config.agents["code-reviewer"].model_copy(update={
         "sandbox": "danger-full-access", "managed_comment": True, "managed_comment_slot": "review",
+        "network_access": True, "network_domains": [],
         "prompt": None, "prompt_file": Path("general-review.md"), "max_tool_rounds": 24,
     })
     logs, published, summaries, requests = [], [], [], []
@@ -253,6 +386,22 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
     reads = []
     comment = "同一缺陷影响两个入口，审核未通过" if related_paths == "checked" else "未发现阻塞问题，审核通过"
     corrections = []
+    status_calls = []
+    later_read = asyncio.Event()
+    tried_stale = False
+
+    async def status(*args, **kwargs):
+        """第二个查询先失败，较早发出的成功查询最后才返回。"""
+
+        status_calls.append(1)
+        index = len(status_calls)
+        if related_paths == "checked":
+            if index == 1:
+                await asyncio.wait_for(later_read.wait(), 2)
+            elif index == 2:
+                later_read.set()
+                raise TimeoutError("平台查询超时")
+        return versions
 
     async def read(self, sink):
         """只有首轮读取固定差异，摘要后复用本次脱敏副本。"""
@@ -272,6 +421,7 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
     async def handler(request):
         """模型依次尝试绕过进度、读页、确认、发布和完成。"""
 
+        nonlocal tried_stale
         body = json.loads(request.content)
         if _is_summary(body):
             summaries.append(body)
@@ -295,6 +445,19 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
         if published:
             return _response("审核完成")
         if "登记结果 complete" in body["instructions"]:
+            if not status_calls:
+                if related_paths == "checked":
+                    # 同轮并行读取时，后发请求失败不能让先发成功的旧版本重新放行。
+                    return httpx.Response(200, json={"output": [
+                        {"type": "function_call", "call_id": f"status-{n}", "name": "read_review_status", "arguments": "{}"}
+                        for n in range(2)
+                    ]})
+                return tool("read_review_status")
+            if len(status_calls) == 2:
+                if not tried_stale:
+                    tried_stale = True
+                    return tool("publish_comment", body="复核失败后错误使用旧状态")
+                return tool("read_review_status")
             return tool("publish_comment", body=comment)
         if i == 5:
             # 模拟供应商要求本轮上下文压缩，压缩后仍须从已确认字节继续。
@@ -318,12 +481,13 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
 
     monkeypatch.setattr(ModelToolExecutor, "read_review_diff", read)
     monkeypatch.setattr(ModelToolExecutor, "_publish_comment", publish)
+    monkeypatch.setattr("teamwork_review_agents.review_materials.platform_facts", status)
     monkeypatch.setattr("teamwork_review_agents.codex_model_runner._instructions", lambda **kwargs: "审核")
     monkeypatch.setattr("teamwork_review_agents.codex_model_runner.ExternalModelClient",
                         partial(ExternalModelClient, transport=httpx.MockTransport(handler)))
     result = await CodexModelRunner(config, provider_id="test").run(
         run_id="r", root_run_id="r", parent_run_id=None, agent_name="code-reviewer", agent=agent,
-        repository=reader.repository, context=reader.context, prompt="核对全部差异", process_environment={},
+        repository=reader.repository, context=reader.context, prompt="核对全部差异", process_environment={"GITHUB_TOKEN": "test-token"},
         redactor=SecretRedactor(()), model_plan=resolve_model_plan(config, agent).selections, log_callback=log,
     )
     assert result.status == "completed", result.error
@@ -331,4 +495,5 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
     assert any("压缩时的审核进度" in json.dumps(request["input"], ensure_ascii=False) for request in requests)
     assert any(kind == "review.continue" for kind, _ in logs)
     assert len(corrections) == (1 if related_paths == "checked" else 0)
+    assert len(status_calls) == (3 if related_paths == "checked" else 1)
     assert published == [comment]

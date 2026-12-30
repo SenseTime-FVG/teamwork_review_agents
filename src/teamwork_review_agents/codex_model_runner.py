@@ -933,7 +933,11 @@ class CodexModelRunner:
         )
         if context is not None and context.preflight_run_id is None:
             tools = [*tools, repository_reader()]
-            if tool_executor.can_read_platform():
+            can_read_platform = tool_executor.can_read_platform()
+            if review is not None and agent.managed_comment:
+                # 权限不足时保留无评论结束路径，不引导模型绕过网络或凭据限制。
+                review.status_available = can_read_platform
+            if can_read_platform:
                 # 工具说明与实际返回字段保持一致，忽略模式不要求模型追查缺失的 CI。
                 description = "实时查询本轮 PR/MR 的源提交、目标分支真实 ref、草稿、冲突和描述。"
                 if not context.ignore_review_remote_ci:
@@ -1598,7 +1602,8 @@ class CodexModelRunner:
                     tool_result = redactor.data(tool_result)
                     if review is not None:
                         review.final_rejected = False
-                        review.observe(name, tool_result, arguments)
+                        if name != "read_review_status":
+                            review.observe(name, tool_result, arguments)
                     output_text = json.dumps(tool_result, ensure_ascii=False)
                     completed_item = _tool_log_item(
                         name,
@@ -1619,8 +1624,6 @@ class CodexModelRunner:
                 except Exception as exc:
                     check_stop()
                     error = redactor.text(str(exc))
-                    if review is not None and name == "read_review_status":
-                        review.status_errors += 1
                     if diagnosis:
                         diagnosis_errors.append((name, type(exc).__name__, error))
                     output_text = json.dumps(
@@ -1642,6 +1645,9 @@ class CodexModelRunner:
 
             async for call_index, call_id, output_text in ordered_tools(calls, execute_one):
                 check_stop()
+                if review is not None and calls[call_index]["name"] == "read_review_status":
+                    # 同组只读调用可能逆序返回。按模型请求顺序应用脱敏结果，异常也撤销旧凭据。
+                    review.observe("read_review_status", json.loads(output_text))
                 # 工具结果也要为完整对话 fork 留出位置；大结果继续保存在可补读文件中。
                 # 提前计入本轮所有待返回结果的结构和调用编号，避免最后一项无处放置。
                 result_shells = [
