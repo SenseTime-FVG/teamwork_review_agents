@@ -1,6 +1,7 @@
 """跨轮队列、规则隔离与领取时序回归。"""
 
 import asyncio
+import sqlite3
 import sys
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -212,6 +213,131 @@ async def test_partial_suppression_survives_restart_and_replanning(configured_ap
     assert sorted(calls) == [("audit", "event-1"), ("audit", "event-2"), ("review", "event-2")]
 
 
+@pytest.mark.parametrize("partial", [False, True], ids=["whole-event", "one-rule"])
+@pytest.mark.parametrize("arrive", ["append", "complete", "release"])
+async def test_replan_before_deduplication_write(
+    configured_app_factory, snapshot_factory, monkeypatch, partial, arrive,
+):
+    """A 和 B 同源，A 和 C 同目标。读取后到达的 C 必须在 A 被跳过前参加分组。"""
+
+    config = configured_app_factory()
+    config.rules = [review(deduplicate_source_branch_per_scan="across_scans",
+                           deduplicate_target_branch_per_scan="across_scans")]
+    if partial:
+        config.rules.append(review(name="audit"))
+    runner = Orchestrator(config, recover_interrupted=False)
+    store = runner.store
+    a = event(snapshot_factory, 1)
+    b = event(snapshot_factory, 2, number=8, target_branch="release")
+    c = event(snapshot_factory, 3, number=9, source_branch="other")
+    store.enqueue_events([a, b])
+    scanner = StateStore(config.database.path)
+    if arrive != "append":
+        scanner.save_snapshot_and_events(c.new, [c], scanning=True)
+    key = (c.repository_id, c.batch_id)
+    if arrive == "release":
+        # 数据库已确认成功，扫描协程尚未从工作线程返回，内存屏障要稍后才撤销。
+        scanner.finish_scan_batch(*key, watermark={})
+        runner._scan_barriers[key] = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    read = store.pending_scan_candidates
+    plans = []
+    calls = []
+
+    def read_then_finish(*args, **kwargs):
+        """用另一个连接在候选快照与去重写入之间提交扫描，无需依赖线程调度或延时。"""
+
+        events, suppressed = read(*args, **kwargs)
+        plans.append(([item.id for item in events], suppressed))
+        if len(plans) == 1:
+            if arrive == "append":
+                scanner.save_snapshot_and_events(c.new, [c], scanning=True)
+            if arrive == "release":
+                loop.call_soon_threadsafe(lambda: runner._scan_barriers.pop(key).set())
+            else:
+                scanner.finish_scan_batch(*key, watermark={})
+        return events, suppressed
+
+    async def execute(**kwargs):
+        """仅记录实际启动的规则，不执行外部命令。"""
+
+        calls.append((kwargs["rule_name"], kwargs["event"].id))
+
+    monkeypatch.setattr(store, "pending_scan_candidates", read_then_finish)
+    monkeypatch.setattr(runner.executor, "execute", execute)
+    summary = CycleSummary()
+    async with asyncio.timeout(5):
+        await runner.process_events(summary)
+    assert [item for rule, item in calls if rule == "review"] == [c.id]
+    assert sorted(item for rule, item in calls if rule == "audit") == ([a.id, b.id, c.id] if partial else [])
+    if arrive != "release":
+        assert plans[:2] == [([a.id, b.id], {}), ([a.id, b.id, c.id], {})]
+    assert summary.processed_events == 3 and not summary.errors
+
+
+def test_claim_rechecks_completed_scan_without_new_tail(configured_app_factory, snapshot_factory):
+    """扫描完成时没有新行入队，旧规划也不能再领取原事件。"""
+
+    store = Orchestrator(configured_app_factory(), recover_interrupted=False).store
+    old, newest = event(snapshot_factory, 1), event(snapshot_factory, 2)
+    store.enqueue_events([old])
+    store.save_snapshot_and_events(newest.new, [newest], scanning=True)
+    tip = store.inbox_tip()
+    store.finish_scan_batch(newest.repository_id, newest.batch_id, watermark={})
+    assert store.claim_event_batch([old.id], 1, expected_tip=tip) is None
+    assert store.get_event_detail(old.id)["attempts"] == 0
+
+
+@pytest.mark.parametrize("change", ["claimed", "suppressed"])
+async def test_deduplication_rechecks_winner_eligibility(configured_app_factory, snapshot_factory, monkeypatch, change):
+    """没有新增事件，原胜者已被其他调度领取或跳过本规则时也不能结算旧候选。"""
+
+    config = configured_app_factory()
+    config.rules = [review(deduplicate_per_scan="across_scans")]
+    runner = Orchestrator(config, recover_interrupted=False)
+    store = runner.store
+    old, winner = event(snapshot_factory, 1), event(snapshot_factory, 2)
+    store.enqueue_events([old, winner])
+    read = store.pending_scan_candidates
+
+    def read_then_change(tip):
+        """用独立事务修改胜者资格，保持队尾和扫描批次状态不变。"""
+
+        snapshot = read(tip)
+        if change == "claimed":
+            assert store.claim_event(winner.id, 1)
+        else:
+            store.suppress_event_rules([(winner.id, "review")])
+        return snapshot
+
+    monkeypatch.setattr(store, "pending_scan_candidates", read_then_change)
+    summary = CycleSummary()
+    assert not await runner._settle_scan_deduplicated_events(summary)
+    assert summary.processed_events == 0
+    assert store.get_event_detail(old.id)["status"] == "pending"
+
+
+async def test_deduplication_write_rolls_back_all_rules(configured_app_factory, snapshot_factory):
+    """同轮包含部分跳过和整条去重，后者写入失败不能留下前者的抑制记录。"""
+
+    config = configured_app_factory()
+    config.rules = [review(deduplicate_per_scan="across_scans"),
+                    review(name="audit", events=["change_request.commits_changed"])]
+    runner = Orchestrator(config, recover_interrupted=False)
+    store = runner.store
+    store.enqueue_events([event(snapshot_factory, 1), event(snapshot_factory, 2, action="target_commits_changed"),
+                          event(snapshot_factory, 3)])
+    with store.connect() as db:
+        db.execute("""CREATE TRIGGER fail_settlement BEFORE UPDATE OF status ON event_inbox
+                      WHEN NEW.status = 'unmatched' BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END""")
+    summary = CycleSummary()
+    with pytest.raises(sqlite3.IntegrityError, match="模拟写入失败"):
+        await runner._settle_scan_deduplicated_events(summary)
+    remaining, suppressed = store.pending_scan_candidates()
+    assert len(remaining) == 3 and not suppressed and summary.processed_events == 0
+
+
 async def test_recheck_at_claim_before_start(configured_app_factory, snapshot_factory, monkeypatch):
     """队列读取之后、领取之前到达的新事件也应替换旧事件。"""
 
@@ -223,7 +349,7 @@ async def test_recheck_at_claim_before_start(configured_app_factory, snapshot_fa
     tip = store.inbox_tip()
     store.enqueue_events([event(snapshot_factory, 1)])
     # 扫描边界取样后才写入的事件不能在本轮参与选胜，领取也必须退回重新规划。
-    await runner._settle_scan_deduplicated_events(CycleSummary(), {}, tip)
+    await runner._settle_scan_deduplicated_events(CycleSummary(), expected_tip=tip)
     assert store.get_event_detail("event-0")["status"] == "pending"
     assert store.claim_event_batch(["event-0"], 1, expected_tip=tip) is None
     assert store.get_event_detail("event-0")["attempts"] == 0

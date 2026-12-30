@@ -39,6 +39,7 @@ from .rules import rule_matches
 from .state import (
     CANCEL_SOURCE_ADMINISTRATOR,
     CANCEL_SOURCE_SERVICE_SHUTDOWN,
+    InboxTip,
     PreflightRerunConflict,
     ScanReplacement,
     StateStore,
@@ -831,16 +832,21 @@ class Orchestrator:
     async def _settle_scan_deduplicated_events(
         self,
         summary: CycleSummary,
-        scanning: dict[tuple[str, str], asyncio.Event] | None = None,
-        expected_tip: str | None = None,
-    ) -> None:
-        """在资源调度前按规则合并等待事件，仍命中其他规则的事件继续排队。"""
+        expected_tip: InboxTip | None = None,
+    ) -> bool:
+        """在资源调度前合并等待事件。返回 False 时须丢弃整轮规划，不能继续领取。"""
 
-        events, previous = await asyncio.to_thread(self.store.pending_scan_candidates, expected_tip)
-        events = [event for event in _complete_scan_events(events, scanning)
-                  if not self.activity.changed_since(event.repository_id, self._generation)]
+        if expected_tip is None:
+            expected_tip = await asyncio.to_thread(self.store.inbox_tip)
+        snapshot = await asyncio.to_thread(self.store.pending_scan_candidates, expected_tip)
+        if snapshot is None:
+            return False
+        events, previous = snapshot
+        # 候选已在同一读事务中限定为成功批次。尚未撤销的内存屏障只延后领取，
+        # 不能从分组中删掉已确认的候选，否则会提前拆散跨分支的连通组。
+        events = [event for event in events if not self.activity.changed_since(event.repository_id, self._generation)]
         if not events:
-            return
+            return True
         winners: set[str] = set()
         dropped: dict[str, set[str]] = {}
         across: set[str] = set()
@@ -861,37 +867,35 @@ class Orchestrator:
                             across.add(event.id)
         except Exception:
             # 条件解析失败交给原有单资源流程报告，不提前吞掉任何调用。
-            return
+            return True
 
         # 只对实际有待写回结果的仓库登记，空队列不阻止保存。
+        if not dropped:
+            return True
         affected = {event.repository_id for event in events if event.id in dropped}
+        candidates = {event.id: previous.get(event.id, set()) for event in events if event.repository_id in affected}
+        suppressions = [(event_id, name) for event_id in dropped.keys() & winners for name in dropped[event_id]]
+        terminal = {
+            event_id: "cross_scan_deduplicated" if event_id in across else "scan_deduplicated"
+            for event_id in dropped.keys() - winners
+        }
         with self.activity.using(affected, "合并待处理事件"):
-            partial = dropped.keys() & winners
-            if partial:
-                await asyncio.to_thread(
-                    self.store.suppress_event_rules,
-                    [(event_id, name) for event_id in partial for name in dropped[event_id]],
-                )
-            terminal = dropped.keys() - winners
-            for ids, reason in (
-                (terminal - across, "scan_deduplicated"),
-                (terminal & across, "cross_scan_deduplicated"),
-            ):
-                if not ids:
-                    continue
-                settled_ids = await asyncio.to_thread(
-                    self.store.settle_events_as_unmatched, ids,
-                    max_attempts=self.config.runtime.event_retry_count + 1, reason=reason,
-                )
-                for event_id in settled_ids:
-                    await asyncio.to_thread(self.store.finalize_terminal_target_event_context, event_id)
-                summary.processed_events += len(settled_ids)
+            committed = await asyncio.to_thread(
+                self.store.apply_scan_deduplication, expected_tip, candidates, suppressions, terminal,
+            )
+            if not committed:
+                return False
+            # 只有提交成功的整条事件才计入处理数，部分跳过的事件仍要执行其他规则。
+            summary.processed_events += len(terminal)
+            for event_id in terminal:
+                await asyncio.to_thread(self.store.finalize_terminal_target_event_context, event_id)
+        return True
 
     async def _process_resource_events(
         self,
         summary: CycleSummary,
         resource: tuple[str, int],
-        expected_tip: str | None = None,
+        expected_tip: InboxTip | None = None,
         scanning: dict[tuple[str, str], asyncio.Event] | None = None,
     ) -> str | None:
         """按批次顺序处理单个 PR / MR 当前已经入队的事件。"""
@@ -1380,15 +1384,14 @@ class Orchestrator:
             )
             for rule in self.config.rules
         )
-        planned_tip: str | None = None
-        planned_scans: dict[tuple[str, str], asyncio.Event] = {}
+        planned_tip: InboxTip | None = None
         active: dict[tuple[str, int], asyncio.Task[str | None]] = {}
         max_attempts = self.config.runtime.event_retry_count + 1
         stop_scheduling = False
         retry_after: dict[tuple[str, int], float] = {}
         loop = asyncio.get_running_loop()
 
-        async def process(worker: Orchestrator, resource: tuple[str, int], tip: str | None,
+        async def process(worker: Orchestrator, resource: tuple[str, int], tip: InboxTip | None,
                           barriers: dict[tuple[str, str], asyncio.Event]) -> str | None:
             """任务创建和协程真正启动之间也可能发生迁移，领取前再核对一次。"""
 
@@ -1408,23 +1411,24 @@ class Orchestrator:
                         retry_after.pop(resource, None)
                 worker = self._current_orchestrator()
                 planned_tip = None
-                planned_scans = {}
             # 等待在途批次正常结束，不能调用会取消整棵任务树的 request_shutdown。
             if self.update_pending():
                 stop_scheduling = True
             await worker._check_disk_waits()
             resources = []
             if not stop_scheduling:
-                # 先读取队尾，再记录扫描边界。后续若有新批次写入，规划与领取都会复核队尾。
-                tip = await asyncio.to_thread(self.store.inbox_tip) if deduplicate else None
-                scanning = self._scan_barriers.copy()
                 if deduplicate:
-                    # 仓库完成后即使队尾没变，也要基于完整批次重新规划一次。
-                    if tip != planned_tip or planned_scans != scanning or planned_blocked != self.activity.blocked:
+                    # 候选读取、结果提交和领取都复核同一个队列版本。
+                    tip = await asyncio.to_thread(self.store.inbox_tip)
+                    if tip != planned_tip or planned_blocked != self.activity.blocked:
                         planned_blocked = self.activity.blocked.copy()
-                        await worker._settle_scan_deduplicated_events(summary, scanning, tip)
+                        if not await worker._settle_scan_deduplicated_events(summary, tip):
+                            # 同一队尾的候选也可能已被其他任务领取，不能沿用上轮规划缓存。
+                            planned_tip = None
+                            continue
                         planned_tip = tip
-                        planned_scans = scanning
+                # 分组期间扫描协程可能已撤销屏障，领取前取最新状态，避免错过刚放行的胜者。
+                scanning = self._scan_barriers.copy()
                 resources = await asyncio.to_thread(
                     self.store.pending_event_resources,
                     max_attempts,
