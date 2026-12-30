@@ -486,6 +486,7 @@ async def test_gitlab_restart_replaces_interrupted_diagnosis_and_preserves_log(d
     rid = case.result.run_id
     case.store.begin_preflight_diagnosis(rid, "diagnoser")
     case.store.link_preflight_diagnosis_run(rid, "interrupted-agent")
+    assert case.store.mark_preflight_diagnosis_running(rid, "interrupted-agent")
     await executor._sync_failure_comment(case.repository, case.result, replace_existing=False, update_existing=True)
     assert "CI 失败诊断中" in case.remote.update_change_request_comment.call_args.args[2]
     case.store.recover_interrupted_work()

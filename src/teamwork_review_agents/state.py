@@ -2298,14 +2298,25 @@ class StateStore:
         return expected_attempt + 1
 
     def link_preflight_diagnosis_run(self, run_id: str, agent_run_id: str, *, attempt: int = 1) -> None:
-        """关联正常 Agent 审计记录，UI 复用运行日志与取消入口。"""
+        """只登记本轮排队运行，供管理页查看日志和取消。"""
 
         with self.connect() as connection:
             connection.execute(
-                """UPDATE preflight_diagnoses SET status = 'running', agent_run_id = ?
-                   WHERE preflight_run_id = ? AND attempt = ? AND status = 'queued'""",
+                """UPDATE preflight_diagnoses SET agent_run_id = ?
+                   WHERE preflight_run_id = ? AND attempt = ? AND status = 'queued' AND agent_run_id IS NULL""",
                 (agent_run_id, run_id, attempt),
             )
+
+    def mark_preflight_diagnosis_running(self, run_id: str, agent_run_id: str, *, attempt: int = 1) -> bool:
+        """仅允许本轮关联运行从排队转为诊断中，忽略重复或迟到的执行回调。"""
+
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """UPDATE preflight_diagnoses SET status = 'running'
+                   WHERE preflight_run_id = ? AND attempt = ? AND agent_run_id = ? AND status = 'queued'""",
+                (run_id, attempt, agent_run_id),
+            )
+        return cursor.rowcount == 1
 
     def finish_preflight_diagnosis(
         self, run_id: str, *, status: str, report: str = "", error: str | None = None, attempt: int = 1,

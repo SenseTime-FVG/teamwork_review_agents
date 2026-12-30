@@ -111,13 +111,21 @@ async def _run_diagnosis(
                 if attempt == 1:
                     await _retry_diagnosis_comment(store, run_id)
 
-    async def started(reservation: RunReservation) -> None:
-        """模型启动前立即关联运行，使排队和取消状态可追踪。"""
+    async def reserved(reservation: RunReservation) -> None:
+        """登记后即可查看和取消排队运行，暂不显示诊断进度。"""
 
         nonlocal agent_run_id
         agent_run_id = reservation.run_id
         await asyncio.to_thread(store.link_preflight_diagnosis_run, run_id, reservation.run_id, attempt=attempt)
-        await sync_comment(terminal=False)
+
+    async def running(reservation: RunReservation) -> None:
+        """仅在本轮关联的 Agent 进入执行阶段时同步进度。"""
+
+        changed = await asyncio.to_thread(
+            store.mark_preflight_diagnosis_running, run_id, reservation.run_id, attempt=attempt,
+        )
+        if changed:
+            await sync_comment(terminal=False)
 
     try:
         # 日志扫描在线程中进行，旧记录缺少可识别错误时仍沿用原有诊断路径。
@@ -131,7 +139,7 @@ async def _run_diagnosis(
             idempotency_key=key,
             rule_name="CI 失败诊断", task="根据本次 CI 日志与固定提交源码生成 Markdown 失败报告",
             extra_context=redactor.data(context), preflight_run_id=run_id, ci_log_gap=gap,
-            run_started_callback=started,
+            run_started_callback=reserved, run_execution_callback=running,
         )
         if answer is None or not answer.final_message.strip():
             raise RuntimeError("诊断 Agent 未返回有效报告")
