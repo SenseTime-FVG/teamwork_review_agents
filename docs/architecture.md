@@ -9,9 +9,9 @@
 ## 2. 系统分层
 
 1. **管理与入口层**：CLI 负责启动、停止、单次扫描和配置校验；React 管理界面通过 FastAPI 查看状态、编辑配置、手动扫描、暂停调度、取消运行和读取实时日志。
-2. **配置与运行层**：`ConfigManager` 负责 YAML 校验、版本和热加载；`BackgroundRuntime` 在 FastAPI 生命周期内串行发起扫描周期。
+2. **配置与运行层**：`ConfigManager` 负责 YAML 校验、版本和热加载；`BackgroundRuntime` 在 FastAPI 生命周期内组织扫描和调度；每轮扫描默认同时处理两个仓库，有新事件的仓库完成扫描后即可唤醒调度器。
 3. **采集与事件层**：GitHub / GitLab Provider 将平台数据归一为 `ChangeRequestSnapshot`；事件检测器比较快照及活动时间线，生成 `opened`、`merged`、`commits_changed` 等语义事件。
-4. **规则与编排层**：`Orchestrator` 从 SQLite 领取待处理事件，以规则的事件名、仓库和字段条件进行匹配；同一轮的多个事件可以按 `deduplicate_per_scan` 合并为一次 Agent 运行。
+4. **规则与编排层**：`Orchestrator` 从 SQLite 领取待处理事件，以规则的事件名、仓库和字段条件进行匹配；规则可按 PR / MR、源分支或目标分支进行[单轮或跨轮去重](design-cross-scan-deduplication.md)；跨轮只跳过仍在排队且已被替代的规则任务。
 5. **Agent 执行层**：`AgentExecutor` 负责幂等预约、写资源锁、环境变量与 Prompt 组装、Secret 脱敏、临时 clone/worktree 和清理策略；`CodexRunner` 启动 `codex exec --json --ephemeral` 并持续保存 JSONL 日志。
 6. **委托层**：根 Agent 只能通过应用注入的 MCP `invoke_agent` 调用白名单中的 sub-agent；系统限制递归深度、根任务总运行数和调用环。
 7. **持久化层**：SQLite 是跨进程一致性的中心，保存快照、活动游标、事件收件箱、事件到 Agent 的调度关系、Agent 运行、日志、配置版本、服务状态和资源租约。
@@ -22,7 +22,7 @@
 
 | Agent | 做什么 | 一句话主要思路 | 触发时机 |
 | --- | --- | --- | --- |
-| `general-reviewer` | 对 GitHub PR / GitLab MR 做完整代码审核，读取项目审核 Skill、设计文档和历史变更，校验源/目标 SHA、CI、可合并状态与平台门禁；最终发布一条顶层审核评论，只有全部通过才自动合并。 | **固定一对源/目标 SHA 作为不可变审核基准，以代码证据和平台门禁共同决定是否合并。** | 内置规则 `general-review` 在 `change_request.opened` 或 `change_request.reopened` 时直接触发；同轮事件对该 Agent 去重。标题精确为 `dependency(auto-update)`、`doc(auto-update)` 或 `auto-update` 时，Agent 自身会跳过。 |
+| `general-reviewer` | 对 GitHub PR / GitLab MR 做完整代码审核，读取项目审核 Skill、设计文档和历史变更，校验源/目标 SHA、CI、可合并状态与平台门禁；最终发布一条顶层审核评论，只有全部通过才自动合并。 | **固定一对源/目标 SHA 作为不可变审核基准，以代码证据和平台门禁共同决定是否合并。** | 内置规则 `general-review` 由打开、重开、源分支或目标分支提交变化触发，默认按 PR / MR 跨轮去重。标题精确为 `dependency(auto-update)`、`doc(auto-update)` 或 `auto-update` 时，Agent 自身会跳过。 |
 | `incremental-doc-update-runner` | 编排已合并 GitHub PR / GitLab MR 的文档自动更新：验证原始变更请求和合并前后 SHA，创建独立文档分支，调用文档子 Agent，核验其提交拓扑与远程状态，在同一平台创建 `doc(auto-update)` PR / MR，等待平台门禁、自动合并并清理分支。它不亲自判断或修改文档。 | **主 Agent 只管边界、分支、门禁与清理，把文档判断交给专职子 Agent。** | 内置规则 `增量文档更新` 在 `change_request.merged` 时直接触发，并设置 `inherit_workspace: true`。Prompt 根据仓库上下文中的 `provider_kind` 选择 GitHub 或 GitLab 路径；自动更新标题会被防循环逻辑跳过。 |
 | `incremental-doc-updater` | 在 Runner 指定的固定提交范围内，通过文档索引建立最小候选集，只更新确实受影响的文档和索引；有修改时仅创建一个题为 `doc(auto-update)` 的提交并推送，返回结构化状态。它不创建或合并 PR / MR。 | **用固定净差异和文档索引做增量路由，以最少读取完成最小必要更新。** | 没有内置规则直接触发；仅当 Runner 完成 PR / MR、SHA、分支和环境变量校验后，通过 MCP `invoke_agent` 委托。默认 Agent 名来自 `INCREMENTAL_DOC_UPDATER_AGENT_NAME=incremental-doc-updater`。 |
 
@@ -40,7 +40,7 @@
 
 ### 代码审核链
 
-`opened / reopened` → `general-reviewer` → 固定 SHA → 等待 CI 与平台门禁 → 完整审核 → 发布总结评论 → 全部通过才合并。
+`opened / reopened / commits_changed / target_commits_changed` → 按规则运行本地门禁 → `general-reviewer` 固定源和目标 SHA → 完整审核 → 发布结论。仅审核模式不等待远端 CI；开启自动合并时仍须满足平台的强制门禁。仓库可独立选择[远端 CI 审核策略](design-review-remote-ci-policy.md)。
 
 ### 合并后文档链
 

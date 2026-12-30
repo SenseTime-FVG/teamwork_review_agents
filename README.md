@@ -756,7 +756,7 @@ teamwork-review-agents start -c /path/to/review.config.yaml
 teamwork-review-agents scan-once -c /path/to/review.config.yaml
 ```
 
-Preflight 在临时 detached worktree 中校验准确的 MR / PR Head SHA，不修改基础仓库或 Agent 运行工作区。启用的仓库会在首次发现 MR / PR 时自动产生 `change_request.discovered` 事件，不受全局开关影响。同一仓库、MR / PR、Head SHA 和配置版本只运行一次。规则要求 CI、仓库启用 CI 且变更请求当前打开时，代码失败或超时只阻断该类规则；未选择 CI 的规则不等待门禁。仓库没有配置 CI，或变更请求已关闭、合并时，规则会跳过 CI 并直接启动 Agent。Git、进程启动或首次状态发布等基础设施错误沿用要求 CI 的事件重试；本地命令已有终态后，平台回写失败只补发状态，不会重新执行命令。
+Preflight 在临时 detached worktree 中校验准确的 MR / PR Head SHA，不修改基础仓库或 Agent 运行工作区。启用的仓库会在首次发现 MR / PR 时自动产生 `change_request.discovered` 事件，不受全局开关影响。自动门禁按仓库、MR / PR、Head SHA 和实际 CI 配置指纹复用结果；启用旧 CI 自动取消时还区分源版本代次。需要主动重新执行时，使用事件详情的[强制重新运行 CI](docs/preflight-ci.md#强制重新运行-ci)。规则要求 CI、仓库启用 CI 且变更请求当前打开时，代码失败或超时只阻断该类规则；未选择 CI 的规则不等待门禁。仓库没有配置 CI，或变更请求已关闭、合并时，规则会跳过 CI 并直接启动 Agent。Git、进程启动或首次状态发布等基础设施错误沿用要求 CI 的事件重试；本地命令已有终态后，平台回写失败只补发状态，不会重新执行命令。
 
 默认启用的 `cache_enabled` 会为每个仓库建立稳定缓存根目录，并把 uv、pip、Poetry、PDM、npm/pnpm/Yarn、Bun、Cargo、Go、Maven、Gradle、NuGet、Composer、Playwright、Puppeteer 和 Deno 等常见缓存定向到该目录。同一仓库跨分支、跨 PR 共享下载缓存，但临时 worktree、HOME 和安装产物仍按运行隔离。仓库详情中的“执行 CI / 预热缓存”会针对远端默认分支最新提交启动不限时、可取消的手动 CI；它不创建 MR / PR 事件、不触发 Agent，也不回写 Commit Status。运行概览、事件详情和运行与日志页使用同一个 CI 详情抽屉持续显示 Git 阶段、当前步骤与命令输出。
 
@@ -770,7 +770,7 @@ Preflight 在临时 detached worktree 中校验准确的 MR / PR Head SHA，不�
 
 每个 CI 步骤本质上是一条“执行程序 + 参数数组”，不是隐式拼接的一整段 Bash。简单检查可直接配置为 `python -m pytest`、`npm test` 等参数数组；复杂流程建议由目标仓库维护 `ci/preflight.sh`，再配置 `bash ci/preflight.sh`。仓库页提供相同的结构化步骤编辑器。
 
-上传 GitHub PR Artifact 需要 [Pull requests 写权限](https://docs.github.com/en/rest/pulls/artifacts)。Provider Token 需要读取 MR / PR 和写 Commit Status 的权限；开启失败评论时，还需要创建、更新和删除 GitHub PR Issue Comment 或 GitLab MR Note 的权限。CI 子进程只隐式继承工具所需的基础环境，`HOME` 会替换成一次性空目录；Provider Token 默认加入 CI 环境，管理员关闭对应变量的“进入进程”后才移除。CI 中的原生 Git 也会使用本轮临时 askpass 凭证。Codex/OpenAI 模型凭据始终不会通过该开关进入 CI。具体步骤、工具安装和目标仓库脚本由接入仓库维护。
+上传和清理 GitHub PR Artifacts 都需要 [Pull requests 写权限](https://docs.github.com/en/rest/pulls/artifacts)，仅有评论写权限不足。Provider Token 需要读取 MR / PR 和写 Commit Status 的权限；开启失败评论时，还需要创建、更新和删除 GitHub PR Issue Comment 或 GitLab MR Note 的权限。CI 子进程只隐式继承工具所需的基础环境，`HOME` 会替换成一次性空目录；Provider Token 默认加入 CI 环境，管理员关闭对应变量的“进入进程”后才移除。CI 中的原生 Git 也会使用本轮临时 askpass 凭证。Codex/OpenAI 模型凭据始终不会通过该开关进入 CI。具体步骤、工具安装和目标仓库脚本由接入仓库维护。
 
 Preflight 的临时 worktree 和环境过滤不是容器或操作系统级安全边界。本方案的威胁模型是可信内部成员提交的 PR，建议使用专门的 WSL 用户运行服务，不在该账号下保存无关凭据。若未来需要检查 fork 或其他不可信代码，应先把执行器迁移到独立容器或虚拟机，并限制文件系统、进程和网络访问。
 

@@ -1,6 +1,6 @@
 # 仅审核模式不等待远端 CI
 
-下文描述默认的检查模式。仓库选择「忽略远端 CI」时，按[远端 CI 审核策略](design-review-remote-ci-policy.md)执行。
+下文描述默认的检查模式。仓库选择「忽略远端 CI」时，按[远端 CI 审核策略](design-review-remote-ci-policy.md)执行。托管模型发布前还须满足[审核完成条件](design-review-progress.md)：登记审核完成后重新核对两端 SHA；这一步不等待 CI。
 
 ## 行为
 

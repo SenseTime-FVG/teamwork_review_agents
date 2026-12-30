@@ -18,7 +18,7 @@
 
 编排器向事件 Agent 提供独立的 `local_preflight` 摘要。`passed` 绑定本次成功结果的仓库、编号及源 SHA，附带运行 ID 和复用标记；`skipped` 按实际规则说明跳过原因，不伪装为通过。摘要不含原始日志，随可信调用上下文传给子 Agent，与 CI 失败诊断的 `preflight_run_id` 授权分离。审核模型只按摘要报告后台执行事实，不查询、补跑或重新判断本地门禁；缺少摘要也不增加阻断条件。模型额外专项测试单独报告，环境限制不覆盖后台成功结果，真实可复现的代码问题仍按审核标准处理。远端 CI 检查和平台实际门禁不变，详见 [本地门禁上下文设计](design-review-local-ci-context.md)。
 
-同一批次中未要求 CI 的 Agent 会立即启动，不等待 Preflight。要求 CI 的规则按仓库 ID、PR / MR 编号、源提交 SHA 和本地 CI 配置指纹复用结果。指纹包括步骤、超时、输出上限、依赖缓存、仓库检出、平台凭据配置和状态名称；审批变化、触发规则和 Agent 配置变更不影响复用。完整配置版本仅用于审计。旧记录首次被查询时，若最近一次同提交运行的历史配置可验证且指纹一致，系统沿用原运行和日志。
+同一批次中未要求 CI 的 Agent 会立即启动，不等待 Preflight。要求 CI 的规则按仓库 ID、PR / MR 编号、源提交 SHA 和本地 CI 配置指纹复用结果。启用 `cancel_superseded`（默认）时，复用键还区分源版本代次，避免源分支强推回同一 SHA 后复用曾被替代的运行。指纹包括步骤、超时、输出上限、依赖缓存、仓库检出、平台凭据配置和状态名称；审批变化、触发规则和 Agent 配置变更不影响复用。完整配置版本仅用于审计。旧记录首次被查询时，若最近一次同提交运行的历史配置可验证且指纹一致，系统沿用原运行和日志。
 
 `success`、`failure` 与 `timed_out` 是可复用的本地终态。Git、进程启动或清理故障产生的 `error` 只影响要求 CI 的事件路径，并按事件重试额度再次执行。基础设施异常耗尽自动重试后，扫描事件继续复用该终态以避免无限运行。
 
@@ -184,7 +184,7 @@ preflight:
 
 自动 CI 先回写终态，日志由独立队列发布。GitHub 通过后不发布评论或新日志，清理当前活动失败评论和已登记的历史 CI 分卷。失败或超时后，完整运行记录以 HTML 格式上传到当前 PR 的 **Artifacts**，包含步骤、时间、退出码和保存的输出。开启 `publish_failure_comment` 时，同一条评论直接展示最后 12 行以内、转义后不超过 4 KiB 的输出，并在上传完成后补充日志链接和折叠的开启说明。关闭时不发评论，状态入口直接指向 Artifact。
 
-首次查看时，登录有仓库读取权限的 GitHub 账号，点击右上角头像 → **Feature preview** → **Pull Request Artifacts**，启用后重新打开链接。如果看到 HTML 源码，点击 **Preview**。详见 [GitHub 功能说明](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts)。上传需要支持该接口的 GitHub 实例和 [Pull requests 写权限](https://docs.github.com/en/rest/pulls/artifacts)。
+首次查看时，登录有仓库读取权限的 GitHub 账号，点击右上角头像 → **Feature preview** → **Pull Request Artifacts**，启用后重新打开链接。如果看到 HTML 源码，点击 **Preview**。详见 [GitHub 功能说明](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts)。上传和删除报告分卷需要支持该接口的 GitHub 实例，以及具备 [Pull requests 写权限](https://docs.github.com/en/rest/pulls/artifacts)的 Provider Token；仅有评论写权限不足。关闭失败评论也不会关闭 Artifact 上传或清理。
 
 GitHub 单卷 HTML 上限为 **7 MiB**。先从上限中扣除每卷的 HTML 标记，再用脱敏、转义后的 UTF-8 字节数除以可用容量，向上取整得到卷数，最后均分。例如 15 MiB 的普通日志分为约 5 MiB × 3 卷。优先在平均值附近的行尾断开，遇到超长行或容量不足时按完整字符和 HTML 实体切分。所有分卷共用一条评论。目录过长时，可在 PR 的 Artifacts 列表中搜索评论给出的运行标识。单次发布限时十分钟，中断后复用已上传且内容一致的卷。
 
