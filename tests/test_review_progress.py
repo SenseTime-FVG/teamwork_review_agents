@@ -363,15 +363,19 @@ async def test_optional_tests_cannot_end_review(reader, progress, store, monkeyp
     assert result["outcome"] == "unavailable" and result["remaining_bytes"] is None
 
 
-@pytest.mark.parametrize("related_paths", ["checked", "no_confirmed_defect"])
-async def test_model_must_resume_review_after_compaction(reader, monkeypatch, related_paths, versions):
+@pytest.mark.parametrize("related_paths,large", [
+    ("checked", False), ("no_confirmed_defect", False), ("no_confirmed_defect", True),
+])
+async def test_model_must_resume_review_after_compaction(reader, monkeypatch, related_paths, versions, large):
     """压缩后继续读页。缺陷复核允许补交，无缺陷直接完成，均只发布一次。"""
 
     config = reader.config
-    config.runtime.context_compaction = _settings(tool_output_inline_bytes=4096, keep_recent_rounds=0)
+    # 小页沿用管理员显式配置，大页验证默认策略和实际传给模型的正文。
+    if not large:
+        config.runtime.context_compaction = _settings(tool_output_inline_bytes=4096, keep_recent_rounds=0)
     config.model_providers["test"] = ModelProviderConfig(
         display_name="测试", driver="openai_responses", base_url="https://model.example.test",
-        default_model="test", context_window_tokens=32768,
+        default_model="test", context_window_tokens=350000 if large else 32768,
     )
     config.runtime.default_model = ModelSelectionConfig(provider="test", model="test")
     ModelProviderCredentialStore(config.database.path.parent / "model-provider-credentials").replace("test", "test-key")
@@ -381,7 +385,7 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
         "prompt": None, "prompt_file": Path("general-review.md"), "max_tool_rounds": 24,
     })
     logs, published, summaries, requests = [], [], [], []
-    source = "a" * 14000
+    source = "a" * (150000 if large else 14000)
     receipts = []
     reads = []
     comment = "同一缺陷影响两个入口，审核未通过" if related_paths == "checked" else "未发现阻塞问题，审核通过"
@@ -491,9 +495,56 @@ async def test_model_must_resume_review_after_compaction(reader, monkeypatch, re
         redactor=SecretRedactor(()), model_plan=resolve_model_plan(config, agent).selections, log_callback=log,
     )
     assert result.status == "completed", result.error
-    assert reads == [1] and summaries and receipts == [1, 2, 3, 4]
+    assert reads == [1] and summaries
+    if large:
+        first = json.loads(requests[3]["input"][-1]["output"])
+        assert len(first["diff"].encode()) > 65536 and first["start"] == 0
+        assert receipts == [1, 2]
+    else:
+        assert receipts == [1, 2, 3, 4]
     assert any("压缩时的审核进度" in json.dumps(request["input"], ensure_ascii=False) for request in requests)
     assert any(kind == "review.continue" for kind, _ in logs)
     assert len(corrections) == (1 if related_paths == "checked" else 0)
     assert len(status_calls) == (3 if related_paths == "checked" else 1)
     assert published == [comment]
+
+
+async def test_dynamic_pages_resize_replay_and_keep_json_budget(reader, store, monkeypatch):
+    """先在宽窗口读页，再用小窗口重读，旧标识不能确认被缩短的内容。"""
+
+    from teamwork_review_agents.context_compaction import estimate_tokens
+
+    raw = ("文件\n" + '文😀"\\\t' * 40000 + "\nend").encode()
+    reads = []
+
+    async def read(sink):
+        """模拟跨多页长行，不能按换行截掉中间内容。"""
+        reads.append(1)
+        sink.feed(raw)
+
+    monkeypatch.setattr(reader, "read_review_diff", read)
+    state = ReviewProgress(reader.context, SecretRedactor(()), 120 * 1024)
+    try:
+        large = await state.execute({"action": "next"}, reader, store, available=250000)
+        assert 65536 < len(json.dumps(large, ensure_ascii=False).encode()) <= state.page_bytes
+        page = await state.execute({"action": "next"}, reader, store, available=12000)
+        assert large["diff"].startswith(page["diff"]) and large["end"] > page["end"]
+        assert page["start"] == state.offset == 0
+        with pytest.raises(ValueError, match="页标识无效"):
+            await state.execute({"action": "next", "reviewed_page": large["page_id"]}, reader, store)
+        covered = bytearray()
+        available = 12000
+        while "page_id" in page:
+            text = json.dumps(page, ensure_ascii=False)
+            assert estimate_tokens(text) <= available
+            assert store.prepare(text, inline_bytes=state.page_bytes, available_bytes=available)[1] is None
+            assert page["start"] == len(covered)
+            covered.extend(page["diff"].encode())
+            assert page["end"] == len(covered)
+            available = 180000
+            page = await state.execute(
+                {"action": "next", "reviewed_page": page["page_id"]}, reader, store, available=available,
+            )
+        assert covered == raw and page["diff_complete"] and reads == [1]
+    finally:
+        state.close()
