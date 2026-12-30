@@ -1,4 +1,4 @@
-import type { AgentPerformance, EventDetailRecord, QueueTiming, RunSummary } from "./types";
+import type { AgentCapacity, AgentPerformance, EventDetailRecord, QueueTiming, RunSummary } from "./types";
 
 export type TotalTiming = Pick<RunSummary, "started_at" | "finished_at" | "status">;
 // 事件可能只有调度记录，关联的运行尚未创建。
@@ -140,6 +140,23 @@ export function contextUsage(report: AgentPerformance) {
   };
 }
 
+// 观察期内的目标不等于实际准入额度，明确区分等待降档、暂停和逐步恢复。
+export function capacityLabel(capacity: Pick<AgentCapacity, "reason" | "limit" | "target" | "target_reason" | "maximum">): string {
+  const labels: Record<string, string> = {
+    fixed: "固定并发", host_idle: "负载较低", host_cpu: "CPU 限制", host_memory: "可用内存限制",
+    host_both: "CPU 和内存限制", host_unavailable: "主机采样不可用",
+    host_critical: "内存压力过高，暂停新任务", host_recovering: "等待负载稳定，逐步恢复",
+  };
+  if (capacity.target < capacity.limit) return `${labels[capacity.target_reason] ?? "负载升高"}，正在观察`;
+  if (capacity.limit === 0 && capacity.reason !== "host_critical") {
+    return capacity.reason === "host_unavailable" ? "采样不可用，继续暂停新任务" : "暂停新任务，等待内存稳定";
+  }
+  if (capacity.limit === capacity.maximum && ["host_cpu", "host_memory", "host_both"].includes(capacity.reason)) {
+    return "负载允许使用全部名额";
+  }
+  return labels[capacity.reason] ?? "动态调度";
+}
+
 // 列表中的当前原因和详情中的历史排队明细共用文案。
 export function queueReasonLabel(reason?: string | null): string | null {
   if (!reason) return null;
@@ -148,6 +165,12 @@ export function queueReasonLabel(reason?: string | null): string | null {
     source_priority: "新提交或新开启的请求优先",
     aged_priority: "等待较久的目标分支任务优先",
     global_concurrency: "等待全局并发槽",
+    host_cpu: "整机 CPU 使用率较高",
+    host_memory: "整机可用内存偏低",
+    host_both: "整机 CPU 和内存负载较高",
+    host_critical: "内存压力过高，暂停新任务",
+    host_recovering: "等待主机负载稳定后恢复并发",
+    host_unavailable: "主机采样不可用，限制并发",
     runtime_concurrency: "等待运行时 Agent 并发槽",
     agent_concurrency: "等待此 Agent 并发槽",
     change_request_order: "等待同一 PR / MR 前序批次",

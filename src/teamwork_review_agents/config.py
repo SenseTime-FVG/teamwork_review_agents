@@ -310,8 +310,12 @@ class WorkspaceCleanupConfig(BaseModel):
 class RuntimeConfig(BaseModel):
     """Agent 运行、重试与资源锁配置。"""
 
-    max_concurrent_agents: PositiveInt = 5
-    agent_concurrency_limit: PositiveInt = 5
+    # 显式设置的两项总额度仍是硬上限，动态调度只会收紧准入。
+    max_concurrent_agents: PositiveInt = 8
+    agent_concurrency_limit: PositiveInt = 8
+    agent_dynamic_concurrency: bool = True
+    agent_min_concurrency: int = Field(default=1, ge=1, le=8, strict=True)
+    agent_sample_interval_seconds: int = Field(default=5, ge=1, le=30, strict=True)
     # 留空沿用既有调度容量，配置后限制所有仓库的本地 CI 命令数。
     ci_step_concurrency_limit: PositiveInt | None = None
     # 共享电脑按整机 CPU 和可用内存限制新命令，不覆盖工具内部的工作进程数。
@@ -349,6 +353,16 @@ class RuntimeConfig(BaseModel):
     mcp_startup_timeout_seconds: PositiveInt = 15
     mcp_tool_timeout_seconds: PositiveInt = 1800
     max_jsonl_events: PositiveInt = 2000
+
+    @model_validator(mode="after")
+    def validate_agent_capacity(self) -> RuntimeConfig:
+        """拒绝无法满足的常规并发区间，保留关闭动态策略的兼容入口。"""
+
+        if self.agent_dynamic_concurrency and self.agent_min_concurrency > min(
+            self.max_concurrent_agents, self.agent_concurrency_limit,
+        ):
+            raise ValueError("Agent 最小并发不能超过全局和运行时并发上限")
+        return self
 
 
 class WebConfig(BaseModel):

@@ -29,10 +29,14 @@ database:
 
 # 可选：Agent、sub-agent、重试、默认模型和写资源锁参数。
 # runtime:
-#   # 服务级根 Agent 全局并发上限；管理入口位于“全局配置与环境”，默认 5。
-#   max_concurrent_agents: 5
-#   # 当前 Agent 调度执行额度；与全局上限取较小值。
-#   agent_concurrency_limit: 5
+#   # 根 Agent 总额度取以下两项的较小值。关闭动态并发后固定使用此值。
+#   max_concurrent_agents: 8
+#   agent_concurrency_limit: 8
+#   # 动态模式按整机 CPU 与可用内存调节，最多 8 个名额。严重内存压力下暂停新任务。
+#   agent_dynamic_concurrency: true
+#   agent_min_concurrency: 1
+#   # 采样间隔 1 至 30 秒。持续繁忙 10 秒后降档，资源充足时每 30 秒增加一个名额。
+#   agent_sample_interval_seconds: 5
 #   # 共享主机按 CPU 和内存允许 1 或 2 条 CI 命令并行，不改变脚本内部的并行度。
 #   ci_shared_host: true
 #   # 可选的固定上限，设置为 1 后自动和手动 CI 命令共用一个名额。

@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from typing import Any
 
+from .agent_capacity import AgentCapacity
 from .config import ScheduledRuleConfig
 from .executor import AgentExecutor, RunDeferredForUpdate
 from .models import ScheduledRunContext
@@ -66,6 +67,8 @@ class BackgroundRuntime:
         self._scheduled_occurrence_tasks: set[asyncio.Task[None]] = set()
         self._schedule_deadlines: dict[str, tuple[str, float]] = {}
         self.activity = RepositoryActivity()
+        self.capacity = AgentCapacity(lambda: self.manager.config.runtime)
+        self._capacity_task: asyncio.Task[None] | None = None
         self._orchestrator = self._new_orchestrator()
         # 扫描和分发可以同时使用同一实例，扫描结束不能移除仍在执行的旧配置实例。
         self._scanning_orchestrator: Orchestrator | None = None
@@ -94,7 +97,7 @@ class BackgroundRuntime:
         return Orchestrator(
             self.manager.config, recover_interrupted=False, update_pending=lambda: self.draining,
             scan_barriers=self._scan_barriers, notify_events=self.dispatch_events_now,
-            activity=self.activity, current_orchestrator=lambda: self._orchestrator,
+            activity=self.activity, current_orchestrator=lambda: self._orchestrator, capacity=self.capacity,
         )
 
     def set_draining(self, value: bool) -> None:
@@ -144,6 +147,10 @@ class BackgroundRuntime:
 
         self.curl_runtime.start()
         self.workspace_cleanup.start()
+        if self._capacity_task is None or self._capacity_task.done():
+            self._capacity_task = asyncio.create_task(
+                self.capacity.monitor(self._stop_event), name="teamwork-host-sampler",
+            )
         if self._scan_task is None or self._scan_task.done():
             self._scan_task = asyncio.create_task(
                 self._supervise_loop("scanner", self._scan_loop),
@@ -187,7 +194,7 @@ class BackgroundRuntime:
             )
         tasks = tuple(
             task
-            for task in (self._scan_task, self._dispatch_task, self._schedule_task, self._log_upload_task)
+            for task in (self._scan_task, self._dispatch_task, self._schedule_task, self._log_upload_task, self._capacity_task)
             if task is not None
         )
         tasks = (*tasks, *tuple(self._scheduled_occurrence_tasks))
@@ -198,6 +205,7 @@ class BackgroundRuntime:
         self._dispatch_task = None
         self._schedule_task = None
         self._log_upload_task = None
+        self._capacity_task = None
         self._scheduled_occurrence_tasks.clear()
         # 原地 exec 不会执行临时目录析构，必须等所有工作线程结束后显式回收。
         for orchestrator in orchestrators:
@@ -438,10 +446,16 @@ class BackgroundRuntime:
         """组合全局服务状态与可选仓库范围的统计，筛选不改变调度范围。"""
 
         stats = {"runs": {}, "events": {}, "change_requests": {}}
+        capacity = None
         repository_scan = None
         read_error = None
         try:
             stats = await asyncio.to_thread(self.store.dashboard_stats, repository_id)
+            # 上限和占用均按全局口径返回，不把当前仓库的运行数误当作整机使用量。
+            # 只读最近一次主机采样，状态刷新不触发采样或改变准入策略。
+            if self.capacity.sampled is not None:
+                counts = await asyncio.to_thread(self.store.scheduler_counts)
+                capacity = {**self.capacity.snapshot(), **counts}
             if repository_id:
                 repository_scan = await asyncio.to_thread(
                     self.store.get_service_state,
@@ -477,6 +491,7 @@ class BackgroundRuntime:
             "status_error": self.status_error or read_error,
             "backend_update": self.backend_update,
             "stats_available": read_error is None,
+            "agent_capacity": capacity,
             "background_tasks": background_tasks,
             "scheduled_rules": [
                 {

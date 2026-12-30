@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration, queueReasonLabel } from "../src/agentPerformance.ts";
+import { capacityLabel, agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration, queueReasonLabel } from "../src/agentPerformance.ts";
 import type { AgentPerformance, EventDetailRecord, EventPreflightSummary } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -202,4 +202,15 @@ test("单轮实测和峰值分开，历史数据缺失时不显示利用率", ()
     ratio: 0.2, tokens: "70,000 / 350,000 Token", latest: "20.0%", peak: "62.4%",
   });
   assert.equal(contextUsage({ ...report, latest_context: null }), null);
+});
+
+// 状态栏区分稳定期和真正降档，排队文案与历史记录兼容。
+test("动态并发区分观察、内存暂停和渐进恢复", () => {
+  const sample = { reason: "host_idle", limit: 8, target: 4, target_reason: "host_cpu", maximum: 8 };
+  assert.equal(capacityLabel(sample), "CPU 限制，正在观察");
+  assert.equal(capacityLabel({ ...sample, limit: 0, target: 0, reason: "host_critical" }), "内存压力过高，暂停新任务");
+  assert.equal(capacityLabel({ ...sample, limit: 0, reason: "host_recovering" }), "暂停新任务，等待内存稳定");
+  assert.equal(capacityLabel({ ...sample, limit: 2, reason: "host_recovering" }), "等待负载稳定，逐步恢复");
+  assert.equal(capacityLabel({ ...sample, limit: 4, maximum: 4, reason: "host_cpu" }), "负载允许使用全部名额");
+  assert.equal(queueReasonLabel("host_memory"), "整机可用内存偏低");
 });

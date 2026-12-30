@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .agent_resources import watch_agent_process
 from .filesystem import remove_tree
 from .git_auth import current_git_environment
 from .process_control import process_group_options, terminate_process
@@ -318,6 +319,7 @@ class ManagedMcpBroker:
                 env=environment,
                 **process_group_options(),
             )
+            watch_agent_process(broker.process)
             await broker._wait_until_ready()
             return broker
         except BaseException:

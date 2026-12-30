@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Literal
 from urllib.parse import urlparse
 
+from .agent_resources import watch_agent_process
 from .config import ProviderConfig, RepositoryConfig
 from .filesystem import remove_tree, temporary_directory
 from .git_acceleration import GitAcceleration
@@ -264,6 +265,7 @@ def _run_git(
     except OSError as exc:
         report("failed", error="无法启动 Git 命令")
         raise WorkspaceError("无法启动 Git 命令") from exc
+    watch_agent_process(process)
     assert process.stdout is not None and process.stderr is not None
     pipe_finished = threading.Event()
     stdout_reader = GitOutputReader(process.stdout, finished=pipe_finished)

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
 
+from .agent_capacity import AgentCapacity
 from .config import AppConfig, RepositoryConfig, RuleConfig, ScheduledRuleConfig
 from .environment import resolve_provider_token
 from .events import (
@@ -243,6 +244,7 @@ class Orchestrator:
         notify_events: Callable[[], None] | None = None,
         activity: RepositoryActivity | None = None,
         current_orchestrator: Callable[[], Orchestrator] | None = None,
+        capacity: AgentCapacity | None = None,
     ) -> None:
         self.activity = activity or RepositoryActivity()
         self._generation = self.activity.generation
@@ -252,7 +254,8 @@ class Orchestrator:
         self.store.initialize()
         if recover_interrupted:
             self.store.recover_interrupted_work()
-        self.executor = AgentExecutor(config, self.store)
+        # 定时批次与事件批次共用运行时传入的主机采样和升降档计时。
+        self.executor = AgentExecutor(config, self.store, capacity=capacity)
         # 旧配置的编排器也必须看到同一服务的更新状态。
         self.update_pending = update_pending or (lambda: False)
         # 配置热加载后，新扫描与旧调度器仍需识别同一批尚未写完的事件。

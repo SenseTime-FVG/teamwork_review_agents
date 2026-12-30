@@ -286,6 +286,7 @@ class StateStore:
                     queue_reason TEXT,
                     queue_only_seconds REAL,
                     queue_started_at REAL,
+                    resource_usage TEXT,
                     started_at REAL NOT NULL,
                     finished_at REAL
                 );
@@ -627,6 +628,7 @@ class StateStore:
             # 历史运行没有可靠的准入时间，保留空值与新运行的零等待区分。
             self._ensure_column(connection, "agent_runs", "queue_only_seconds", "REAL")
             self._ensure_column(connection, "agent_runs", "queue_started_at", "REAL")
+            self._ensure_column(connection, "agent_runs", "resource_usage", "TEXT")
             self._ensure_column(connection, "agent_runs", "model_snapshot", "TEXT")
             self._ensure_column(
                 connection,
@@ -3931,7 +3933,7 @@ class StateStore:
                     workspace_path = ?, workspace_status = ?, workspace_reason = ?,
                     workspace_started_at = ?, cancel_requested = 0,
                     cancel_source = NULL, concurrency_acquired = 0,
-                    queue_reason = NULL, queue_started_at = ?, queue_only_seconds = 0,
+                    queue_reason = NULL, queue_started_at = ?, queue_only_seconds = 0, resource_usage = NULL,
                     started_at = ?, finished_at = NULL
                 WHERE run_id = ?
                 """,
@@ -4072,6 +4074,8 @@ class StateStore:
         runtime_limit: int,
         agent_limit: int | None,
         acquire_global: bool,
+        host_limit: int | None = None,
+        host_reason: str = "host_unavailable",
         lock_groups: Sequence[tuple[str, list[str], str, int]] = (),
         queue_check: ScanReplacement | None = None,
     ) -> tuple[bool, str | None]:
@@ -4110,8 +4114,13 @@ class StateStore:
                     """
                 ).fetchone()
                 active_roots = int(global_count["count"])
-                last_slot = active_roots + 1 >= min(global_limit, runtime_limit)
-                if active_roots >= global_limit:
+                # 动态额度为零时只暂停新的根任务，不阻塞已获准任务的子调用。
+                ceiling = min(global_limit, runtime_limit)
+                effective = min(ceiling, host_limit) if host_limit is not None else ceiling
+                last_slot = active_roots + 1 >= effective
+                if effective < ceiling and active_roots >= effective:
+                    reason = host_reason
+                elif active_roots >= global_limit:
                     reason = "global_concurrency"
                 elif active_roots >= runtime_limit:
                     reason = "runtime_concurrency"
@@ -4693,6 +4702,16 @@ class StateStore:
                 ),
             )
 
+    def update_agent_resources(self, run_id: str, attempt: int, usage: dict[str, int | float]) -> None:
+        """只接受当前尝试的采样，重试和清理都不允许旧任务回填。"""
+
+        with self.connect() as connection:
+            connection.execute(
+                """UPDATE agent_runs SET resource_usage = ?
+                   WHERE run_id = ? AND attempts = ? AND status IN ('preparing', 'running')""",
+                (json.dumps(usage), run_id, attempt),
+            )
+
     def count_root_runs(self, root_run_id: str) -> int:
         """统计一个根任务下创建的不同 Agent 运行数。"""
 
@@ -4982,7 +5001,7 @@ class StateStore:
                 (run_id,),
             ).fetchall()
         result = self._decorate_run_record(dict(row))
-        for key in ("environment", "usage", "model_snapshot", "trigger_context"):
+        for key in ("environment", "usage", "model_snapshot", "trigger_context", "resource_usage"):
             if result.get(key):
                 result[key] = json.loads(result[key])
         result.pop("events", None)
@@ -5131,6 +5150,20 @@ class StateStore:
             if result.get("trigger_context"):
                 result["trigger_context"] = json.loads(result["trigger_context"])
         return results
+
+    def scheduler_counts(self) -> dict[str, int]:
+        """与准入事务共用根运行和命令口径，始终按整机统计。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT
+                   (SELECT count(*) FROM agent_runs WHERE parent_run_id IS NULL AND concurrency_acquired = 1
+                    AND status IN ('queued','preparing','running')) AS agents,
+                   (SELECT count(*) FROM agent_runs WHERE parent_run_id IS NULL AND concurrency_acquired = 0
+                    AND status = 'queued' AND cancel_requested = 0) AS waiting,
+                   (SELECT count(*) FROM preflight_step_runs WHERE status = 'running') AS ci_commands"""
+            ).fetchone()
+        return dict(row)
 
     def dashboard_stats(self, repository_id: str | None = None) -> dict[str, Any]:
         """按仓库范围统计概览，未指定仓库时保留全局汇总。"""

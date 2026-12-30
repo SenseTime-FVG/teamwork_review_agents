@@ -44,13 +44,15 @@ def test_cli_uses_root_config_by_default() -> None:
 
 
 def test_concurrency_defaults_and_optional_agent_limit() -> None:
-    """两项总额度默认均为 5，Agent 留空时不增加限制。"""
+    """两项总额度默认均为 8，默认启用动态调度。"""
 
     runtime = RuntimeConfig()
     agent = AgentConfig(prompt="测试")
 
-    assert runtime.max_concurrent_agents == 5
-    assert runtime.agent_concurrency_limit == 5
+    assert runtime.max_concurrent_agents == runtime.agent_concurrency_limit == 8
+    assert runtime.agent_dynamic_concurrency
+    assert runtime.agent_min_concurrency == 1
+    assert runtime.agent_sample_interval_seconds == 5
     assert agent.max_concurrent_runs is None
 
 
