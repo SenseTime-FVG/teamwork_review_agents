@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { capacityLabel, agentPhases, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration, queueReasonLabel } from "../src/agentPerformance.ts";
+import { capacityLabel, agentPhases, executionPhaseLabel, agentTimingLive, totalDuration, contextUsage, eventDuration, eventTimeline, eventTimingLive, shouldRefreshEventDetail, splitDuration, queueReasonLabel } from "../src/agentPerformance.ts";
 import type { AgentPerformance, EventDetailRecord, EventPreflightSummary } from "../src/types.ts";
 
 // 用两个不同窗口的比例验证最近一次和峰值不会混用。
@@ -9,6 +9,15 @@ const report: AgentPerformance = {
   requests: { inference: 3, compaction: 0 }, tool_calls: 2,
   latest_context: { input_tokens: 70000, window_tokens: 350000 }, peak_utilization: 0.624,
 };
+
+test("模型排队、推理和等待恢复分别计时，终态隐藏执行阶段", () => {
+  // 等待名额不计入推理时间。
+  const phases = agentPhases({ ...report, seconds: { model_queue: 1, inference: 2, resume_queue: 1 } });
+  assert.deepEqual(phases.map(item => item.share), ["25.0%", "50.0%", "25.0%"]);
+  assert.equal(executionPhaseLabel({ status: "running", execution_phase: "resuming" }), "等待恢复本地执行");
+  assert.equal(executionPhaseLabel({ status: "completed", execution_phase: "local" }), null);
+  assert.match(queueReasonLabel("active_concurrency")!, /活跃/);
+});
 
 test("耗时按运行顺序展示并跳过缺失阶段", () => {
   const phases = agentPhases(report);

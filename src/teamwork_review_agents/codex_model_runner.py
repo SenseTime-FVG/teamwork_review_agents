@@ -56,6 +56,7 @@ from .models import AgentResult, InvocationContext
 from .review_progress import ReviewProgress, review_progress_tool
 from .sub_agent_tools import configured_sub_agent_names
 from .reasoning_effort import next_reasoning_effort
+from .agent_slots import model_turn
 from .run_control import RunControl, RunStop, active_run_control, cancellation_stop
 from .tool_results import ToolResultError, ToolResultStore
 from .sandbox_git import SandboxGitError, current_sandbox_git
@@ -502,6 +503,7 @@ class CodexModelRunner:
                     control.stop is None
                     and not control.waiting_children
                     and not control.waiting_ci
+                    and not control.waiting_capacity
                     and not control.runtime_wait_active(now)
                     and not control.model_request_active(now)
                     and now - control.last_progress_at >= idle_timeout
@@ -1091,10 +1093,8 @@ class CodexModelRunner:
             received_event = False
             summary_limit = self.config.runtime.context_compaction.max_compaction_requests
             provider = current_selection.provider if current_selection else self.provider
-            semaphore = self._semaphore_for(
-                current_selection.provider_id if current_selection else self.provider_id,
-                provider,
-            )
+            provider_id = current_selection.provider_id if current_selection else self.provider_id
+            semaphore = self._semaphore_for(provider_id, provider)
             idle_seconds = float(agent.idle_timeout_seconds or self.config.runtime.agent_idle_timeout_seconds)
             total_seconds = float(agent.timeout_seconds if provider.driver == "codex_cli" else min(agent.timeout_seconds, provider.request_timeout_seconds))
 
@@ -1124,11 +1124,13 @@ class CodexModelRunner:
                         )
                     summary_attempts += 1
                 request_attempt += 1
-                return await run_model_request(
-                    lambda receive: client.create_response(payload, event_callback=receive),
-                    callback=callback, emit=diagnostic, idle_seconds=idle_seconds,
-                    total_seconds=total_seconds, semaphore=semaphore,
-                )
+                # 完整流结束后才交还请求名额，恢复本地执行后才可解析工具和操作工作区。
+                async with model_turn(provider_id, provider.max_concurrency, diagnostic):
+                    return await run_model_request(
+                        lambda receive: client.create_response(payload, event_callback=receive),
+                        callback=callback, emit=diagnostic, idle_seconds=idle_seconds,
+                        total_seconds=total_seconds, semaphore=semaphore,
+                    )
 
             try:
                 return await send()

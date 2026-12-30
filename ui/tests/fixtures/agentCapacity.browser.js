@@ -3,7 +3,8 @@ async (page) => {
   if (!page.url().startsWith("http://127.0.0.1:")) throw new Error("请使用本机静态构建");
   page.setDefaultTimeout(4000);
   const sample = {
-    agents: 3, waiting: 2, limit: 0, maximum: 8, dynamic: true, reason: "host_critical",
+    agents: 9, active_limit: 12, local_agents: 2, resuming: 1, model_requests: 5, model_waiting: 1,
+    model_limit: 8, waiting: 3, limit: 0, maximum: 8, dynamic: true, reason: "host_critical",
     target: 0, target_reason: "host_critical", cpu_percent: 28.3, available_bytes: 805306368, ci_commands: 1, ci_limit: 1,
   };
   const agent = {
@@ -29,7 +30,7 @@ async (page) => {
     await page.reload();
     const panel = page.locator(".host-capacity");
     const text = await panel.innerText();
-    for (const part of ["3 / 0", "暂停新任务", "继续运行", "等待 2", "768.0 MiB", "28.3%", "1 / 1"]) {
+    for (const part of ["9 / 12", "2 / 0", "5 / 8", "等待启动 3", "等待恢复 1", "排队 1", "暂停新任务", "继续运行", "768.0 MiB", "28.3%", "1 / 1"]) {
       check(text.includes(part), "概览缺失 " + part);
     }
     await page.setViewportSize({ width: 390, height: 820 });
@@ -43,6 +44,8 @@ async (page) => {
     await menu("全局配置与环境").click();
     await page.locator(".topbar").getByRole("button", { name: "编辑配置" }).click();
     const field = name => page.locator(".field").filter({ hasText: name }).locator("input").first();
+    check(await field("活跃 Agent 上限").inputValue() === "12", "活跃上限默认应为 12");
+    check(await field("模型请求并发上限").inputValue() === "8", "模型上限默认应为 8");
     check(await field("最大并发").inputValue() === "8", "动态上限默认应为 8");
     check(await field("主机采样间隔").inputValue() === "5", "默认采样周期应为 5 秒");
     await field("最大并发").fill("6");

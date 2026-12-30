@@ -624,6 +624,15 @@ class StateStore:
                 "concurrency_acquired",
                 "INTEGER NOT NULL DEFAULT 0",
             )
+            # 老版本持有名额的运行视为在本地执行，阶段索引仅覆盖尚未交还名额的记录。
+            self._ensure_column(connection, "agent_runs", "execution_phase", "TEXT NOT NULL DEFAULT 'local'")
+            self._ensure_column(connection, "agent_runs", "phase_since", "REAL")
+            self._ensure_column(connection, "agent_runs", "model_provider_id", "TEXT")
+            self._ensure_column(connection, "agent_runs", "model_provider_limit", "INTEGER")
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_agent_capacity_phase
+                ON agent_runs(execution_phase, phase_since) WHERE concurrency_acquired = 1
+            """)
             self._ensure_column(connection, "agent_runs", "queue_reason", "TEXT")
             # 历史运行没有可靠的准入时间，保留空值与新运行的零等待区分。
             self._ensure_column(connection, "agent_runs", "queue_only_seconds", "REAL")
@@ -961,6 +970,7 @@ class StateStore:
                 UPDATE agent_runs
                 SET status = 'failed', error = '服务异常退出，运行未正常结束',
                     concurrency_acquired = 0, queue_reason = NULL,
+                    execution_phase = 'local', phase_since = NULL, model_provider_id = NULL, model_provider_limit = NULL,
                     workspace_status = CASE
                         WHEN workspace_status = 'active' THEN 'retained'
                         ELSE workspace_status
@@ -3933,6 +3943,7 @@ class StateStore:
                     workspace_path = ?, workspace_status = ?, workspace_reason = ?,
                     workspace_started_at = ?, cancel_requested = 0,
                     cancel_source = NULL, concurrency_acquired = 0,
+                    execution_phase = 'local', phase_since = NULL, model_provider_id = NULL, model_provider_limit = NULL,
                     queue_reason = NULL, queue_started_at = ?, queue_only_seconds = 0, resource_usage = NULL,
                     started_at = ?, finished_at = NULL
                 WHERE run_id = ?
@@ -4074,6 +4085,7 @@ class StateStore:
         runtime_limit: int,
         agent_limit: int | None,
         acquire_global: bool,
+        active_limit: int = 12,
         host_limit: int | None = None,
         host_reason: str = "host_unavailable",
         lock_groups: Sequence[tuple[str, list[str], str, int]] = (),
@@ -4107,23 +4119,31 @@ class StateStore:
             if acquire_global:
                 global_count = connection.execute(
                     """
-                    SELECT COUNT(*) AS count FROM agent_runs
-                    WHERE concurrency_acquired = 1
+                    SELECT COUNT(*) AS active,
+                           COUNT(CASE WHEN execution_phase = 'local' THEN 1 END) AS local,
+                           COUNT(CASE WHEN execution_phase = 'resuming' THEN 1 END) AS resuming
+                    FROM agent_runs WHERE concurrency_acquired = 1
                       AND parent_run_id IS NULL
                       AND status IN ('queued', 'preparing', 'running')
                     """
                 ).fetchone()
-                active_roots = int(global_count["count"])
+                active_roots = global_count["active"]
+                local = global_count["local"]
                 # 动态额度为零时只暂停新的根任务，不阻塞已获准任务的子调用。
                 ceiling = min(global_limit, runtime_limit)
                 effective = min(ceiling, host_limit) if host_limit is not None else ceiling
-                last_slot = active_roots + 1 >= effective
-                if effective < ceiling and active_roots >= effective:
+                last_slot = active_roots + 1 >= active_limit or local + 1 >= effective
+                if active_roots >= active_limit:
+                    reason = "active_concurrency"
+                elif effective < ceiling and local >= effective:
                     reason = host_reason
-                elif active_roots >= global_limit:
+                elif local >= global_limit:
                     reason = "global_concurrency"
-                elif active_roots >= runtime_limit:
+                elif local >= runtime_limit:
                     reason = "runtime_concurrency"
+                elif global_count["resuming"]:
+                    # 新任务不能抢走等待模型结果的任务即将使用的执行名额。
+                    reason = "resume_priority"
             if reason is None and agent_limit is not None:
                 agent_count = connection.execute(
                     """
@@ -4171,7 +4191,8 @@ class StateStore:
             cursor = connection.execute(
                 """
                 UPDATE agent_runs
-                SET concurrency_acquired = 1, queue_reason = NULL
+                SET concurrency_acquired = 1, queue_reason = NULL, execution_phase = 'local',
+                    phase_since = NULL, model_provider_id = NULL, model_provider_limit = NULL
                 WHERE run_id = ? AND status = 'queued'
                   AND cancel_requested = 0
                 """,
@@ -4685,6 +4706,7 @@ class StateStore:
                 UPDATE agent_runs
                 SET status = ?, final_message = ?, thread_id = ?, usage = ?,
                     events = ?, error = ?, error_code = ?, retryable = ?, concurrency_acquired = 0,
+                    execution_phase = 'local', phase_since = NULL, model_provider_id = NULL, model_provider_limit = NULL,
                     queue_reason = NULL, finished_at = ?
                 WHERE run_id = ?
                 """,
@@ -5125,6 +5147,7 @@ class StateStore:
                        agent_runs.attempts, agent_runs.error,
                        agent_runs.error_code, agent_runs.retryable,
                        agent_runs.queue_reason, agent_runs.queue_only_seconds, agent_runs.queue_started_at,
+                       agent_runs.execution_phase,
                        agent_runs.cancel_requested, agent_runs.cancel_source,
                        agent_runs.workspace_path, agent_runs.workspace_status,
                        agent_runs.workspace_reason, agent_runs.started_at,
@@ -5157,11 +5180,15 @@ class StateStore:
         with self.connect() as connection:
             row = connection.execute(
                 """SELECT
-                   (SELECT count(*) FROM agent_runs WHERE parent_run_id IS NULL AND concurrency_acquired = 1
-                    AND status IN ('queued','preparing','running')) AS agents,
+                   COUNT(CASE WHEN parent_run_id IS NULL THEN 1 END) AS agents,
+                   COUNT(CASE WHEN parent_run_id IS NULL AND execution_phase = 'local' THEN 1 END) AS local_agents,
+                   COUNT(CASE WHEN execution_phase = 'model' THEN 1 END) AS model_requests,
+                   COUNT(CASE WHEN execution_phase = 'model_queue' THEN 1 END) AS model_waiting,
+                   COUNT(CASE WHEN execution_phase = 'resuming' THEN 1 END) AS resuming,
                    (SELECT count(*) FROM agent_runs WHERE parent_run_id IS NULL AND concurrency_acquired = 0
                     AND status = 'queued' AND cancel_requested = 0) AS waiting,
-                   (SELECT count(*) FROM preflight_step_runs WHERE status = 'running') AS ci_commands"""
+                   (SELECT count(*) FROM preflight_step_runs WHERE status = 'running') AS ci_commands
+                   FROM agent_runs WHERE concurrency_acquired = 1 AND status IN ('queued','preparing','running')"""
             ).fetchone()
         return dict(row)
 

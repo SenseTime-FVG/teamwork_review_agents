@@ -1004,6 +1004,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .agent-timing [data-phase="startup"] { --phase-color: #a0abbf; }
 .agent-timing [data-phase="workspace"] { --phase-color: #b399ed; }
 .agent-timing [data-phase="dependencies"] { --phase-color: #59cbd5; }
+.agent-timing [data-phase="resume_queue"] { --phase-color: #cda6f7; }
+.agent-timing [data-phase="model_queue"],
 .agent-timing [data-phase="provider_queue"] { --phase-color: var(--orange); }
 .agent-timing [data-phase="inference"] { --phase-color: var(--blue); }
 .agent-timing [data-phase="compaction"] { --phase-color: #e58bb1; }
@@ -1026,7 +1028,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .host-policy .paused { color: var(--orange); }
 .capacity-metrics { display: flex; flex-wrap: wrap; gap: 14px; margin: 0; flex: 1 1 520px; }
 .capacity-metrics > div { flex: 1 1 100px; }
-.host-capacity .capacity-metrics > div:first-child { flex: 1.6 1 172px; }
+.host-capacity .capacity-metrics > div:nth-child(-n+3) { flex: 1.4 1 136px; }
 .capacity-metrics dt, .capacity-metrics small, .host-policy small { color: var(--muted); font-size: 11px; font-weight: 400; }
 .capacity-metrics dd { margin: 5px 0 0; color: var(--bright); font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .capacity-metrics small { margin-left: 4px; white-space: nowrap; }

@@ -153,3 +153,17 @@ test("有脱敏标记时核对结束事件与可见文本，不替换日志原�
   assert.equal(buildRunTimeline(presentRunLogs(logs), "检查 其他 结果。").finalId, undefined);
   assert.equal(buildRunTimeline(presentRunLogs([reply(1, body), command(2, "completed", "a"), log(3, "turn.completed")]), final).finalId, undefined);
 });
+
+test("恢复名额排队不会覆盖已完成的推理耗时", () => {
+  // 与实际持久化顺序一致，先完成请求，再恢复本地执行。
+  const req = { request_round: 1, phase: "inference", model: "model-A" };
+  const logs = [
+    log(1, "model.request_completed", { ...req, elapsed_seconds: 12 }),
+    log(2, "model.request_stage", { ...req, stage: "resume_queue" }),
+    log(3, "model.request_stage", { ...req, stage: "local_resumed" }),
+  ];
+  const at = (end: number) => roundInfo(buildRunTimeline(presentRunLogs(logs.slice(0, end))).groups[0]);
+  assert.equal(at(2).progress, "等待恢复本地执行");
+  assert.equal(at(2).elapsed, 12);
+  assert.equal(at(3).elapsed, 12);
+});

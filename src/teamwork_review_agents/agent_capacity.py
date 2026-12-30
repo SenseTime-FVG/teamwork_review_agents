@@ -172,8 +172,10 @@ class AgentCapacity:
     def snapshot(self) -> dict:
         """只返回用于展示的数值与原因，不暴露主机进程信息。"""
 
-        dynamic, _, maximum = self.signature or _policy(self.runtime())
+        cfg = self.runtime()
+        dynamic, _, maximum = self.signature or _policy(cfg)
         return {
+            "active_limit": cfg.agent_active_limit, "model_limit": cfg.model_request_limit,
             "dynamic": dynamic, "limit": self.limit, "maximum": maximum,
             "ci_limit": self.ci[0], "ci_reason": self.ci[1],
             "reason": self.queue_reason(), "target": self.target, "target_reason": self.target_reason,

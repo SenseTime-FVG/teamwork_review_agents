@@ -40,6 +40,7 @@ class RunControl:
     last_progress_at: float = field(default_factory=time.monotonic)
     waiting_children: int = 0
     waiting_ci: int = 0
+    waiting_capacity: bool = False
     stop: RunStop | None = None
     runtime_wait_deadline: float | None = None
     model_request_deadline: float | None = None

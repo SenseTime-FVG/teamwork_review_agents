@@ -113,8 +113,8 @@ export function shouldRefreshEventDetail(event: EventDetailRecord) {
 export function agentPhases(report: AgentPerformance) {
   const labels = [
     ["startup", "排队与初始化"], ["workspace", "工作区准备"], ["dependencies", "依赖与快照"],
-    ["provider_queue", "模型排队"], ["inference", "模型推理"], ["compaction", "上下文压缩"],
-    ["tools", "工具与子 Agent"], ["other", "其他耗时"],
+    ["model_queue", "等待模型名额"], ["provider_queue", "Provider 排队"], ["inference", "模型推理"], ["compaction", "上下文压缩"],
+    ["resume_queue", "等待恢复"], ["tools", "工具与子 Agent"], ["other", "其他耗时"],
   ] as const;
   // 运行中总计时每秒递增，阶段占比始终基于同一批采样。
   const total = labels.reduce((sum, [key]) => sum + (report.seconds[key] ?? 0), 0);
@@ -157,6 +157,14 @@ export function capacityLabel(capacity: Pick<AgentCapacity, "reason" | "limit" |
   return labels[capacity.reason] ?? "动态调度";
 }
 
+// 运行结束后不再展示调度阶段，兼容旧服务缺少阶段的记录。
+export function executionPhaseLabel(run: Pick<RunSummary, "status" | "execution_phase">) {
+  if (run.status !== "running" || !run.execution_phase) return null;
+  return {
+    local: "本地执行", model_queue: "等待模型名额", model: "等待模型响应", resuming: "等待恢复本地执行",
+  }[run.execution_phase];
+}
+
 // 列表中的当前原因和详情中的历史排队明细共用文案。
 export function queueReasonLabel(reason?: string | null): string | null {
   if (!reason) return null;
@@ -164,14 +172,16 @@ export function queueReasonLabel(reason?: string | null): string | null {
     backend_update: "等待后端更新完成",
     source_priority: "新提交或新开启的请求优先",
     aged_priority: "等待较久的目标分支任务优先",
-    global_concurrency: "等待全局并发槽",
+    active_concurrency: "等待活跃 Agent 名额",
+    resume_priority: "优先恢复已收到模型响应的任务",
+    global_concurrency: "等待本地执行名额",
     host_cpu: "整机 CPU 使用率较高",
     host_memory: "整机可用内存偏低",
     host_both: "整机 CPU 和内存负载较高",
     host_critical: "内存压力过高，暂停新任务",
     host_recovering: "等待主机负载稳定后恢复并发",
     host_unavailable: "主机采样不可用，限制并发",
-    runtime_concurrency: "等待运行时 Agent 并发槽",
+    runtime_concurrency: "等待本地执行名额",
     agent_concurrency: "等待此 Agent 并发槽",
     change_request_order: "等待同一 PR / MR 前序批次",
     event_retry_backoff: "等待前序事件重试",

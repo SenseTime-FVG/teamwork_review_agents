@@ -16,7 +16,7 @@ import {
 } from "./api";
 import type { ManagedPromptFile, ManagedSkillDirectory } from "./api";
 import { MarkdownMessage, RunMessageFeed } from "./RunMessageFeed";
-import { agentTimingLive, durationLabel, eventTimeline, queueReasonLabel, shouldRefreshEventDetail } from "./agentPerformance";
+import { agentTimingLive, durationLabel, eventTimeline, executionPhaseLabel, queueReasonLabel, shouldRefreshEventDetail } from "./agentPerformance";
 import { AgentTiming, EventElapsed, HostCapacity, TotalElapsed } from "./AgentTiming";
 import { ciExecutionSummary, ciReason, rerunCandidate } from "./ciAnalysis";
 import { gitBytesText, gitProgressText, presentRunLogs } from "./runLogPresentation";
@@ -370,6 +370,8 @@ function normalizeDocument(value: Partial<ConfigDocument>): ConfigDocument {
     runtime: {
       max_concurrent_agents: 8,
       agent_concurrency_limit: 8,
+      agent_active_limit: 12,
+      model_request_limit: 8,
       agent_dynamic_concurrency: true,
       agent_min_concurrency: 1,
       agent_sample_interval_seconds: 5,
@@ -2707,23 +2709,29 @@ function GlobalEnvironment(props: {
       />
       <section className="section-card">
         <div className="section-title-row">
-          <div><h2>Agent 并发</h2><p>所有仓库共享根 Agent 名额。子 Agent 复用父任务名额，CI 命令单独调度。</p></div>
+          <div><h2>Agent 并发</h2><p>所有仓库共享名额。根 Agent 等待受管模型时让出本地执行名额，收到响应后优先恢复。CI 单独调度。</p></div>
           <Toggle label="启用动态并发" checked={dynamicAgents} onChange={value => patchSection("runtime", "agent_dynamic_concurrency", value)} />
         </div>
         <div className="form-grid three">
+          <Field label="活跃 Agent 上限" type="number" min={1} value={runtime.agent_active_limit ?? 12}
+            onChange={value => patchSection("runtime", "agent_active_limit", Number(value))}
+            help="包括正在本地执行、等待模型和等待恢复的根 Agent。子 Agent 复用父任务名额。" />
+          <Field label="模型请求并发上限" type="number" min={1} value={runtime.model_request_limit ?? 8}
+            onChange={value => patchSection("runtime", "model_request_limit", Number(value))}
+            help="受管模型请求共享此上限，包含子 Agent 和上下文压缩，另受各 Provider 限制。" />
           {dynamicAgents ? <>
-            <Field label="最小并发" type="number" min={1} max={8} value={runtime.agent_min_concurrency ?? 1}
+            <Field label="本地执行最小并发" type="number" min={1} max={8} value={runtime.agent_min_concurrency ?? 1}
               onChange={value => patchSection("runtime", "agent_min_concurrency", Number(value))}
               help="严重内存压力或可用内存不足 1 GiB 时暂停新任务，已启动的任务继续运行。" />
-            <Field label="最大并发" type="number" min={1} max={8} value={Math.min(8, globalLimit, runtimeLimit)}
+            <Field label="本地执行最大并发" type="number" min={1} max={8} value={Math.min(8, globalLimit, runtimeLimit)}
               onChange={value => props.onChange({ ...props.document, runtime: {
                 ...runtime, max_concurrent_agents: Number(value), agent_concurrency_limit: Number(value),
               } })}
               help={`取全局上限（${globalLimit}）、运行上限（${runtimeLimit}）和 8 的最小值。编辑此项将同步两个上限。`} />
           </> : <>
-            <Field label="全局并发上限" type="number" min={1} value={globalLimit}
+            <Field label="本地执行全局并发上限" type="number" min={1} value={globalLimit}
               onChange={value => patchSection("runtime", "max_concurrent_agents", Number(value))} help="固定并发取两个上限的较小值。" />
-            <Field label="Agent 运行并发数" type="number" min={1} value={runtimeLimit}
+            <Field label="本地执行 Agent 运行并发数" type="number" min={1} value={runtimeLimit}
               onChange={value => patchSection("runtime", "agent_concurrency_limit", Number(value))} />
           </>}
           <Field label="主机采样间隔（秒）" type="number" min={1} max={30} value={runtime.agent_sample_interval_seconds ?? 5}
@@ -10606,7 +10614,9 @@ function AgentRunDetailDrawer(props: {
                       {["failed", "timed_out"].includes(detail.status) && <div><dt>自动重试</dt><dd>{detail.retryable === false || detail.retryable === 0 ? "已停止，需修正后手动触发" : "按配置的重试次数执行"}</dd></div>}
                       <div><dt>触发规则</dt><dd>{detail.rule_name ?? "Sub-agent 调用"}</dd></div>
                       <div><dt>触发来源</dt><dd>{detail.trigger_source === "schedule" ? "定时触发" : "MR / PR 事件"}</dd></div>
-                      <div><dt>排队原因</dt><dd>{queueReasonLabel(detail.queue_reason) ?? "—"}</dd></div>
+                      {executionPhaseLabel(detail)
+                        ? <div><dt>当前阶段</dt><dd>{executionPhaseLabel(detail)}</dd></div>
+                        : <div><dt>排队原因</dt><dd>{queueReasonLabel(detail.queue_reason) ?? "—"}</dd></div>}
                       <div><dt>开始时间</dt><dd>{timeText(detail.started_at)}</dd></div>
                       <div><dt>结束时间</dt><dd>{timeText(detail.finished_at)}</dd></div>
                       {detail.trigger_source === "schedule" && (
@@ -10934,7 +10944,12 @@ function RunsView(props: {
                     <span className="run-agent-cell"><span className="run-status-dot" data-status={run.status} /><span><strong>{run.agent_name}</strong><small>Agent · {run.run_id.slice(0, 8)}</small></span></span>
                     <span className="run-target-cell"><strong>{runTargetText(run)}</strong><small>{run.trigger_source === "schedule" ? run.trigger_context?.head_sha || run.resource_key : run.change_request_title ?? run.resource_key}</small></span>
                     <span className="run-source-cell"><strong>{run.rule_name ?? "Sub-agent 调用"}</strong><small>{run.trigger_source === "schedule" ? `${run.parent_run_id ? "定时触发 · Sub-agent" : "定时触发 · 根 Agent"} · ${dateTimeText(run.trigger_context?.scheduled_at)}` : run.parent_run_id ? "Sub-agent" : "根 Agent"}</small></span>
-                    <span className="run-status-cell"><StatusPill value={run.status} />{run.status === "queued" && queueReasonLabel(run.queue_reason) && <small>{queueReasonLabel(run.queue_reason)}</small>}{run.workspace_status === "retained" && <em className="workspace-retained">工作区待清理</em>}</span>
+                    <span className="run-status-cell">
+                      <StatusPill value={run.status} />
+                      {run.status === "queued" && queueReasonLabel(run.queue_reason) && <small>{queueReasonLabel(run.queue_reason)}</small>}
+                      {executionPhaseLabel(run) && <small>{executionPhaseLabel(run)}</small>}
+                      {run.workspace_status === "retained" && <em className="workspace-retained">工作区待清理</em>}
+                    </span>
                     <span className="run-time-cell"><strong>{timeText(run.started_at)}</strong></span>
                     <span className="run-duration-cell"><EventElapsed run={run} active={!selected} /></span>
                     <span className="run-row-arrow" aria-hidden="true">›</span>

@@ -147,7 +147,10 @@ def test_concurrent_admission_and_no_preemption(tmp_path):
     assert admit(store, running, 0)[0]
     reserve(store, "sub", running)
     assert admit(store, "sub", 0, root=False)[0]
-    assert store.scheduler_counts() == {"agents": 3, "waiting": 7, "ci_commands": 0}
+    assert store.scheduler_counts() == {
+        "agents": 3, "local_agents": 3, "model_requests": 0, "model_waiting": 0,
+        "resuming": 0, "waiting": 7, "ci_commands": 0,
+    }
     assert admit(store, queued, 4)[0]
     assert store.get_run(queued)["queue_reason"] is None
 

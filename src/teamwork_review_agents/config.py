@@ -310,7 +310,10 @@ class WorkspaceCleanupConfig(BaseModel):
 class RuntimeConfig(BaseModel):
     """Agent 运行、重试与资源锁配置。"""
 
-    # 显式设置的两项总额度仍是硬上限，动态调度只会收紧准入。
+    # 活跃任务保留会话和租约；远程请求与本地执行分开限制。
+    agent_active_limit: int = Field(default=12, ge=1, strict=True)
+    model_request_limit: int = Field(default=8, ge=1, strict=True)
+    # 既有两项并发配置共同约束本地执行，动态调度只会收紧准入。
     max_concurrent_agents: PositiveInt = 8
     agent_concurrency_limit: PositiveInt = 8
     agent_dynamic_concurrency: bool = True

@@ -243,6 +243,9 @@ export type RuntimeConfig = Record<string, unknown> & {
   remote_ci_wait_timeout_seconds?: number;
   max_concurrent_agents?: number;
   agent_concurrency_limit?: number;
+  // 本地执行、在途根任务和模型请求分别限制。
+  agent_active_limit?: number;
+  model_request_limit?: number;
   agent_dynamic_concurrency?: boolean;
   agent_min_concurrency?: number;
   agent_sample_interval_seconds?: number;
@@ -494,6 +497,12 @@ export type AgentCapacity = {
   ci_limit: number | null;
   ci_reason: string;
   agents: number;
+  active_limit?: number;
+  local_agents?: number;
+  model_requests?: number;
+  model_limit?: number;
+  model_waiting?: number;
+  resuming?: number;
   waiting: number;
   ci_commands: number;
 };
@@ -662,6 +671,7 @@ export type RunSummary = QueueTiming & {
   } | null;
   status: string;
   queue_reason?: string | null;
+  execution_phase?: "local" | "model_queue" | "model" | "resuming";
   attempts: number;
   error?: string | null;
   error_code?: string | null;
@@ -726,7 +736,7 @@ export type AgentModelSnapshot = {
 export type AgentPerformance = {
   // 等待是排队与初始化的子项，旧记录没有原因时间点。
   queue_breakdown?: Record<string, number>;
-  seconds: Partial<Record<"startup" | "workspace" | "dependencies" | "provider_queue" | "inference" | "compaction" | "tools" | "other", number>>;
+  seconds: Partial<Record<"startup" | "workspace" | "dependencies" | "model_queue" | "provider_queue" | "resume_queue" | "inference" | "compaction" | "tools" | "other", number>>;
   snapshot_status?: string | null;
   requests: { inference: number; compaction: number };
   tool_calls: number;

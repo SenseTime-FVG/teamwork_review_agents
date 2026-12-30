@@ -116,13 +116,16 @@ export function filterTimeline(groups: TimelineGroup[], filter: MessageFilter) {
 
 // 使用最后一次实际推理的模型与耗时，压缩请求及各次回退的耗时仍可在详情中核对。
 export function roundInfo(group: TimelineGroup) {
-  const last = group.requests.findLast(m => m.request && m.request.phase !== "compaction");
+  // 恢复排队发生在模型请求完成后，保留模型自身耗时并单独展示调度进度。
+  const last = group.requests.findLast(m => m.request && m.request.phase !== "compaction"
+    && m.request.stage !== "resume_queue" && m.request.stage !== "local_resumed");
   const done = last?.eventType === "model.request_completed";
   const elapsed = done ? last.request?.elapsed : undefined;
   // 重试后仍可跟进最新阶段，超时或失败之后不再展示过时的进度。
   const latest = group.requests.at(-1);
   const pending = latest && latest.id > (group.entries.at(-1)?.id ?? -1);
-  const compacting = pending && (latest.request?.phase === "compaction" || latest.eventType === "context.compaction_started");
+  const scheduling = pending && ["model_queue", "resume_queue", "local_resumed"].includes(latest.request?.stage ?? "");
+  const compacting = pending && !scheduling && (latest.request?.phase === "compaction" || latest.eventType === "context.compaction_started");
   return {
     model: last?.request?.model,
     provider: last?.request?.provider,

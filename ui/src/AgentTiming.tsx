@@ -42,14 +42,25 @@ export function TotalElapsed({ run, active }: { run: TotalTiming; active: boolea
 // 主机负载与全局额度保持在同一行，降档时允许已运行的数量暂时超过额度。
 export function HostCapacity({ capacity }: { capacity: AgentCapacity }) {
   const { agents, limit, maximum, waiting, cpu_percent, available_bytes, ci_commands, ci_limit } = capacity;
+  // 旧后端只有根任务总数，升级期间保留旧统计并隐藏尚不可用的细分指标。
+  const local = capacity.local_agents ?? agents;
   return <section className="host-capacity" aria-label="全局并发与主机负载">
     <div className="host-policy">
       <strong>全局调度 · {capacity.dynamic ? "动态并发" : "固定并发"}</strong>
       <span className={limit === 0 ? "paused" : undefined}>{capacityLabel(capacity)}</span>
-      {agents > limit && <small>已启动的任务继续运行</small>}
+      {limit === 0 && agents > 0 ? <small>已有任务继续运行，逐个恢复</small>
+        : local > limit && <small>已启动的任务继续运行</small>}
     </div>
     <dl className="capacity-metrics">
-      <div><dt>根 Agent · 占用 / 当前上限</dt><dd>{agents} / {limit} <small>最多 {maximum} · 等待 {waiting}</small></dd></div>
+      {capacity.active_limit != null && <div title="包括正在执行和等待模型、等待恢复的根 Agent">
+        <dt>活跃 Agent</dt><dd>{agents} / {capacity.active_limit}<small>等待启动 {waiting}</small></dd>
+      </div>}
+      <div title={`本地执行上限最多为 ${maximum}，暂停新任务时仍允许已有任务逐个恢复`}>
+        <dt>本地执行</dt><dd>{local} / {limit}<small>{capacity.resuming == null ? `等待启动 ${waiting}` : `等待恢复 ${capacity.resuming}`}</small></dd>
+      </div>
+      {capacity.model_limit != null && <div title="正在请求模型或接收响应，包含受管子 Agent 请求">
+        <dt>等待模型响应</dt><dd>{capacity.model_requests} / {capacity.model_limit}<small>排队 {capacity.model_waiting}</small></dd>
+      </div>}
       <div title={capacity.ci_reason}><dt>CI 命令 · 执行 / 上限</dt><dd>{ci_commands} / {ci_limit ?? (capacity.ci_reason ? "未知" : "不限")}</dd></div>
       <div><dt>整机 CPU</dt><dd>{cpu_percent == null ? "未采样" : `${cpu_percent.toFixed(1)}%`}</dd></div>
       <div><dt>可用内存</dt><dd>{available_bytes == null ? "未采样" : gitBytesText(available_bytes)}</dd></div>

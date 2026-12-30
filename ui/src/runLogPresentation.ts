@@ -35,7 +35,7 @@ export type RunMessage = {
   repeatCount: number;
   // 合并后的卡片仍保留每条原始日志的时间、类型和内容。
   sources: RunLog[];
-  request?: { round?: number; model?: string; provider?: string; elapsed?: number; phase?: string };
+  request?: { round?: number; model?: string; provider?: string; elapsed?: number; phase?: string; stage?: string };
   toolType?: string;
   toolCallId?: string;
   toolLabel?: string;
@@ -341,6 +341,7 @@ function systemMessage(log: RunLog, payload: unknown): RunMessage {
     ].filter(Boolean).join("\n");
   } else if (log.event_type.startsWith("model.request_") && object) {
     const stage = ({
+      model_queue: "等待模型请求名额", resume_queue: "等待恢复本地执行", local_resumed: "已恢复本地执行",
       provider_queue: "等待 Provider 并发名额", client_preparation: "准备模型客户端",
       version_probe: "检查 CLI 版本", authentication: "准备认证",
       awaiting_headers: "等待 HTTP 响应头", reading_response: "读取响应内容",
@@ -471,6 +472,7 @@ function systemMessage(log: RunLog, payload: unknown): RunMessage {
     provider: typeof object.provider_id === "string" ? object.provider_id : undefined,
     elapsed: typeof object.elapsed_seconds === "number" ? object.elapsed_seconds : undefined,
     phase: typeof object.phase === "string" ? object.phase : undefined,
+    stage: typeof object.stage === "string" ? object.stage : undefined,
   } : undefined;
   return {
     request,

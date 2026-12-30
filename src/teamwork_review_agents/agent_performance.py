@@ -77,8 +77,10 @@ def agent_performance(connection: sqlite3.Connection, run: sqlite3.Row) -> dict[
             switch("other", at)
         elif kind == "model.request_stage":
             # 提供方并发排队单列，扣除后才是实际模型请求耗时。
-            if data.get("stage") == "provider_queue":
-                switch("provider_queue", at)
+            if data.get("stage") in {"model_queue", "provider_queue", "resume_queue"}:
+                switch(data["stage"], at)
+            elif data.get("stage") == "local_resumed":
+                switch("other", at)
             elif data.get("stage") == "client_preparation":
                 switch("compaction" if data.get("phase") == "compaction" else "inference", at)
         elif kind in {"model.request_completed", "model.request_timed_out", "model.attempt_failed"}:

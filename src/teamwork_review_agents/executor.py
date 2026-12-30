@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Sequence
 from .agent_capacity import AgentCapacity
 from .agent_home import TemporaryAgentHome
 from .agent_resources import AgentResources
+from .agent_slots import scheduled_agent
 from .agent_workspace import (
     AgentWorkspacePreparationResult,
     agent_repository_cache_environment,
@@ -410,7 +411,7 @@ class AgentExecutor:
                 self.store.try_acquire_agent_run_capacity, run_id,
                 global_limit=limits.max_concurrent_agents, runtime_limit=limits.agent_concurrency_limit,
                 host_limit=self.capacity.limit if limits.agent_dynamic_concurrency else None,
-                host_reason=self.capacity.queue_reason(),
+                host_reason=self.capacity.queue_reason(), active_limit=limits.agent_active_limit,
                 agent_limit=self.config.agents[agent_name].max_concurrent_runs,
                 acquire_global=depth == 0, lock_groups=groups, queue_check=check,
             ))
@@ -878,7 +879,7 @@ class AgentExecutor:
             async with self._admit(
                 reservation.run_id, agent_name, depth, defer_on_update, lease, git_admin_lease,
                 queue_check,
-            ), AgentResources(
+            ), scheduled_agent(self.store, self.capacity, reservation), AgentResources(
                 lambda data: self.store.update_agent_resources(reservation.run_id, reservation.attempts, data)
             ), RepositoryCacheUsage(
                 repository_cache_root(self.config, configured_repository)

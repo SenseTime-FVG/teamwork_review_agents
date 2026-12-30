@@ -29,7 +29,10 @@ database:
 
 # 可选：Agent、sub-agent、重试、默认模型和写资源锁参数。
 # runtime:
-#   # 根 Agent 总额度取以下两项的较小值。关闭动态并发后固定使用此值。
+#   # 活跃根 Agent 包含等待模型和恢复的任务。受管模型请求单独限流，包含子 Agent 请求。
+#   agent_active_limit: 12
+#   model_request_limit: 8
+#   # 本地执行额度取以下两项的较小值。关闭动态并发后固定使用此值。
 #   max_concurrent_agents: 8
 #   agent_concurrency_limit: 8
 #   # 动态模式按整机 CPU 与可用内存调节，最多 8 个名额。严重内存压力下暂停新任务。
