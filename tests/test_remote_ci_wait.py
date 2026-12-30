@@ -374,7 +374,8 @@ async def test_model_ci_wait_does_not_trigger_idle_or_continue_after_timeout(ci_
     """真实模型看门狗等待超过 idle；到期即使循环吞取消，也不能返回成功或执行下一步。"""
 
     config, store, context = ci_case
-    config.runtime.remote_ci_wait_timeout_seconds = 0.6
+    # 成功场景为调度和日志落库留出余量，超时场景仍用短期限验证停止行为。
+    config.runtime.remote_ci_wait_timeout_seconds = 5 if succeeds else 0.6
     config.runtime.codex.model = "gpt-test"
     runner = CodexModelRunner(config)
     agent = config.agents["code-reviewer"].model_copy(update={"timeout_seconds": 0.1, "idle_timeout_seconds": 0.1})
