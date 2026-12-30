@@ -6,6 +6,7 @@ import {
   getToken,
   initialRunLogs,
   inspectSkillDirectory,
+  isNotFound,
   loadManagedSkill,
   setToken as persistToken,
   streamPreflightLogs,
@@ -9879,6 +9880,13 @@ function CIPerformance({ detail }: { detail: PreflightRunDetail }) {
   </section>;
 }
 
+// 保留本页已经收到的详情和日志，避免清理提示覆盖用户正在阅读的内容。
+function RunRemovedNotice({ loaded }: { loaded: boolean }) {
+  return <div className="alert" role="status">
+    {loaded ? "运行记录已清理，已停止刷新。以下为清理前加载的内容。" : "运行记录不存在或已清理。"}
+  </div>;
+}
+
 function PreflightRunDetailDrawer(props: {
   runId: string;
   onDiagnosisRefresh?: () => void;
@@ -9890,6 +9898,7 @@ function PreflightRunDetailDrawer(props: {
   const [error, setError] = useState("");
   const [logs, setLogs] = useState<RunLog[]>([]);
   const [streamError, setStreamError] = useState("");
+  const [removed, setRemoved] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [diagnosisRunId, setDiagnosisRunId] = usePageLocation<string | null>(`diagnosis:${runId}`, null);
   const [diagnosisRefresh, setDiagnosisRefresh] = useState(0);
@@ -9903,21 +9912,29 @@ function PreflightRunDetailDrawer(props: {
   useUpdateGuard(false, cancelling);
 
   useEffect(() => {
-    let disposed = false;
+    if (removed) return;
+    const controller = new AbortController();
     let timer: number | undefined;
     const load = async (): Promise<void> => {
       let refreshAgain = true;
       try {
-        const next = await api<PreflightRunDetail>(`/api/preflight-runs/${encodeURIComponent(runId)}`);
-        if (!disposed) {
+        const next = await api<PreflightRunDetail>(`/api/preflight-runs/${encodeURIComponent(runId)}`, {
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
           setDetail(next);
           setError("");
           refreshAgain = shouldRefreshPreflight(next);
         }
       } catch (reason) {
-        if (!disposed) setError(reason instanceof Error ? reason.message : "本地 CI 详情加载失败");
+        if (controller.signal.aborted) return;
+        if (isNotFound(reason)) {
+          setRemoved(true);
+          return;
+        }
+        setError(reason instanceof Error ? reason.message : "本地 CI 详情加载失败");
       }
-      if (!disposed && refreshAgain) {
+      if (!controller.signal.aborted && refreshAgain) {
         timer = window.setTimeout(() => { void load(); }, 1000);
       }
     };
@@ -9927,33 +9944,35 @@ function PreflightRunDetailDrawer(props: {
     setCopyNotice("");
     void load();
     return () => {
-      disposed = true;
+      controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [runId, diagnosisRefresh]);
+  }, [runId, diagnosisRefresh, removed]);
 
   useEffect(() => {
+    if (removed) return;
     const controller = new AbortController();
-    let cursor = 0;
     setLogs([]);
     setStreamError("");
     void streamPreflightLogs(
       runId,
-      cursor,
+      0,
       controller.signal,
       (log) => {
-        cursor = Math.max(cursor, log.id);
         setLogs((current) => (
           current.some((item) => item.id === log.id) ? current : [...current, log]
         ));
       },
-    ).catch((reason) => {
+    ).then((end) => {
+      // 正常结束后，诊断和附件投递可能还需要继续刷新。
+      if (!controller.signal.aborted && end === "removed") setRemoved(true);
+    }).catch((reason) => {
       if (!controller.signal.aborted) {
         setStreamError(reason instanceof Error ? reason.message : "CI 实时日志连接中断");
       }
     });
     return () => controller.abort();
-  }, [runId]);
+  }, [runId, removed]);
 
   // 日志流可能分批抵达，等内容足够长再结束恢复；向上阅读时不抢回滚动位置。
   const hasDetail = !!detail;
@@ -9988,7 +10007,8 @@ function PreflightRunDetailDrawer(props: {
       if (!result.accepted) setError(result.reason);
       setDetail((current) => current ? { ...current, cancel_requested: true, phase: "cancelling" } : current);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "取消手动 CI 失败");
+      if (isNotFound(reason)) setRemoved(true);
+      else setError(reason instanceof Error ? reason.message : "取消手动 CI 失败");
     } finally {
       setCancelling(false);
     }
@@ -10044,7 +10064,7 @@ function PreflightRunDetailDrawer(props: {
           </div>
           <div className="run-drawer-actions">
             {detail && <span className={`status-pill status-${preflightStatusClass(detail.status)}`}>{preflightStatusLabel(detail.status)}</span>}
-            {detail?.trigger_source === "manual" && detail.status === "running" && (
+            {!removed && detail?.trigger_source === "manual" && detail.status === "running" && (
               <button
                 type="button"
                 className="button danger compact"
@@ -10056,8 +10076,9 @@ function PreflightRunDetailDrawer(props: {
           </div>
         </header>
         <div className="run-drawer-body event-detail-body">
-          {error && <div className="alert error">{error}</div>}
-          {!detail && !error && <div className="empty tall">正在加载本地 CI 详情…</div>}
+          {removed ? <RunRemovedNotice loaded={!!detail || !!liveOutput} /> : error && <div className="alert error">{error}</div>}
+          {!detail && removed && liveOutput && <pre className="detail-pre preflight-live-output">{liveOutput}</pre>}
+          {!removed && !detail && !error && <div className="empty tall">正在加载本地 CI 详情…</div>}
           {detail && (
             <>
               <CIPerformance detail={detail} />
@@ -10067,14 +10088,14 @@ function PreflightRunDetailDrawer(props: {
                   <span className="event-detail-count">{detail.status === "running" ? progressLabel : preflightStatusLabel(detail.status)}</span>
                 </div>
                 {activeSteps.length > 1 && <p className="muted">{activeSteps.map(step => step.name).join(" · ")}</p>}
-                {streamError && <div className="alert error">{streamError}；步骤状态仍会继续刷新。</div>}
+                {!removed && streamError && <div className="alert error">{streamError}；步骤状态仍会继续刷新。</div>}
                 <DiskSpaceWaitNotice wait={detail.disk_wait} />
                 <pre ref={liveOutputRef} className="detail-pre preflight-live-output" onScroll={({ currentTarget }) => {
                   followOutput.current = followsLogEnd(currentTarget);
                   if (!followOutput.current) savedLogTop.current = undefined;
-                }}>{liveOutput || (detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
+                }}>{liveOutput || (!removed && detail.status === "running" ? "正在等待 CI 输出…" : detail.output || "该历史记录没有实时日志")}</pre>
                 {/* 通过后只清理历史报告，避免让用户误以为还在发布成功日志。 */}
-                {["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">
+                {!removed && ["queued", "running"].includes(detail.log_delivery?.status ?? "") && <p className="muted">
                   {detail.log_delivery?.cleanup_only ? "正在清理此 PR 的历史 CI 报告…" : "CI 状态已回写，正在后台发布完整日志并补充平台链接…"}
                 </p>}
                 {detail.log_upload?.status === "completed" && detail.log_upload.url && <p><a href={detail.log_upload.url} target="_blank" rel="noreferrer">查看平台上的完整 CI 日志</a></p>}
@@ -10095,7 +10116,7 @@ function PreflightRunDetailDrawer(props: {
                       .catch(reason => setCopyNotice(reason instanceof Error ? reason.message : "复制失败"));
                   }}>复制 Markdown</button>}
                   {detail.diagnosis.agent_run_id && <button type="button" className="button secondary compact" onClick={() => setDiagnosisRunId(detail.diagnosis!.agent_run_id!)}>查看诊断运行</button>}
-                  {detail.trigger_source !== "manual" && detail.diagnosis.attempt != null && canRetryDiagnosis(detail.status, detail.diagnosis.status) &&
+                  {!removed && detail.trigger_source !== "manual" && detail.diagnosis.attempt != null && canRetryDiagnosis(detail.status, detail.diagnosis.status) &&
                     <RetryDiagnosisButton key={detail.diagnosis.attempt} runId={runId} attempt={detail.diagnosis.attempt}
                       onRefresh={() => {
                         setDiagnosisRefresh(value => value + 1);
@@ -10314,6 +10335,7 @@ function AgentRunDetailDrawer(props: {
   const drawerKey = `${props.depth ?? 0}:${selectedId}`;
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [logs, setLogs] = useState<RunLog[]>([]);
+  const [removed, setRemoved] = useState(false);
   const [error, setError] = useState("");
   const [cancelling, setCancelling] = useState(false);
   const [cancelConfirmationOpen, setCancelConfirmationOpen] = useState(false);
@@ -10345,7 +10367,7 @@ function AgentRunDetailDrawer(props: {
   }
 
   // 仅在查看进行中的运行详情时刷新计时，切换运行或关闭面板后取消在途请求。
-  const watchTiming = drawerTab === "context" && !childRunId && detail?.run_id === selectedId
+  const watchTiming = !removed && drawerTab === "context" && !childRunId && detail?.run_id === selectedId
     && agentTimingLive(detail);
   useEffect(() => {
     if (!watchTiming) return;
@@ -10355,7 +10377,12 @@ function AgentRunDetailDrawer(props: {
       try {
         const next = await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`, { signal: controller.signal });
         if (!controller.signal.aborted) setDetail(next);
-      } catch {
+      } catch (reason) {
+        if (controller.signal.aborted) return;
+        if (isNotFound(reason)) {
+          setRemoved(true);
+          return;
+        }
         // 暂时断线时保留上一次数据，下次刷新继续尝试。
       }
       if (!controller.signal.aborted) timer = window.setTimeout(refreshTiming, 5000);
@@ -10378,7 +10405,8 @@ function AgentRunDetailDrawer(props: {
       setDetail(await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`));
       props.onRefresh();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "取消运行失败");
+      if (isNotFound(reason)) setRemoved(true);
+      else setError(reason instanceof Error ? reason.message : "取消运行失败");
     } finally {
       setCancelConfirmationOpen(false);
       setCancelling(false);
@@ -10386,7 +10414,7 @@ function AgentRunDetailDrawer(props: {
   }
 
   const cancelConfirmation = useMemo<AgentActionConfirmation | null>(() => {
-    if (!cancelConfirmationOpen || !detail) return null;
+    if (removed || !cancelConfirmationOpen || !detail) return null;
     return {
       eyebrow: "RUN CANCELLATION",
       title: `取消 ${detail.agent_name} 的本次运行？`,
@@ -10402,9 +10430,11 @@ function AgentRunDetailDrawer(props: {
       confirmLabel: "确认取消运行",
       dangerous: true,
     };
-  }, [cancelConfirmationOpen, detail, selectedId]);
+  }, [removed, cancelConfirmationOpen, detail, selectedId]);
 
   useEffect(() => {
+    // 清理通知和详情 404 均可先到，停止另一条请求时不能重置已加载的消息。
+    if (removed) return;
     const controller = new AbortController();
     setDetail(null);
     setLogs([]);
@@ -10412,33 +10442,41 @@ function AgentRunDetailDrawer(props: {
     void (async () => {
       try {
         const [run, initialLogs] = await Promise.all([
-          api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`),
+          api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`, { signal: controller.signal }),
           initialRunLogs(selectedId, controller.signal, drawer.messages?.lastId),
         ]);
         if (controller.signal.aborted) return;
         setDetail(run);
         setLogs(initialLogs);
         const cursor = initialLogs.at(-1)?.id ?? 0;
-        await streamRunLogs(selectedId, cursor, controller.signal, (log) => {
+        const end = await streamRunLogs(selectedId, cursor, controller.signal, (log) => {
           setLogs((current) => current.some((item) => item.id === log.id) ? current : [...current, log]);
         });
+        if (controller.signal.aborted) return;
+        if (end === "removed") {
+          setRemoved(true);
+          return;
+        }
+        const latest = await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`, { signal: controller.signal });
         if (!controller.signal.aborted) {
-          setDetail(await api<RunDetail>(`/api/runs/${encodeURIComponent(selectedId)}`));
+          setDetail(latest);
           props.onRefresh();
         }
       } catch (reason) {
-        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "日志连接失败");
+        if (controller.signal.aborted) return;
+        if (isNotFound(reason)) setRemoved(true);
+        else setError(reason instanceof Error ? reason.message : "日志连接失败");
       }
     })();
     return () => controller.abort();
-  }, [selectedId]);
+  }, [selectedId, removed]);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (
         event.key === "Escape"
         && childRunId === null
-        && !cancelConfirmationOpen
+        && !cancelConfirmation
         && !cancelling
       ) {
         closeDrawer();
@@ -10448,7 +10486,7 @@ function AgentRunDetailDrawer(props: {
     return () => {
       window.removeEventListener("keydown", closeOnEscape);
     };
-  }, [cancelConfirmationOpen, cancelling, selectedId, childRunId]);
+  }, [cancelConfirmation, cancelling, selectedId, childRunId]);
 
   return (
     <>
@@ -10462,11 +10500,11 @@ function AgentRunDetailDrawer(props: {
             <header className="run-drawer-head">
               <div>
                 <span className="eyebrow">{detail?.run_id ?? selectedId}</span>
-                <h2>{detail?.agent_name ?? "正在加载…"}</h2>
+                <h2>{detail?.agent_name ?? (removed ? "Agent 运行详情" : "正在加载…")}</h2>
                 {detail && <p><RunTargetLabel run={detail} /> · {detail.rule_name ?? "Sub-agent 调用"}</p>}
               </div>
               <div className="run-drawer-actions">
-                {detail && (["queued", "preparing", "running"].includes(detail.status)) && (
+                {!removed && detail && (["queued", "preparing", "running"].includes(detail.status)) && (
                   <button className="button danger" disabled={cancelling} onClick={() => setCancelConfirmationOpen(true)}>
                     {cancelling ? "取消中…" : "取消运行"}
                   </button>
@@ -10481,8 +10519,8 @@ function AgentRunDetailDrawer(props: {
               <button className={drawerTab === "messages" ? "active" : ""} onClick={() => setDrawerTab("messages")}>消息 <span>{visibleMessageCount}</span></button>
             </nav>
             <div className="run-drawer-body">
-              {error && <div className="alert error">{error}</div>}
-              {!detail && !error && <div className="empty tall">正在加载运行详情…</div>}
+              {removed ? <RunRemovedNotice loaded={!!detail} /> : error && <div className="alert error">{error}</div>}
+              {!removed && !detail && !error && <div className="empty tall">正在加载运行详情…</div>}
               {detail?.waits?.filter((wait) => wait.kind === "ci").map((wait) => (
                 <div key={wait.wait_key} className={`alert ci-wait-note ${wait.status === "timed_out" ? "error" : ""}`} role="status">
                   远端 CI · PR/MR #{wait.wait_key.split(":")[0]} · {wait.status === "waiting" ? "等待中" : wait.status === "timed_out" ? "等待超时，待处理" : "等待已结束"}
@@ -10496,11 +10534,11 @@ function AgentRunDetailDrawer(props: {
                   timeline={timeline}
                   filter={messageFilter}
                   onFilter={setMessageFilter}
-                  live={agentTimingLive(detail)}
+                  live={!removed && agentTimingLive(detail)}
                   initialScrollTop={drawer.logTop}
                   initialPosition={drawer.messages}
                   active={childRunId === null}
-                  running={detail.status === "running"}
+                  running={!removed && detail.status === "running"}
                   onOpenRun={openRun}
                 />
               )}
@@ -10508,7 +10546,7 @@ function AgentRunDetailDrawer(props: {
                 <div className="run-result-panel">
                   <div className="run-result-summary">
                     <div><span>状态</span><StatusPill value={detail.status} /></div>
-                    <div><span>本次尝试总耗时</span><TotalElapsed run={detail} active={!childRunId} /></div>
+                    <div><span>本次尝试总耗时</span><TotalElapsed run={detail} active={!removed && !childRunId} /></div>
                     <div><span>配置版本</span><strong>{shortRevision(detail.config_revision)}</strong></div>
                   </div>
                   <h3>Agent 最终消息</h3>
@@ -10525,7 +10563,7 @@ function AgentRunDetailDrawer(props: {
               )}
               {detail && drawerTab === "context" && (
                 <div className="detail-tabs run-context-panel">
-                  <AgentTiming run={detail} active={!childRunId} />
+                  <AgentTiming run={detail} active={!removed && !childRunId} />
                   <details open>
                     <summary>运行信息</summary>
                     <dl className="run-metadata">

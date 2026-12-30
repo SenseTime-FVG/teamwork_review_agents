@@ -4781,6 +4781,17 @@ class StateStore:
             )
         return int(cursor.lastrowid)
 
+    def log_run_status(self, run_id: str, *, preflight: bool) -> str | None:
+        """日志流只按主键读取运行状态，清理后不从门禁凭据恢复已删除的运行。"""
+
+        query = (
+            "SELECT status FROM preflight_runs WHERE run_id = ?"
+            if preflight else "SELECT status FROM agent_runs WHERE run_id = ?"
+        )
+        with self.connect() as connection:
+            row = connection.execute(query, (run_id,)).fetchone()
+        return None if row is None else row["status"]
+
     def list_run_logs(
         self,
         run_id: str,

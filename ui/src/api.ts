@@ -93,6 +93,20 @@ export async function uploadSkillDirectory(
   return result as ManagedSkillDirectory;
 }
 
+// 保留 HTTP 状态码，调用方可以区分记录已消失和临时请求失败。
+class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function isNotFound(reason: unknown): boolean {
+  return reason instanceof ApiError && reason.status === 404;
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   // 在网络边界识别断连，避免按浏览器本地化的错误文案猜测，也不把 HTTP 错误当作断连。
   const options = { ...init, headers: headers(init?.headers) };
@@ -103,7 +117,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     return {};
   });
   if (!response.ok) {
-    throw new Error(body.detail ?? `请求失败：${response.status}`);
+    throw new ApiError(response.status, body.detail ?? `请求失败：${response.status}`);
   }
   return body as T;
 }
@@ -167,18 +181,17 @@ export async function initialRunLogs(runId: string, signal: AbortSignal, restore
   return logs;
 }
 
-export async function streamRunLogs(
-  runId: string,
-  afterId: number,
+// 两种日志使用相同的 SSE 协议。旧版空结束帧仍按正常结束处理。
+async function streamLogs(
+  path: string,
+  label: string,
   signal: AbortSignal,
   onLog: (log: RunLog) => void,
-): Promise<void> {
-  const response = await fetch(
-    `/api/runs/${encodeURIComponent(runId)}/stream?after_id=${afterId}`,
-    { headers: headers(), signal },
-  );
+): Promise<"ended" | "removed"> {
+  const response = await fetch(path, { headers: headers(), signal });
+  if (response.status === 404) return "removed";
   if (!response.ok || !response.body) {
-    throw new Error(`日志流连接失败：${response.status}`);
+    throw new Error(`${label}连接失败：${response.status}`);
   }
 
   const reader = response.body.getReader();
@@ -186,49 +199,38 @@ export async function streamRunLogs(
   let buffer = "";
   while (true) {
     const { value, done } = await reader.read();
-    if (done) break;
+    if (done) return "ended";
     buffer += decoder.decode(value, { stream: true });
     const frames = buffer.split("\n\n");
     buffer = frames.pop() ?? "";
     for (const frame of frames) {
       const event = frame.match(/^event:\s*(.+)$/m)?.[1];
       const data = frame.match(/^data:\s*(.+)$/m)?.[1];
-      if (event !== "end" && data) {
+      if (event === "end") {
+        if (data && JSON.parse(data)?.reason === "removed") return "removed";
+      } else if (data) {
         onLog(JSON.parse(data) as RunLog);
       }
     }
   }
 }
 
-export async function streamPreflightLogs(
+export function streamRunLogs(
   runId: string,
   afterId: number,
   signal: AbortSignal,
   onLog: (log: RunLog) => void,
-): Promise<void> {
-  const response = await fetch(
-    `/api/preflight-runs/${encodeURIComponent(runId)}/stream?after_id=${afterId}`,
-    { headers: headers(), signal },
-  );
-  if (!response.ok || !response.body) {
-    throw new Error(`CI 日志流连接失败：${response.status}`);
-  }
+) {
+  return streamLogs(`/api/runs/${encodeURIComponent(runId)}/stream?after_id=${afterId}`, "日志流", signal, onLog);
+}
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      const event = frame.match(/^event:\s*(.+)$/m)?.[1];
-      const data = frame.match(/^data:\s*(.+)$/m)?.[1];
-      if (event !== "end" && data) {
-        onLog(JSON.parse(data) as RunLog);
-      }
-    }
-  }
+export function streamPreflightLogs(
+  runId: string,
+  afterId: number,
+  signal: AbortSignal,
+  onLog: (log: RunLog) => void,
+) {
+  return streamLogs(
+    `/api/preflight-runs/${encodeURIComponent(runId)}/stream?after_id=${afterId}`, "CI 日志流", signal, onLog,
+  );
 }
