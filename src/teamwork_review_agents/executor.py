@@ -627,7 +627,9 @@ class AgentExecutor:
         actions: Sequence[str] | None = None,
         inherit_workspace: bool = False,
         parent_workspace: Path | None = None,
+        # 登记回调用于追踪排队运行，执行回调仅在取得额度、资源锁并完成准备后触发。
         run_started_callback: Callable[[RunReservation], Awaitable[None]] | None = None,
+        run_execution_callback: Callable[[RunReservation], Awaitable[None]] | None = None,
         preflight_run_id: str | None = None,
         ci_log_gap: tuple[int, int] | None = None,
         local_preflight: LocalPreflightContext | None = None,
@@ -1354,6 +1356,8 @@ class AgentExecutor:
                         ci_log_gap=ci_log_gap,
                         local_preflight=local_preflight,
                     )
+                    if run_execution_callback is not None:
+                        await run_execution_callback(reservation)
                     result = await runner.run(
                         run_id=reservation.run_id,
                         root_run_id=reservation.root_run_id,

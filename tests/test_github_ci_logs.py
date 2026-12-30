@@ -1574,6 +1574,7 @@ async def test_github_restart_replaces_progress_without_new_artifact(github_logs
     run_id = case.result.run_id
     case.store.begin_preflight_diagnosis(run_id, "diagnoser")
     case.store.link_preflight_diagnosis_run(run_id, "interrupted-agent")
+    assert case.store.mark_preflight_diagnosis_running(run_id, "interrupted-agent")
     worker = PreflightLogWorker(lambda: case.config, case.store)
     await worker.drain()
     assert "CI 失败诊断中" in case.comments["1"] and "/artifacts/1" in case.comments["1"]

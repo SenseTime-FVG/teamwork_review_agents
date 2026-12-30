@@ -899,6 +899,14 @@ def diagnosis_comments(diagnosis_case, request, monkeypatch):
     return case
 
 
+async def start_diagnosis_agent(kwargs, run_id="diagnostic-agent-run"):
+    """模拟执行器先登记排队运行，再通知实际执行。"""
+
+    reservation = SimpleNamespace(run_id=run_id)
+    await kwargs["run_started_callback"](reservation)
+    await kwargs["run_execution_callback"](reservation)
+
+
 async def test_only_started_diagnosis_shows_progress_then_merges_log(diagnosis_comments):
     """排队不占位，启动才提示，日志补链仍留提示，最后报告在同一评论内替换提示。"""
 
@@ -910,10 +918,13 @@ async def test_only_started_diagnosis_shows_progress_then_merges_log(diagnosis_c
     async def run(**kwargs):
         """模拟 Agent 启动前后各有一次附件补链。"""
 
+        reservation = SimpleNamespace(run_id="diagnostic-agent-run")
+        await kwargs["run_started_callback"](reservation)
         assert case.store.get_preflight_diagnosis(case.result.run_id)["status"] == "queued"
+        case.remote.update_change_request_comment.assert_not_awaited()
         await case.publisher._sync_failure_comment(case.repo, case.result, replace_existing=False, update_existing=True)
         assert "诊断" not in case.remote.update_change_request_comment.call_args.args[2]
-        await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
+        await kwargs["run_execution_callback"](reservation)
         progress = case.remote.update_change_request_comment.call_args.args[2]
         assert "⏳ **CI 失败诊断中**" in progress and "完成后将自动更新本评论" in progress
         assert "CI 失败诊断报告" not in progress and COPY_HEADING not in progress
@@ -955,7 +966,7 @@ async def test_no_placeholder_without_diagnosis_or_comment(diagnosis_comments, s
     async def start(**kwargs):
         """关闭评论时即使诊断确实启动，也不得远端写入。"""
 
-        await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
+        await start_diagnosis_agent(kwargs)
         return case.executor.execute.return_value
 
     case.executor.execute.side_effect = start
@@ -969,6 +980,7 @@ async def test_no_placeholder_without_diagnosis_or_comment(diagnosis_comments, s
     if scenario == "disabled":
         case.store.begin_preflight_diagnosis(case.result.run_id, CI_DIAGNOSIS_AGENT)
         case.store.link_preflight_diagnosis_run(case.result.run_id, "previous")
+        assert case.store.mark_preflight_diagnosis_running(case.result.run_id, "previous")
     await case.publisher._sync_failure_comment(case.repo, case.result, replace_existing=False, update_existing=True)
     assert "诊断" not in case.remote.update_change_request_comment.call_args.args[2]
 
@@ -986,7 +998,7 @@ async def test_diagnosis_terminal_error_replaces_progress(diagnosis_comments, ou
     async def fail(**kwargs):
         """先触发真实的启动回调，再由执行器返回异常。"""
 
-        await kwargs["run_started_callback"](SimpleNamespace(run_id="failed-agent"))
+        await start_diagnosis_agent(kwargs, "failed-agent")
         assert "CI 失败诊断中" in case.remote.update_change_request_comment.call_args.args[2]
         if outcome == "cancelled":
             raise asyncio.CancelledError()
@@ -1020,7 +1032,7 @@ async def test_failed_progress_write_does_not_stop_diagnosis(diagnosis_comments)
     async def run(**kwargs):
         """开始时的网络错误不应传给模型运行器。"""
 
-        await kwargs["run_started_callback"](SimpleNamespace(run_id="diagnostic-agent-run"))
+        await start_diagnosis_agent(kwargs)
         return case.executor.execute.return_value
 
     case.executor.execute.side_effect = run
@@ -1038,6 +1050,90 @@ def seed_failed_diagnosis(case, status="failed"):
     case.store.link_preflight_diagnosis_run(run_id, "old-run")
     case.store.finish_preflight_diagnosis(run_id, status=status, error="旧诊断达到轮数上限")
     return run_id
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["automatic", "retry"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["admit", "cancel"])
+async def test_diagnosis_waits_for_agent_capacity(diagnosis_comments, retry, cancel, monkeypatch):
+    """真实占满并发额度，诊断仍可查看和取消，只有正式执行才对外显示进度。"""
+
+    case = diagnosis_comments
+    store = case.store
+    case.repo.preflight.enabled = True
+    case.config.runtime.max_concurrent_agents = 1
+    run_id = seed_failed_diagnosis(case) if retry else case.result.run_id
+    await case.publisher._sync_failure_comment(case.repo, case.result)
+    case.remote.reset_mock()
+    updates = case.remote.update_change_request_comment
+    # 让另一条根运行持有唯一名额，保留执行器和数据库的真实排队逻辑。
+    assert store.begin_agent_run(
+        proposed_run_id="busy", root_run_id=None, parent_run_id=None, idempotency_key="busy",
+        event_id=None, rule_name=None, agent_name="code-reviewer", resource_key="demo:busy",
+        prompt="", max_attempts=1,
+    )
+    assert store.try_acquire_agent_run_capacity(
+        "busy", global_limit=1, runtime_limit=1, agent_limit=None, acquire_global=True,
+    )[0]
+
+    mark_running = store.mark_agent_run_running
+
+    def finish_preparation(agent_run_id):
+        """检查准备阶段的最后一刻，防止仅取得名额就提前显示进度。"""
+
+        assert store.get_run(agent_run_id)["status"] == "preparing"
+        assert store.get_preflight_diagnosis(run_id)["status"] == "queued"
+        updates.assert_not_awaited()
+        return mark_running(agent_run_id)
+
+    monkeypatch.setattr(store, "mark_agent_run_running", finish_preparation)
+
+    async def model_run(**kwargs):
+        """模型接手时，关联运行、诊断和原评论应已同步进入执行阶段。"""
+
+        diagnosis = store.get_preflight_diagnosis(run_id)
+        assert diagnosis["agent_run_id"] == kwargs["run_id"]
+        assert store.get_run(kwargs["run_id"])["status"] == diagnosis["status"] == "running"
+        assert "CI 失败诊断中" in updates.await_args.args[2]
+        return AgentResult(run_id=kwargs["run_id"], root_run_id=kwargs["root_run_id"],
+                           agent_name=kwargs["agent_name"], status="completed", final_message="诊断完成")
+
+    model = AsyncMock(side_effect=model_run)
+    monkeypatch.setattr("teamwork_review_agents.codex_model_runner.CodexModelRunner.run", model)
+    if retry:
+        manager = DiagnosisRetryManager()
+        assert await manager.start(case.config, store, run_id, 1) == 2
+        job = next(iter(manager._tasks))
+    else:
+        case.executor = AgentExecutor(case.config, store)
+        job = asyncio.create_task(diagnose(case))
+
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                diagnosis = store.get_preflight_diagnosis(run_id)
+                agent = store.get_run(diagnosis["agent_run_id"]) if diagnosis and diagnosis["agent_run_id"] else None
+                if agent and agent["queue_reason"] == "global_concurrency":
+                    break
+                assert not job.done(), diagnosis
+                await asyncio.sleep(0.02)
+            assert agent["status"] == diagnosis["status"] == "queued"
+            updates.assert_not_awaited()
+            # 取消排队诊断或释放占位运行，分别验证两条状态转换。
+            assert store.request_cancel_run(diagnosis["agent_run_id"] if cancel else "busy")
+            await job
+    finally:
+        if not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+    final = store.get_preflight_diagnosis(run_id)
+    assert final["status"] == ("cancelled" if cancel else "completed"), final
+    assert store.get_preflight_run(run_id)["status"] == "failure"
+    case.remote.create_change_request_comment.assert_not_awaited()
+    assert model.await_count == (0 if cancel else 1)
+    assert updates.await_count == (1 if cancel else 2)
+    assert "CI 失败诊断中" not in updates.await_args.args[2]
+    assert ("CI 失败诊断已取消" if cancel else "CI 失败诊断报告") in updates.await_args.args[2]
 
 
 def test_retry_claim_is_atomic_and_rejects_stale_requests(diagnosis_case):
@@ -1061,6 +1157,13 @@ def test_retry_claim_is_atomic_and_rejects_stale_requests(diagnosis_case):
     current = case.store.get_preflight_diagnosis(run_id)
     assert current["status"] == "queued" and current["agent_run_id"] is None
     assert current["comment_error"] is None and not current["report"]
+    # 迟到的关联和启动回调不能替换当前运行或重复发布进度。
+    case.store.link_preflight_diagnosis_run(run_id, "current", attempt=2)
+    case.store.link_preflight_diagnosis_run(run_id, "wrong", attempt=2)
+    assert not case.store.mark_preflight_diagnosis_running(run_id, "current", attempt=1)
+    assert not case.store.mark_preflight_diagnosis_running(run_id, "wrong", attempt=2)
+    assert case.store.mark_preflight_diagnosis_running(run_id, "current", attempt=2)
+    assert not case.store.mark_preflight_diagnosis_running(run_id, "current", attempt=2)
     case.store.finish_preflight_diagnosis(run_id, attempt=2, status="cancelled")
     with pytest.raises(ValueError):
         retry(1)
