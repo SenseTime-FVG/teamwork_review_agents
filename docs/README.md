@@ -48,7 +48,8 @@
 | [`design-context-fork-compaction.md`](design-context-fork-compaction.md) | 原对话副本摘要与 90% 默认阈值设计 | 上下文管理、模型运行器与协议适配 | 压缩请求结构、预算或隔离语义变化 |
 | [`design-review-comment-isolation.md`](design-review-comment-isolation.md) | 通用审核的评论读取隔离设计 | 通用审核 Prompt | 描述、评论正文和平台门禁的读取边界变化 |
 | [远端 CI 审核策略](design-review-remote-ci-policy.md) · [实施](implementation-plan-review-remote-ci-policy.md) | 仓库级通用审核的远端取证范围 | 仓库配置、审核模板、运行器及审核工具 | 策略可见性、审核材料、等待工具或自动合并门禁变化 |
-| [通用审核完成条件](design-review-progress.md) · [实施](implementation-plan-review-progress.md) | 完整差异、审核进度和提前结束 | 通用审核模板、托管模型与评论工具 | 分页确认、压缩后续审或部分结论的准入条件变化 |
+| [通用审核完成条件](design-review-progress.md) · [实施](implementation-plan-review-progress.md) | 完整审核、逐页确认和提前结束 | `review_progress.py`、通用审核模板、托管模型与评论工具 | 页标识、压缩后续审、审核覆盖或部分结论的准入条件变化 |
+| [动态分页与前端产物校验](design-review-pages-and-artifacts.md) · [实施](implementation-plan-review-pages-and-artifacts.md) | 通用审核的页预算、离线复建清单与完整差异回退 | `codex_model_runner.py`、`review_progress.py`、`model_tools.py`、`review_artifacts.py`、`ui/` | 审核页大小、`tool_output_inline_bytes`、`verified_build` 或可复建产物的适用条件变化 |
 
 ### 仓库扫描与事件历史
 
@@ -85,6 +86,7 @@
 | [Agent 提速第二期](design-agent-performance-phase2.md) · [实施](implementation-plan-agent-performance-phase2.md) | 并行读取并提供审核启动材料 | `model_tools.py`、`review_materials.py`、Git 准备 | 工具并发边界、审核材料或检出方式变化 |
 | [模型请求恢复](design-agent-provider-recovery.md) · [实施](implementation-plan-agent-provider-recovery.md) | 处理短暂故障并隔离服务专属推理记录 | 模型客户端、模型循环 | 同服务重试、回退或历史过滤变化 |
 | [模型回退预算](design-agent-fallback-budget.md) · [实施](implementation-plan-agent-fallback-budget.md) | 按候选窗口调整批量取证结果 | 上下文压缩、工具结果存储 | 批量参数、文件预览或交接预算变化 |
+| [工具结果完整返回与补读](design-tool-result-files.md) | 普通工具内联阈值、审核页例外和完整文件补读 | `codex_model_runner.py`、`tool_results.py`、`runtime.context_compaction` | `tool_output_inline_bytes`、文件引用、输出保护或补读方式变化 |
 | [输入用量校准](design-agent-input-calibration.md) · [实施](implementation-plan-agent-input-calibration.md) | 切换模型后估算首次请求用量 | 模型循环、上下文预算 | 历史前缀、用量复用范围或失效条件变化 |
 | [Agent 耗时展示](design-agent-timing.md) · [实施](implementation-plan-agent-timing.md) | 呈现当前尝试的总耗时和阶段占比 | `agent_performance.py`、运行详情 | 计时边界、重试统计或阶段展示变化 |
 | [工作区回收](design-workspace-recovery.md) · [实施](implementation-plan-workspace-recovery.md) | 恢复待清理目录并统计存储占用 | 工作区管理、CI 检出、清理任务 | 使用锁、回收条件、重启恢复或容量统计变化 |
