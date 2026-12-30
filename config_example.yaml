@@ -136,6 +136,7 @@ database:
 #     summary_target_bytes: 2048
 #     # 普通结果完整返回；超过阈值或当前窗口装不下时提供完整文件供补读，不丢弃中间内容。
 #     # 旧 tool_output_tokens 已忽略；新字段仅决定正文返回阈值，单位是字节。
+#     # 不填写时普通工具默认 64 KiB，审核差异页动态分配至多 120 KiB。显式填写后两者均受此上限约束。
 #     tool_output_inline_bytes: 65536
 #     # 收短也计入总请求上限；不重跑已经执行的工具。
 #     max_compaction_requests: 16

@@ -9,6 +9,7 @@ import secrets
 import tempfile
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+from .context_compaction import estimate_tokens
 from .environment import SecretRedactor, StreamingRedactor
 from .models import InvocationContext
 from .review_materials import review_sha
@@ -80,10 +81,11 @@ class ReviewProgress:
     def __init__(self, context: InvocationContext, redactor: SecretRedactor, inline_bytes: int) -> None:
         self.context = context
         self.redactor = redactor
-        self.page_bytes = min(60 * 1024, inline_bytes - 512)
+        self.page_bytes = min(120 * 1024, inline_bytes)
         self.file: BinaryIO | None = None
         self.size = self.offset = self.end = self.pages = 0
         self.page_id = ""
+        self.verified_build: dict[str, Any] | None = None
         self._review_outcome = ""
         self._gate_registered = False
         self._versions_verified = False
@@ -181,6 +183,8 @@ class ReviewProgress:
             f"本轮 review_progress 已确认 {self.pages} 页，{self.offset}/"
             f"{self.size if self.file else '未知'} 字节。"
         )
+        if self.verified_build:
+            progress += "前端产物已按两端复建清单校验，仍须核对源码和影响。"
         # 末页确认后遇到压缩或补交时，只提示剩余检查，不要求重新读页。
         step = (_COMPLETE_HINT if self.file is not None and self.offset == self.size
                 else "用 next 继续，丢失页标识时不带 reviewed_page 重读。核对完毕后调用 complete。")
@@ -204,7 +208,9 @@ class ReviewProgress:
         if final:
             raise ValueError("尚未成功发布本轮托管评论，请先调用 publish_comment。")
 
-    async def execute(self, args: dict[str, Any], executor: ModelToolExecutor, store: ToolResultStore) -> dict[str, Any]:
+    async def execute(
+        self, args: dict[str, Any], executor: ModelToolExecutor, store: ToolResultStore, *, available: int | None = None,
+    ) -> dict[str, Any]:
         """只有成功读完固定差异才能交付第一页；出错后可重新取证。"""
 
         action = args.get("action")
@@ -219,10 +225,13 @@ class ReviewProgress:
                 file = tempfile.TemporaryFile(mode="w+b")
                 try:
                     sink = ReviewDiff(file, self.redactor, store.remaining_file_bytes)
-                    await executor.read_review_diff(sink)
+                    proof = await executor.read_review_diff(sink)
                     sink.feed(b"", final=True)
                     file.flush()
                     self.size = file.tell()
+                    if proof and not self.size:
+                        raise ValueError("校验后的源码差异为空，无法确认审核范围")
+                    self.verified_build = proof
                     # 只有整份差异成功落地才占用预算；重试不重复扣减。
                     store.stored_bytes += self.size
                     self.file = file
@@ -252,26 +261,42 @@ class ReviewProgress:
             return {"outcome": self.outcome, "pages": self.pages}
         if self.offset == self.size:
             return {"diff_complete": True, "pages": self.pages, "next": _COMPLETE_HINT}
-        return self._page()
+        return self._page(available)
 
-    def _page(self) -> dict[str, Any]:
-        """尽量按换行分页；超过一页的生成文件长行按 UTF-8 边界拆开，不能跳过中段。"""
+    def _page(self, available: int | None = None) -> dict[str, Any]:
+        """同时限制正文 JSON 和它作为工具字符串嵌套到请求后的大小，绝不跳过长行中段。"""
 
         assert self.file is not None
+        # 极小窗口保留原有完整文件补读路径，避免一次只返回几个字符或暴露部分确认标识。
+        budget = max(4096, available) if available is not None else self.page_bytes * 3
         self.file.seek(self.offset)
-        text = self.file.read(self.page_bytes - 2).decode("utf-8", errors="ignore")
-        while len(json.dumps(text, ensure_ascii=False).encode("utf-8")) > self.page_bytes:
-            text = text[:len(text) * 3 // 4]
+        text = self.file.read(min(self.page_bytes, budget)).decode("utf-8", errors="ignore")
+        receipt = secrets.token_hex(8)
+
+        def render(chunk: str) -> dict[str, Any]:
+            """候选页在真正交付前不影响回执和确认位置。"""
+
+            end = self.offset + len(chunk.encode("utf-8"))
+            return {"page_id": receipt, "page": self.pages + 1, "start": self.offset, "end": end,
+                    "total": self.size, "last": end == self.size, "diff": chunk,
+                    **({"verified_build": self.verified_build} if self.verified_build and not self.offset else {})}
+
+        # 按实际转义比例收缩，下一次若仍超限则继续收缩。字符切片不会拆开多字节编码。
+        while text:
+            encoded = json.dumps(render(text), ensure_ascii=False)
+            ratio = min(self.page_bytes / len(encoded.encode("utf-8")), budget / estimate_tokens(encoded))
+            if ratio >= 1:
+                break
+            text = text[:max(0, int(len(text) * ratio) - 1)]
         if not text:
             raise ValueError("差异临时文件读取不完整")
         if self.offset + len(text.encode("utf-8")) < self.size:
             newline = text.rfind("\n")
             if newline > len(text) // 2:
                 text = text[:newline + 1]
-        self.end = self.offset + len(text.encode("utf-8"))
-        self.page_id = secrets.token_hex(8)
-        return {"page_id": self.page_id, "page": self.pages + 1, "start": self.offset, "end": self.end,
-                "total": self.size, "last": self.end == self.size, "diff": text}
+        page = render(text)
+        self.end, self.page_id = page["end"], receipt
+        return page
 
     def _stop(self, args: dict[str, Any]) -> dict[str, Any]:
         """独立门禁可能来自审批、讨论或项目配置查询，要求明确提供可核验依据。"""

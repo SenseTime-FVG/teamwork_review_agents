@@ -430,7 +430,11 @@ class CodexModelRunner:
         # 审核进度独立于会话摘要和模型候选，随本次运行清理。
         review = None
         if agent.uses_general_review and context and context.event and not context.preflight_run_id:
-            review = ReviewProgress(context, redactor, self.config.runtime.context_compaction.tool_output_inline_bytes)
+            # 只有审核差异页采用独立的默认上限，管理员显式指定的内联限制优先。
+            settings = self.config.runtime.context_compaction
+            page_limit = (settings.tool_output_inline_bytes if "tool_output_inline_bytes" in settings.model_fields_set
+                          else 120 * 1024)
+            review = ReviewProgress(context, redactor, page_limit)
         main_task = asyncio.create_task(
             self._agent_loop(
                 review=review,
@@ -1555,6 +1559,45 @@ class CodexModelRunner:
             parsed = {key: _function_arguments(call.get("arguments")) for key, call in zip(call_ids, calls)}
             diagnosis_errors: list[tuple[str, str, str]] = []
 
+            # 同一页的执行和送模使用同一份预算，避免重复序列化大型上下文。
+            page_budgets: dict[str, int] = {}
+
+            def result_budget(call_index: int) -> int:
+                """计算本项在普通请求和压缩副本中的共同余量，包含前序工具已返回的实际结果。"""
+
+                # 工具结果也要为完整对话 fork 留出位置；大结果继续保存在可补读文件中。
+                # 提前计入本轮所有待返回结果的结构和调用编号，避免最后一项无处放置。
+                result_shells = [
+                    {"type": "function_call_output", "call_id": key, "output": ""}
+                    for key in call_ids[call_index:]
+                ]
+                result_request = {
+                    **{key: value for key, value in payload.items() if key != "input"},
+                    "input": conversation.history() + round_items + result_shells,
+                }
+                settings = self.config.runtime.context_compaction
+                request_cost = conversation.request_cost(result_request)
+                if settings.enabled:
+                    fork = summary_payload(
+                        model, result_request["input"],
+                        {key: value for key, value in result_request.items() if key != "input"},
+                        settings.summary_target_bytes, shortening=True,
+                    )
+                    request_cost = max(request_cost, conversation.request_cost(fork))
+                # 另留少量余量，避免文件引用的结构开销立即占满下一次摘要请求。
+                available = window - settings.reserved_output_tokens - request_cost - 512
+                if settings.enabled and calls[call_index]["name"] == "review_progress":
+                    # 预留主动压缩阈值，尽量让模型先看到新页，再决定是否交接。
+                    room = int(window * settings.trigger_ratio) - request_cost - 512
+                    available = min(available, max(4096, room))
+                # 同回合多工具给后续结果留出位置，不能让首个正文挤掉后续文件引用。
+                available //= len(calls) - call_index
+                if used_previous_input:
+                    # 新服务可能未返回用量，按字节重算时连引用都放不下。先在本地保留结果，
+                    # 下一次请求仍须通过完整预算检查，不能继续借用上一服务的估算。
+                    available = max(available, 4096)
+                return max(0, available)
+
             async def execute_one(call: dict[str, Any]) -> tuple[str, str]:
                 """每个并发任务拥有独立调用上下文，结束日志按实际完成时刻记录。"""
 
@@ -1589,7 +1632,11 @@ class CodexModelRunner:
 
                 try:
                     if review is not None and name == "review_progress":
-                        tool_result = await review.execute(arguments, tool_executor, tool_results)
+                        # 进度工具是串行屏障，前序结果此时已经按顺序加入本轮历史。
+                        page_budgets[call_id] = result_budget(call_ids.index(call_id))
+                        tool_result = await review.execute(
+                            arguments, tool_executor, tool_results, available=page_budgets[call_id],
+                        )
                     else:
                         if review is not None and name == "publish_comment":
                             review.require_ready(final=False, managed=agent.managed_comment)
@@ -1648,37 +1695,15 @@ class CodexModelRunner:
                 if review is not None and calls[call_index]["name"] == "read_review_status":
                     # 同组只读调用可能逆序返回。按模型请求顺序应用脱敏结果，异常也撤销旧凭据。
                     review.observe("read_review_status", json.loads(output_text))
-                # 工具结果也要为完整对话 fork 留出位置；大结果继续保存在可补读文件中。
-                # 提前计入本轮所有待返回结果的结构和调用编号，避免最后一项无处放置。
-                result_shells = [
-                    {"type": "function_call_output", "call_id": key, "output": ""}
-                    for key in call_ids[call_index:]
-                ]
-                result_request = {
-                    **{key: value for key, value in payload.items() if key != "input"},
-                    "input": conversation.history() + round_items + result_shells,
-                }
-                settings = self.config.runtime.context_compaction
-                request_cost = conversation.request_cost(result_request)
-                if settings.enabled:
-                    fork = summary_payload(
-                        model, result_request["input"],
-                        {key: value for key, value in result_request.items() if key != "input"},
-                        settings.summary_target_bytes, shortening=True,
-                    )
-                    request_cost = max(request_cost, conversation.request_cost(fork))
-                # 另留少量余量，避免文件引用的结构开销立即占满下一次摘要请求。
-                available = window - settings.reserved_output_tokens - request_cost - 512
-                # 同回合多工具给后续结果留出位置，不能让首个正文挤掉后续文件引用。
-                available //= len(calls) - call_index
-                if used_previous_input:
-                    # 新服务可能未返回用量，按字节重算时连引用都放不下。先在本地保留结果，
-                    # 下一次请求仍须通过完整预算检查，不能继续借用上一服务的估算。
-                    available = max(available, 4096)
+                if review is not None and call_id in page_budgets:
+                    available = page_budgets.pop(call_id)
+                    inline = review.page_bytes
+                else:
+                    available = result_budget(call_index)
+                    inline = self.config.runtime.context_compaction.tool_output_inline_bytes
                 model_output, reference = tool_results.prepare(
                     output_text,
-                    inline_bytes=self.config.runtime.context_compaction.tool_output_inline_bytes,
-                    available_bytes=max(0, available),
+                    inline_bytes=inline, available_bytes=available,
                 )
                 if reference is not None:
                     await emit("system", "context.tool_output_stored", {

@@ -21,6 +21,7 @@ from .managed_comments import ManagedCommentService
 from .managed_sandbox import wrap_managed_sandbox_command
 from .models import InvocationContext
 from .process_control import process_group_options, terminate_process
+from .review_artifacts import DIST, verified_ui_build
 from .review_progress import ReviewDiff
 from .state import StateStore
 from .subprocess_utils import ProcessLaunch, resolve_executable
@@ -292,18 +293,29 @@ class ModelToolExecutor:
                 raise ValueError(result["stderr"] or "读取固定提交失败")
             return page.result()
 
-    async def read_review_diff(self, sink: ReviewDiff) -> None:
+    async def read_review_diff(self, sink: ReviewDiff) -> dict[str, Any] | None:
         """用受控的完整三点差异建立审核进度，禁止模型指定路径、提交或过滤条件。"""
 
         command, _, _ = read_command(self.context, {"action": "diff"}, full_review=True)
         async with self._read_slots:
+            proof = await verified_ui_build(self)
+            environment = {**self.environment, "GIT_NO_LAZY_FETCH": "1"}
+            if proof:
+                # 只排除两端已核对的文件。直接固定唯一合并基点，不让 Git 二次选择。
+                command[command.index("--literal-pathspecs")] = "--no-literal-pathspecs"
+                command[-2:] = [proof["merge_base"], proof["head"], "--"]
+                paths = sorted(proof["base_sha256"].keys() | proof["head_sha256"].keys())
+                command.extend(f":(top,exclude,literal){DIST}/{name}" for name in paths)
+                for key in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
+                    environment.pop(key, None)
             result = await self._run_process(
-                self._wrap(command, environment={**self.environment, "GIT_NO_LAZY_FETCH": "1"}),
+                self._wrap(command, environment=environment),
                 cwd=self.repository.workspace, timeout_seconds=min(60, self.config.runtime.mcp_tool_timeout_seconds),
                 read_page=sink,
             )
         if result["timed_out"] or result["exit_code"] != 0:
             raise ValueError(result["stderr"] or "固定版本完整差异读取失败")
+        return proof
 
     async def _wait_for_ci(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """CI 使用自己的固定期限，超时后不能让模型继续清理或重放。"""
@@ -629,6 +641,7 @@ class ModelToolExecutor:
         timeout_seconds: int,
         input_text: str | None = None,
         read_page: RepositoryPage | ReviewDiff | None = None,
+        strict_utf8: bool = False,
     ) -> dict[str, Any]:
         """流式排空输出，取消时终止完整进程树。"""
 
@@ -735,7 +748,8 @@ class ModelToolExecutor:
         capture_limit.cancel()
         return {
             "exit_code": process.returncode,
-            "stdout": stdout.decode("utf-8", errors="replace"),
+            # 校验 Git 对象时拒绝损坏的编码，合法的替换字符本身保留原样。
+            "stdout": stdout.decode("utf-8", errors="strict" if strict_utf8 else "replace"),
             "stderr": stderr.decode("utf-8", errors="replace"),
             "timed_out": timed_out,
             "truncated": False,
