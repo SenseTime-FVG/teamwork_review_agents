@@ -5286,7 +5286,8 @@ function CheckDependencies(props: {
   const { steps, index, onChange } = props;
   const selected = stepDependencies(steps, index);
   const implicit = steps[index].depends_on == null;
-  const choices = steps.filter((step, i) => i < index || selected.includes(step.name));
+  // 显式依赖不受列表顺序限制，取消后仍可重新勾选排在后面的检查。
+  const choices = steps.filter((_, i) => i !== index);
   return <div className="ci-dependencies">
     <div className="ci-dependency-heading">
       <strong>前置步骤</strong>
