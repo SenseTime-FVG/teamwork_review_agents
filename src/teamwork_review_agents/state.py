@@ -52,6 +52,14 @@ _RUN_REPOSITORY_CONDITION = (
 
 
 @dataclass(frozen=True)
+class InboxTip:
+    """新增事件改变队尾，已入库的扫描批次结束则减少写入中的事件数。"""
+
+    event_id: str | None
+    writing_count: int
+
+
+@dataclass(frozen=True)
 class PreflightOutputWindow:
     """同一份 CI 日志中的连续区间，保留起始行号和区间前省略的字符数。"""
 
@@ -1727,13 +1735,17 @@ class StateStore:
         return [ChangeEvent.model_validate_json(row["payload"]) for row in rows]
 
     @staticmethod
-    def _inbox_tip(connection: sqlite3.Connection) -> str:
-        """按插入顺序读取最新事件标识，避免按平台活动时间漏掉补采的旧提交。"""
+    def _inbox_tip(connection: sqlite3.Connection) -> InboxTip:
+        """同一快照内读取队尾和写入中的事件数，后者只扫描未完成批次的部分索引。"""
 
-        row = connection.execute("SELECT event_id FROM event_inbox ORDER BY rowid DESC LIMIT 1").fetchone()
-        return row["event_id"] if row else ""
+        # 只有插入新行才会进入 writing。队尾不变时，任一批次成功或失败都会使计数下降。
+        row = connection.execute("""
+            SELECT (SELECT event_id FROM event_inbox ORDER BY rowid DESC LIMIT 1),
+                   (SELECT COUNT(*) FROM event_inbox WHERE scan_status='writing')
+        """).fetchone()
+        return InboxTip(*row)
 
-    def inbox_tip(self) -> str:
+    def inbox_tip(self) -> InboxTip:
         """未写入新事件时无需反复反序列化整个排队列表。"""
 
         with self.connect() as connection:
@@ -1770,15 +1782,56 @@ class StateStore:
             {row["event_id"]: set(json.loads(row["suppressed"])) for row in rows if row["suppressed"] != "[]"},
         )
 
-    def pending_scan_candidates(self, expected_tip: str | None = None) -> tuple[list[ChangeEvent], dict[str, set[str]]]:
-        """扫描边界取样后又有事件入队时，推迟到下一轮重新规划。"""
+    def pending_scan_candidates(
+        self, expected_tip: InboxTip | None = None,
+    ) -> tuple[list[ChangeEvent], dict[str, set[str]]] | None:
+        """None 表示采样后队列已变化，不能当作没有候选继续领取。"""
 
         with self.connect() as connection:
             connection.execute("BEGIN")
             if expected_tip is not None and self._inbox_tip(connection) != expected_tip:
-                return [], {}
+                return None
             rows = self._pending_scan_rows(connection)
         return self._scan_candidates(rows)
+
+    def apply_scan_deduplication(
+        self, expected_tip: InboxTip, candidates: dict[str, set[str]],
+        suppressions: list[tuple[str, str]], terminal: dict[str, str],
+    ) -> bool:
+        """复核后一次提交整轮去重。False 表示未写入，调度器须重新选胜。"""
+
+        # 规则匹配和参数准备都在锁外完成。只复核有写入的仓库，不读取事件正文。
+        ids = json.dumps(list(candidates))
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._inbox_tip(connection) != expected_tip:
+                return False
+            # 同一队尾下其他任务也可能已领取候选或跳过部分规则，包括本轮的胜者。
+            rows = connection.execute("""
+                SELECT e.event_id, s.rule_name FROM event_inbox e
+                LEFT JOIN event_rule_suppressions s ON s.event_id = e.event_id
+                WHERE e.event_id IN (SELECT value FROM json_each(?))
+                  AND e.status='pending' AND e.attempts=0 AND e.scan_status='completed'
+                  AND NOT EXISTS (SELECT 1 FROM event_agent_dispatches d WHERE d.event_id=e.event_id)
+                  AND NOT EXISTS (SELECT 1 FROM event_preflight_links l WHERE l.event_id=e.event_id)
+            """, (ids,))
+            current: dict[str, set[str]] = {}
+            for event_id, rule in rows:
+                skipped = current.setdefault(event_id, set())
+                if rule is not None:
+                    skipped.add(rule)
+            if current != candidates:
+                return False
+            connection.executemany(
+                "INSERT INTO event_rule_suppressions (event_id, rule_name) VALUES (?, ?)",
+                suppressions,
+            )
+            now = time.time()
+            connection.executemany("""
+                UPDATE event_inbox SET status='unmatched', error=NULL, queue_reason=NULL,
+                    unmatched_reason=?, updated_at=? WHERE event_id=?
+            """, ((reason, now, event_id) for event_id, reason in terminal.items()))
+        return True
 
     def suppress_event_rules(self, pairs: Iterable[tuple[str, str]]) -> None:
         """按事件和规则持久化部分去重，避免较新的事件完成后旧调用在下一轮复活。"""
@@ -1988,9 +2041,9 @@ class StateStore:
         return bool(self.claim_event_batch([event_id], max_attempts))
 
     def claim_event_batch(
-        self, event_ids: Sequence[str], max_attempts: int, *, expected_tip: str | None = None,
+        self, event_ids: Sequence[str], max_attempts: int, *, expected_tip: InboxTip | None = None,
     ) -> dict[str, set[str]] | None:
-        """在同一事务复查队尾并领取批次。None 表示已有新事件，须先重新去重。"""
+        """在同一事务复查队列版本并领取批次。None 表示须先重新去重。"""
 
         if not event_ids:
             return {}
