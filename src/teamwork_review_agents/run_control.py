@@ -41,6 +41,8 @@ class RunControl:
     waiting_children: int = 0
     waiting_ci: int = 0
     waiting_capacity: bool = False
+    # 只延迟新扫描导致的退出，管理员取消和原有超时仍有效。
+    executing_tool: bool = False
     stop: RunStop | None = None
     runtime_wait_deadline: float | None = None
     model_request_deadline: float | None = None

@@ -31,6 +31,7 @@ from .codex_settings import (
 from .environment import SecretRedactor
 from .mcp_bridge import ManagedMcpBroker, McpBridgeChannel
 from .models import AgentResult, InvocationContext
+from .scan_review import SUPERSEDED, review_replaced
 from .state import StateStore
 from .run_waits import CI_TIMEOUT_MESSAGE, RunWaits, mcp_wait_timeout
 from .model_tools import ModelToolExecutor
@@ -748,6 +749,10 @@ class CodexRunner:
         run_waits = RunWaits(wait_store)
         was_waiting = False
         stream_failure_event = asyncio.Event()
+        # 完整 CLI 以 JSONL 的工具边界为准，所有并行操作都结束后才允许自动让位。
+        active_items: set[str] = set()
+        turn_open = False
+        uncertain = False
 
         async def record_stream_failure(stream: str, error: Exception) -> None:
             """记录安全的流读取错误，并通知主循环尽快终止子进程。"""
@@ -776,7 +781,7 @@ class CodexRunner:
             """逐行解析并持久化 Codex JSONL。"""
 
             nonlocal final_message, thread_id, usage, stream_error, last_progress_at
-            nonlocal git_failure
+            nonlocal git_failure, turn_open, uncertain
             try:
                 while raw_line := await process.stdout.readline():
                     # 只有 stdout / JSONL 代表 Agent 有实际语义进展；重复诊断 stderr 不续期。
@@ -785,6 +790,8 @@ class CodexRunner:
                     try:
                         parsed = json.loads(text_line)
                     except json.JSONDecodeError:
+                        # 无法确认是否有写操作时等 CLI 自行退出。
+                        uncertain = True
                         redacted_text = active_redactor.text(text_line)
                         await emit("stdout", "text", redacted_text)
                         continue
@@ -793,6 +800,20 @@ class CodexRunner:
                     event = active_redactor.data(parsed)
                     events.append(event)
                     event_type = str(event.get("type") or "jsonl")
+                    # 日志落库会让出事件循环，必须先更新正在执行的工具集合。
+                    if event_type == "turn.started":
+                        turn_open = True
+                    elif event_type in {"turn.completed", "turn.failed"}:
+                        turn_open = False
+                    elif event_type in {"item.started", "item.updated", "item.completed"}:
+                        item = parsed.get("item")
+                        identity = item.get("id") if isinstance(item, dict) else None
+                        if not isinstance(identity, str) or not identity:
+                            uncertain = True
+                        elif event_type == "item.completed":
+                            active_items.discard(identity)
+                        else:
+                            active_items.add(identity)
                     await emit("stdout", event_type, event)
                     if event_type == "thread.started":
                         thread_id = str(event.get("thread_id") or "") or None
@@ -904,6 +925,9 @@ class CodexRunner:
             if was_waiting and not waiting:
                 last_progress_at = now
             was_waiting = waiting
+            if (stop_reason is None and review_replaced() and turn_open and not uncertain
+                    and not active_items and not waiting and not wait_task.done()):
+                stop_reason = "superseded"
             if stop_reason is None and ci_timed_out:
                 stop_reason = "ci_timeout"
             if stop_reason is None and parent_run_id is not None and now - started_at >= agent.timeout_seconds:
@@ -950,8 +974,8 @@ class CodexRunner:
             if error is not None:
                 await record_stream_failure("unknown", error)
 
-        if stop_reason == "cancelled":
-            error = "运行已由管理员取消"
+        if stop_reason in {"cancelled", "superseded"}:
+            error = SUPERSEDED.error if stop_reason == "superseded" else "运行已由管理员取消"
             await emit("system", "run.cancelled", error)
             return AgentResult(
                 run_id=run_id,
@@ -961,6 +985,8 @@ class CodexRunner:
                 status="cancelled",
                 events=events[-self.config.runtime.max_jsonl_events :],
                 error=error,
+                error_code=SUPERSEDED.error_code if stop_reason == "superseded" else None,
+                retryable=False,
             )
         if stop_reason in {"total_timeout", "ci_timeout"}:
             error = CI_TIMEOUT_MESSAGE if stop_reason == "ci_timeout" else f"子 Agent 总运行超过 {agent.timeout_seconds} 秒，待处理；不自动重跑"

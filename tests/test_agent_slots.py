@@ -60,6 +60,7 @@ async def test_overlap_and_resume_priority(scheduler):
     replies = {key: asyncio.Event() for key in ("a", "b")}
     order = []
     stages = []
+    first_resumed = asyncio.Event()
 
     async def record(kind, data):
         stages.append(data["stage"])
@@ -69,6 +70,7 @@ async def test_overlap_and_resume_priority(scheduler):
             async with model_turn("shared", None, record):
                 await replies[run.run_id].wait()
             order.append(run.run_id)
+            first_resumed.set()
 
     async with asyncio.TaskGroup() as group:
         group.create_task(review(start(store, "a")))
@@ -92,6 +94,8 @@ async def test_overlap_and_resume_priority(scheduler):
         finish(store, "c")
         assert admit(store, "d", 1) == (False, "resume_priority")
         await wait_for_count(store, "resuming", 1)
+        # 工作线程提交名额事务时，事件循环可能还没执行恢复回调。先等真正返回，再核对顺序。
+        await asyncio.wait_for(first_resumed.wait(), 4)
         assert order == ["b"] and store.scheduler_counts()["local_agents"] == 1
         finish(store, "b")
     assert order == ["b", "a"]

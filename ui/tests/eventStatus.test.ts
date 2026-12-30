@@ -112,3 +112,13 @@ test("手动批次去重显示未触发，不冒充扫描或关联运行", () =>
   assert.match(app, /不同次点击不合并，也不会记录为扫描/);
   assert.match(app, /同一扫描周期或一次批量手动触发中/);
 });
+
+test("运行中被替代与 CI 被替代各自说明原因，不覆盖门禁失败", () => {
+  const item = record({ status: "completed", trigger_count: 1, agent_cancelled_count: 1,
+    agent_deduplicated_count: 1, agent_completed_count: 0, post_ci_skipped_rules: ["review"] });
+  assert.equal(eventStatusPresentation(item).label, "审核已去重");
+  assert.equal(eventStatusPresentation({ ...item, agent_completed_count: 1 }).label, "部分审核已去重");
+  assert.equal(eventStatusPresentation({ ...item, preflight_status: "failure" }).label, "本地 CI 未通过");
+  assert.equal(eventStatusPresentation({ ...item, preflight_status: "superseded",
+    preflight_replacement_event_id: "event-2" }).label, "跨轮去重 · CI 已停止");
+});

@@ -56,6 +56,8 @@ class BackgroundRuntime:
         self._last_log_cleanup: tuple[int, float] | None = None
         # 不同配置快照共享仓库扫描进度，唤醒时仍只有一个调度循环。
         self._scan_barriers: dict[tuple[str, str], asyncio.Event] = {}
+        # 所有热加载实例共享首次扫描进度，防止更新恢复时旧审核抢在新快照之前启动。
+        self._startup_scans: set[str] = set()
         self._schedule_wake_event = asyncio.Event()
         self._scan_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
@@ -97,6 +99,7 @@ class BackgroundRuntime:
         return Orchestrator(
             self.manager.config, recover_interrupted=False, update_pending=lambda: self.draining,
             scan_barriers=self._scan_barriers, notify_events=self.dispatch_events_now,
+            startup_scans=self._startup_scans,
             activity=self.activity, current_orchestrator=lambda: self._orchestrator, capacity=self.capacity,
         )
 
@@ -145,6 +148,8 @@ class BackgroundRuntime:
     async def start(self) -> None:
         """启动扫描、Agent 调度与独立维护循环。"""
 
+        if self._scan_task is None and not self.paused:
+            self._startup_scans.update(repo.id for repo in self.manager.config.repositories if repo.enabled)
         self.curl_runtime.start()
         self.workspace_cleanup.start()
         if self._capacity_task is None or self._capacity_task.done():
@@ -370,6 +375,9 @@ class BackgroundRuntime:
         """暂停新扫描，不中断正在运行的 Agent。"""
 
         self.paused = True
+        if self._startup_scans:
+            self._startup_scans.clear()
+            self._dispatch_event.set()
         self._schedule_deadlines.clear()
         self._schedule_wake_event.set()
         self._persist_status()
@@ -543,6 +551,8 @@ class BackgroundRuntime:
             self.last_summary = None
             raise
         finally:
+            # 仓库被移除、扫描初始化异常等情况也要放开入口，不能把队列永久挂起。
+            self._startup_scans.clear()
             self.running_cycle = False
             self.last_finished_at = time.time()
             self._persist_status_safely()

@@ -961,6 +961,7 @@ async def run_ci_pipeline(
 async def settle_preflight_run(
     store: StateStore, result: PreflightResult, performance: dict[str, Any], *,
     config: AppConfig, repository: RepositoryConfig, started_at: float, stop: asyncio.Event,
+    release_key: bool = False,
 ) -> PreflightResult | None:
     """退出确认后限时重试状态事务。返回空值表示待补交，调用方不能发布终态。"""
 
@@ -970,6 +971,7 @@ async def settle_preflight_run(
         try:
             saved = await asyncio.to_thread(
                 store.finish_preflight_run, result, performance=performance, expected_started_at=started_at,
+                **({"release_key": True} if release_key else {}),
             )
             if saved is False:
                 # 其他恢复流程已接管该记录，不再写日志或发布此尝试的远端结果。
@@ -1774,6 +1776,7 @@ class PreflightExecutor:
 
     async def ensure_passed(
         self, event: ChangeEvent, *, event_ids: tuple[str, ...] | None = None,
+        replacement_check: Callable[[], ChangeEvent | None] | None = None,
     ) -> PreflightResult:
         """立即关联受门禁约束的事件，再复用结果或执行当前 Head 的 CI。"""
 
@@ -1785,20 +1788,27 @@ class PreflightExecutor:
         # 普通手动回放可以检查历史快照。强制重跑只针对当前源版本。
         rerun_of = event.preflight_rerun_of if event.origin == "manual" else None
         watch_head = repository.preflight.cancel_superseded and (event.origin == "scanner" or bool(rerun_of))
+        # 仅自动扫描可以替代运行中的检查。手动回放和强制重跑沿用原来的源版本保护。
+        if event.origin != "scanner":
+            replacement_check = None
+        watch_ci = watch_head or replacement_check is not None
         superseded = asyncio.Event()
         newer_head: str | None = None
+        replacement: ChangeEvent | None = None
 
         async def check_head() -> None:
             """使用扫描器已入库的代次，不向平台轮询。"""
 
-            nonlocal newer_head
-            if not watch_head:
+            nonlocal newer_head, replacement
+            if superseded.is_set():
                 return
-            head = await asyncio.to_thread(
-                self.store.newer_source_head, repository.id, event.number, event.source_generation,
-            )
-            if head:
-                newer_head = head
+            if watch_head:
+                newer_head = await asyncio.to_thread(
+                    self.store.newer_source_head, repository.id, event.number, event.source_generation,
+                )
+            if not newer_head and replacement_check:
+                replacement = await asyncio.to_thread(replacement_check)
+            if newer_head or replacement:
                 superseded.set()
 
         async def monitor_head() -> None:
@@ -1921,8 +1931,10 @@ class PreflightExecutor:
         output_tail = ""
         started = time.monotonic()
         performance: dict[str, Any] = {"queue_only_seconds": 0.0}
-        monitor = asyncio.create_task(monitor_head()) if watch_head else None
+        monitor = asyncio.create_task(monitor_head()) if watch_ci else None
         try:
+            if replacement:
+                raise WorkspaceCancelled("已有无法复用本次 CI 的更新事件")
             if newer_head:
                 raise WorkspaceSnapshotSuperseded(snapshot.head_sha, newer_head)
             await asyncio.to_thread(
@@ -2006,7 +2018,7 @@ class PreflightExecutor:
                 progress_callback=record_git_progress,
                 # 扫描可能落后于推送。强制重跑的首次检出及基础设施重试都要核对实时引用。
                 require_current_head=bool(rerun_of),
-                **({"cancel_check": superseded.is_set} if watch_head else {}),
+                **({"cancel_check": superseded.is_set} if watch_ci else {}),
             )
             git_credentials = GitCredentialContext(
                 resolve_provider_token(self.config, provider_config, repository),
@@ -2030,7 +2042,7 @@ class PreflightExecutor:
             cache_usage = RepositoryCacheUsage(
                 repository_cache_root(self.config, repository) if repository.preflight.cache_enabled else None,
                 timeout_seconds=self.config.runtime.lock_timeout_seconds,
-                cancel_check=superseded.is_set if watch_head else None,
+                cancel_check=superseded.is_set if watch_ci else None,
             )
             try:
                 await cache_usage.__aenter__()
@@ -2039,6 +2051,8 @@ class PreflightExecutor:
                     await self._verify_rerun_target(repository, event, git_credentials.token)
                 # 检出可能在监视器两次检查之间完成，发布等待状态前再核对一次。
                 await check_head()
+                if replacement:
+                    raise WorkspaceCancelled("已有无法复用本次 CI 的更新事件")
                 if newer_head:
                     raise WorkspaceSnapshotSuperseded(snapshot.head_sha, newer_head)
                 remote_status_target = await self._set_remote_status(
@@ -2178,7 +2192,9 @@ class PreflightExecutor:
             result = result.model_copy(update={"status": "error", "error": disk_write_error})
         if superseded.is_set() and result.status != "superseded":
             result = result.model_copy(update={
-                "status": "superseded", "error": "已有新提交，旧版 CI 已停止",
+                "status": "superseded",
+                "error": ("跨轮去重，更新事件无法复用本次 CI，已停止旧检查" if replacement
+                          else "已有新提交，旧版 CI 已停止"),
             })
         result = result.model_copy(update={"remote_status_target": remote_status_target})
         explicit_disk_error = bool(disk_write_error) or is_disk_full_error(result.error or "")
@@ -2200,9 +2216,12 @@ class PreflightExecutor:
                 and remote_status_started and remote_status_target is None
                 and reservation.attempts > self.config.runtime.event_retry_count):
             result = result.model_copy(update={"github_report_only": True})
+        # 记录具体替代事件，列表可以区分源提交过期和跨轮去重。
+        if replacement:
+            performance["replacement_event_id"] = replacement.id
         settled = await settle_preflight_run(
             self.store, result, performance, config=self.config, repository=repository,
-            started_at=reservation.started_at, stop=self.shutdown,
+            started_at=reservation.started_at, stop=self.shutdown, release_key=replacement is not None,
         )
         if settled is None:
             # 保持事件归属，补交事务会原子转入磁盘等待。旧源事件仍按已替代结束。
@@ -2247,11 +2266,12 @@ class PreflightExecutor:
             github = provider_config.kind == "github"
             if github and (not remote_status_target or not remote_status_target.github_status_id):
                 return result
-            if remote_status_started and newer_head and newer_head != snapshot.head_sha:
+            if remote_status_started and (replacement or (newer_head and newer_head != snapshot.head_sha)):
                 try:
                     await self._set_remote_status(
                         repository, snapshot.head_sha, state="cancelled",
-                        description="源分支已有新提交，旧版 CI 已取消" if github else "已有新提交，旧版 CI 已停止",
+                        description=("跨轮去重，旧版 CI 已停止" if replacement else
+                                     "源分支已有新提交，旧版 CI 已取消" if github else "已有新提交，旧版 CI 已停止"),
                         run_id=reservation.run_id, ref=snapshot.source_branch, source_project=snapshot.source_project,
                         number=event.number, target=remote_status_target, superseded=True,
                     )

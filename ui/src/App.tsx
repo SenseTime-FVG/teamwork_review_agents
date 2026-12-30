@@ -5535,7 +5535,7 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
             <div className="repository-preflight-cache-option">
               <Toggle label="新提交自动取消旧 CI" checked={preflight.cancel_superseded}
                 onChange={cancel_superseded => updatePreflight({ cancel_superseded })} />
-              <p>默认开启。只有源分支提交变化才会停止旧版自动 CI。目标分支更新、重复扫描和手动预热不受影响。</p>
+              <p>默认开启，源分支有新提交时停止旧版自动 CI。跨轮去重另行判断，仍可复用的检查会继续运行。</p>
             </div>
             <details className="ci-options">
               <summary>依赖准备与快照 <span>{preflight.prepare_steps.length} 个准备步骤 · 快照{preflight.snapshot_enabled ? "已启用" : "未启用"}</span></summary>
@@ -8050,7 +8050,7 @@ function RulesEditor(props: {
                     onChange={value => update(index, { [key]: dedupSetting(value) })} />
                 ))}
               </div>
-              <p>单轮只在同一扫描周期或一次批量手动触发中保留最新匹配事件。跨轮还会合并排队事件，CI 通过后若有更新的匹配事件，会跳过本轮审核。已启动的 Agent 继续运行，手动触发不会跨批次合并。</p>
+              <p>单轮只在同一扫描周期或一次批量手动触发中保留最新匹配事件。跨轮还会跳过旧排队任务，运行中的受管审核会在当前写操作结束后停止。若最新事件可复用正在执行的 CI，就等它完成后直接使用结果。手动触发按批次独立处理。</p>
               {(rule.deduplicate_source_branch_per_scan || rule.deduplicate_target_branch_per_scan) &&
                 <p>分支去重会合并同仓库不同 MR / PR 的事件。启用多个维度时，任一维度相同即可合并。</p>}
             </section>
@@ -8989,13 +8989,22 @@ function EventAgentProgress({ event }: { event: EventRecord }) {
       </span>
     );
   }
+  // 自动替代计入结束数，但不显示为运行异常。
+  const deduplicated = event.agent_deduplicated_count ?? 0;
   const failed = event.agent_failed_count
     + event.agent_timed_out_count
-    + event.agent_cancelled_count;
+    + event.agent_cancelled_count - deduplicated;
   if (failed > 0) {
     return (
       <span className="event-agent-progress failed">
         {scope} · 异常 {failed} · 已结束 {settled}/{total}
+      </span>
+    );
+  }
+  if (deduplicated > 0) {
+    return (
+      <span className="event-agent-progress unmatched">
+        {scope} · 已去重 {deduplicated} · 已结束 {settled}/{total}
       </span>
     );
   }
@@ -9196,6 +9205,7 @@ function eventStatusExplanation(event: EventDetailRecord): string {
       : "事件处理发生异常，详情见错误信息。";
   }
   if (event.status === "cancelled") return "事件关联的运行已被取消。";
+  if (event.agent_deduplicated_count) return "已发现更新的匹配事件，旧审核已停止。此前完成的操作和检查记录均已保留。";
   if (event.trigger_count > 0) return "事件已完成规则匹配，关联的 Agent 调度已经结束。";
   if (event.post_ci_skipped_rules?.length) return event.preflight_status === "success"
     ? "本地 CI 已通过。审核已跨轮去重，检查结果保留在本事件中。"
@@ -9775,7 +9785,7 @@ function EventDetailDrawer(props: {
                 {/* 跳过的规则没有实际运行，单独说明，不计入 Agent 数量。 */}
                 {!!detail.post_ci_skipped_rules?.length && (
                   <p className="event-detail-explanation">
-                    已有更新事件，跳过本轮任务。涉及规则 {detail.post_ci_skipped_rules.join("、")}
+                    更新事件已替代以下规则的旧审核　{detail.post_ci_skipped_rules.join("、")}
                   </p>
                 )}
                 {agentRows.length === 0 && !detail.post_ci_skipped_rules?.length && (

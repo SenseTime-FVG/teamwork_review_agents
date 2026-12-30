@@ -33,7 +33,7 @@ from .models import (
     ScheduledRunContext,
     stable_hash,
 )
-from .preflight import PreflightExecutor
+from .preflight import PreflightExecutor, preflight_idempotency_key
 from .providers import BaseProvider, ProviderError, create_provider
 from .repository_activity import RepositoryActivity
 from .rules import rule_matches
@@ -241,6 +241,7 @@ class Orchestrator:
         self, config: AppConfig, *, recover_interrupted: bool = True,
         update_pending: Callable[[], bool] | None = None,
         scan_barriers: dict[tuple[str, str], asyncio.Event] | None = None,
+        startup_scans: set[str] | None = None,
         notify_events: Callable[[], None] | None = None,
         activity: RepositoryActivity | None = None,
         current_orchestrator: Callable[[], Orchestrator] | None = None,
@@ -260,6 +261,7 @@ class Orchestrator:
         self.update_pending = update_pending or (lambda: False)
         # 配置热加载后，新扫描与旧调度器仍需识别同一批尚未写完的事件。
         self._scan_barriers = scan_barriers if scan_barriers is not None else {}
+        self._startup_scans = startup_scans if startup_scans is not None else set()
         self._notify_events = notify_events
         self.executor.update_pending = self.update_pending
         self.preflight = PreflightExecutor(config, self.store)
@@ -608,7 +610,10 @@ class Orchestrator:
                     finally:
                         # 数据库不可写时仍释放屏障，未确认的事件不会参与跨轮去重。
                         self._scan_barriers.pop(key).set()
-                        if local.new_events and self._notify_events:
+                        # 每个仓库完成自己的首轮即可恢复，慢仓库不会拖住已就绪的仓库。
+                        recovering = repository.id in self._startup_scans
+                        self._startup_scans.discard(repository.id)
+                        if (local.new_events or recovering) and self._notify_events:
                             self._notify_events()
             return local
 
@@ -685,6 +690,45 @@ class Orchestrator:
             # 只有规则授予跨轮去重权限时才会得到复查函数，手动重放不参与。
             queue_check=_post_ci_check(invocation.rule, event, self._scan_barriers),
         )
+
+    def _review_checks(self, invocations: list[RuleInvocation]) -> dict[tuple[str, str], ScanReplacement]:
+        """同一事件、规则的多个 Agent 共享一份跨轮匹配条件。"""
+
+        checks = {}
+        for invocation in invocations:
+            for event in invocation.events:
+                select = _post_ci_check(invocation.rule, event, self._scan_barriers)
+                if select is not None:
+                    checks[event.id, invocation.rule.name] = select
+        return checks
+
+    def _ci_replacement_check(
+        self, invocations: list[RuleInvocation],
+    ) -> Callable[[], ChangeEvent | None] | None:
+        """仅当所有门禁使用者都被替代且无法复用时，停止当前批次的自动 CI。"""
+
+        checks = self._review_checks(invocations)
+        if not checks or any((item.events[0].id, item.rule.name) not in checks for item in invocations):
+            return None
+        key = preflight_idempotency_key(self.config, invocations[0].events[0])
+
+        def replacement() -> ChangeEvent | None:
+            """目标分支变化也会触发审核，须比较真正的 CI 执行键，不能只看事件类型。"""
+
+            winners = self.store.scan_replacements(checks)
+            if len(winners) != len(checks):
+                return None
+            current = self._current_orchestrator().config
+            for winner in winners.values():
+                repo = current.repository_map().get(winner.repository_id)
+                if not repo or not repo.enabled:
+                    return None
+                if (repo.preflight.enabled and winner.current_snapshot.state == "opened"
+                        and preflight_idempotency_key(current, winner) == key):
+                    return None
+            return next(iter(winners.values()))
+
+        return replacement
 
     async def _diagnose_preflight(self, event: ChangeEvent, result: Any, summary: CycleSummary) -> None:
         """诊断错误单独记录，不使已失败的 CI 重新执行或放行审核。"""
@@ -1016,6 +1060,14 @@ class Orchestrator:
                     for invocation in invocations
                     for event in invocation.events
                 }
+                # 后台更新会交还已有调度关系的任务。先处理过期排队项，避免重新检查旧版门禁。
+                checks = self._review_checks(invocations)
+                if checks:
+                    skipped = await asyncio.to_thread(self.store.supersede_deferred_reviews, checks)
+                    matched_event_ids.update(event_id for event_id, _ in skipped)
+                    invocations = [
+                        item for item in invocations if (item.events[0].id, item.rule.name) not in skipped
+                    ]
                 for event in claimed_events:
                     if event.id in planned_matched_event_ids:
                         continue
@@ -1095,8 +1147,10 @@ class Orchestrator:
                 ):
                     summary.preflight_runs += 1
                     try:
+                        replacement = self._ci_replacement_check(preflight_invocations)
                         preflight_result = await self.preflight.ensure_passed(
                             representative, event_ids=preflight_matched_event_ids,
+                            **({"replacement_check": replacement} if replacement else {}),
                         )
                     except Exception as exc:
                         summary.preflight_errors += 1
@@ -1161,11 +1215,7 @@ class Orchestrator:
                     # 只有实际通过或复用成功门禁后才复查。未配置 CI 的规则仍直接调度。
                     checks = {}
                     if preflight_result is not None and preflight_result.status == "success":
-                        for invocation in ready_preflight_invocations:
-                            for event in invocation.events:
-                                check = _post_ci_check(invocation.rule, event, self._scan_barriers)
-                                if check is not None:
-                                    checks[event.id, invocation.rule.name] = check
+                        checks = self._review_checks(ready_preflight_invocations)
                     try:
                         skipped = await asyncio.to_thread(
                             self.store.record_event_dispatches,
@@ -1380,13 +1430,15 @@ class Orchestrator:
     async def process_events(self, summary: CycleSummary) -> None:
         """并发处理不同 PR / MR，并在活动期间持续补充新事件。"""
 
-        deduplicate = any(
-            rule.enabled and (
+        def deduplicates(config: AppConfig) -> bool:
+            """热加载时同步刷新扫描去重开关。"""
+
+            return any(rule.enabled and (
                 rule.deduplicate_per_scan or rule.deduplicate_source_branch_per_scan
                 or rule.deduplicate_target_branch_per_scan
-            )
-            for rule in self.config.rules
-        )
+            ) for rule in config.rules)
+
+        deduplicate = deduplicates(self.config)
         planned_tip: InboxTip | None = None
         active: dict[tuple[str, int], asyncio.Task[str | None]] = {}
         max_attempts = self.config.runtime.event_retry_count + 1
@@ -1406,13 +1458,16 @@ class Orchestrator:
         worker = self
         planned_blocked: set[str] = set()
         while not self._shutdown_requested:
-            # 仅迁移成功时换用新实例，不改变其他热加载场景的批次语义。
-            if worker._generation != self.activity.generation:
+            # 已经领取的批次保留原配置，新事件必须用与 CI 复用判断相同的最新配置。
+            current = self._current_orchestrator()
+            if worker.config is not current.config or worker._generation != self.activity.generation:
                 # 只清理换过身份的仓库的退避时间，其他仓库不能提前重试。
                 for resource in tuple(retry_after):
                     if self.activity.changed_since(resource[0], worker._generation):
                         retry_after.pop(resource, None)
-                worker = self._current_orchestrator()
+                worker = current
+                max_attempts = worker.config.runtime.event_retry_count + 1
+                deduplicate = deduplicates(worker.config)
                 planned_tip = None
             # 等待在途批次正常结束，不能调用会取消整棵任务树的 request_shutdown。
             if self.update_pending():
@@ -1435,7 +1490,7 @@ class Orchestrator:
                 resources = await asyncio.to_thread(
                     self.store.pending_event_resources,
                     max_attempts,
-                    scanning=tuple(scanning), excluded_repositories=tuple(self.activity.blocked),
+                    scanning=tuple(scanning), excluded_repositories=tuple(self.activity.blocked | self._startup_scans),
                 )
             resource_set = set(resources)
             for resource in tuple(retry_after):

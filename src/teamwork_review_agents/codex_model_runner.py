@@ -13,7 +13,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
-from .agent_reads import ordered_tools, repository_reader
+from .agent_reads import PARALLEL_READS, ordered_tools, repository_reader
 from .agent_home import TemporaryAgentHome, cleanup_stale_agent_homes_once
 from .codex_executable import CodexRuntimeError
 from .codex_model_client import (
@@ -57,6 +57,7 @@ from .review_progress import ReviewProgress, review_progress_tool
 from .sub_agent_tools import configured_sub_agent_names
 from .reasoning_effort import next_reasoning_effort
 from .agent_slots import model_turn
+from .scan_review import SUPERSEDED, check_latest, should_stop_review
 from .run_control import RunControl, RunStop, active_run_control, cancellation_stop
 from .tool_results import ToolResultError, ToolResultStore
 from .sandbox_git import SandboxGitError, current_sandbox_git
@@ -495,6 +496,8 @@ class CodexModelRunner:
                             control.stop = await requested_cancellation()
                     except Exception:
                         pass
+                if control.effective_stop() is None and should_stop_review(control):
+                    control.stop = SUPERSEDED
                 if control.stop is None and (parent_run_id is not None or (context is not None and context.preflight_run_id is not None)) and now - started_at >= agent.timeout_seconds:
                     control.stop = RunStop(
                         "timed_out", "agent_total_timeout", "Agent 超过总运行时限", "run.timed_out",
@@ -1126,6 +1129,7 @@ class CodexModelRunner:
                 request_attempt += 1
                 # 完整流结束后才交还请求名额，恢复本地执行后才可解析工具和操作工作区。
                 async with model_turn(provider_id, provider.max_concurrency, diagnostic):
+                    await check_latest(control)
                     return await run_model_request(
                         lambda receive: client.create_response(payload, event_callback=receive),
                         callback=callback, emit=diagnostic, idle_seconds=idle_seconds,
@@ -1353,6 +1357,7 @@ class CodexModelRunner:
                     request_phase = "inference"
                     check_stop()
                     response = await request_model(payload, receive_event)
+                    await check_latest(control)
                     check_stop()
                 except asyncio.CancelledError:
                     raise
@@ -1604,6 +1609,9 @@ class CodexModelRunner:
                 """每个并发任务拥有独立调用上下文，结束日志按实际完成时刻记录。"""
 
                 check_stop()
+                # 避免在上个工具结束后又为已失效的调用记录启动日志。
+                if control and should_stop_review(control):
+                    await check_latest(control)
                 name = str(call.get("name") or "")
                 call_id = str(call.get("call_id") or call.get("id") or "")
                 arguments = parsed[call_id]
@@ -1632,6 +1640,12 @@ class CodexModelRunner:
                         events.append(redactor.data(linked_event))
                     await emit("stdout", "item.updated", {"item": linked_item})
 
+                # 只读调用可并行取消。发布、Shell 等串行工具一旦进入，就让它完成本次操作。
+                await check_latest(control)
+                check_stop()
+                protected = name not in PARALLEL_READS and name not in {"wait_for_ci", "invoke_agent"}
+                if control and protected:
+                    control.executing_tool = True
                 try:
                     if review is not None and name == "review_progress":
                         # 进度工具是串行屏障，前序结果此时已经按顺序加入本轮历史。
@@ -1689,7 +1703,11 @@ class CodexModelRunner:
                         call_id=call_id,
                         error=error,
                     )
+                finally:
+                    if control and protected:
+                        control.executing_tool = False
                 await record_tool_completion(completed_item)
+                await check_latest(control)
                 return call_id, output_text
 
             async for call_index, call_id, output_text in ordered_tools(calls, execute_one):

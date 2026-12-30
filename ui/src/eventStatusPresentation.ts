@@ -73,7 +73,12 @@ export function eventStatusPresentation(event: EventRecord): {
     visualStatus = "failed";
   } else if (event.status === "completed" && event.preflight_status === "superseded") {
     // 手动重跑也可能因请求已关闭而跳过，具体原因保留在详情中。
-    label = event.origin === "manual" ? "本地 CI 已跳过" : "Head 已更新，已跳过";
+    label = event.preflight_replacement_event_id ? "跨轮去重 · CI 已停止"
+      : event.origin === "manual" ? "本地 CI 已跳过" : "Head 已更新，已跳过";
+    visualStatus = "unmatched";
+  } else if (event.status === "completed" && event.agent_deduplicated_count) {
+    // 保留同一事件中其他规则实际完成的记录。
+    label = event.agent_completed_count ? "部分审核已去重" : "审核已去重";
     visualStatus = "unmatched";
   } else if (event.status === "completed"
              && !event.trigger_count && event.post_ci_skipped_rules?.length) {

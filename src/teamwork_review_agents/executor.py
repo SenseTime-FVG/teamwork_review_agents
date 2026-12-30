@@ -15,6 +15,7 @@ from .agent_capacity import AgentCapacity
 from .agent_home import TemporaryAgentHome
 from .agent_resources import AgentResources
 from .agent_slots import scheduled_agent
+from .scan_review import SUPERSEDED, review_replaced, watch_review
 from .agent_workspace import (
     AgentWorkspacePreparationResult,
     agent_repository_cache_environment,
@@ -396,6 +397,9 @@ class AgentExecutor:
         loop = asyncio.get_running_loop()
         next_recheck = 0.0
         while not self._cancel_requested(run_id):
+            # 父任务在等待本次子调用时不会直接打断它。子任务尚未取得名额时可以立即退出。
+            if depth and review_replaced():
+                raise WorkspaceCancelled(SUPERSEDED.error)
             if defer_on_update and self.update_pending():
                 raise RunDeferredForUpdate
             # 长时间排队每两秒最多复查一次。最终转入准备阶段时仍原子复查。
@@ -818,7 +822,7 @@ class AgentExecutor:
 
             if defer_on_update and self.update_pending():
                 raise RunDeferredForUpdate
-            return self._cancel_requested(reservation.run_id)
+            return self._cancel_requested(reservation.run_id) or review_replaced()
 
         lease = ResourceLease(
             self.store,
@@ -867,6 +871,13 @@ class AgentExecutor:
         target_head_sha: str | None = None
         result: AgentResult
         interruption: asyncio.CancelledError | None = None
+        watch = None
+
+        def stop_preparation() -> bool:
+            """准备阶段可协作中止，管理员和服务停止仍按原来源结算。"""
+
+            return bool(watch and watch.replaced()) or self._cancel_requested(reservation.run_id)
+
         executable_token = active_codex_executable.set(None)
         try:
             queued_at = time.monotonic()
@@ -876,7 +887,9 @@ class AgentExecutor:
                 reservation.run_id, ttl_seconds=self.config.runtime.lock_ttl_seconds,
                 timeout_seconds=self.config.runtime.lock_timeout_seconds, cancel_check=check_queue,
             )
-            async with self._admit(
+            async with watch_review(
+                self.store, reservation, event.id if event else None, rule_name, queue_check,
+            ) as watch, self._admit(
                 reservation.run_id, agent_name, depth, defer_on_update, lease, git_admin_lease,
                 queue_check,
             ), scheduled_agent(self.store, self.capacity, reservation), AgentResources(
@@ -1000,9 +1013,7 @@ class AgentExecutor:
                                 event_loop,
                             )
 
-                        git_cancel_check = lambda: self._cancel_requested(
-                            reservation.run_id
-                        )
+                        git_cancel_check = stop_preparation
                         acceleration = self._git_acceleration.setdefault(
                             configured_repository.id, GitAcceleration(
                                 repository_cache_root(self.config, configured_repository)
@@ -1243,9 +1254,7 @@ class AgentExecutor:
                         process_environment=process_environment,
                         redactor=redactor,
                         log_callback=persist_log,
-                        cancel_check=lambda: self._cancel_requested(
-                            reservation.run_id
-                        ),
+                        cancel_check=stop_preparation,
                         inherited_workspace=task is not None and inherit_workspace,
                     )
                     if brief_task and preparation.outcome.status == "success":
@@ -1310,6 +1319,9 @@ class AgentExecutor:
                         "snapshot_fingerprint": preparation.snapshot_fingerprint,
                     },
                 )
+                # Git、依赖或快照刚完成时，最后核对一次新批次，避免为过期版本启动模型。
+                if watch and await watch.refresh():
+                    raise WorkspaceCancelled(SUPERSEDED.error)
                 started = await asyncio.to_thread(
                     self.store.mark_agent_run_running,
                     reservation.run_id,
@@ -1372,6 +1384,8 @@ class AgentExecutor:
                     )
                     if run_execution_callback is not None:
                         await run_execution_callback(reservation)
+                    if watch and await watch.refresh():
+                        raise WorkspaceCancelled(SUPERSEDED.error)
                     result = await runner.run(
                         run_id=reservation.run_id,
                         root_run_id=reservation.root_run_id,
@@ -1530,9 +1544,20 @@ class AgentExecutor:
         if result.status == "timed_out" and workspace_prepared:
             result.retryable = False
 
+        # 运行期间已完成的写操作不改写为取消。未完成的旧审核保留运行记录，不计失败和重试。
+        replacement_id = None
+        if (watch and watch.replaced() and not interruption and not await cancellation_source()
+                and (not workspace_prepared or result.status == "cancelled"
+                     or result.error_code == SUPERSEDED.error_code)):
+            replacement_id = watch.replacement_id
+            result.status = "cancelled"
+            result.error = SUPERSEDED.error
+            result.error_code = SUPERSEDED.error_code
+            result.retryable = False
         if result.status == "cancelled":
             source = await cancellation_source()
             if source is not None:
+                replacement_id = None
                 stop = cancellation_stop(source)
                 result.error = stop.error
                 result.error_code = stop.error_code
@@ -1570,10 +1595,15 @@ class AgentExecutor:
                 "usage": result.usage,
             },
         )
-        await asyncio.to_thread(self.store.finish_agent_run, result)
+        if replacement_id and not reservation.parent_run_id:
+            await asyncio.to_thread(self.store.finish_agent_run, result, replacement_id=replacement_id)
+        else:
+            await asyncio.to_thread(self.store.finish_agent_run, result)
         await cleanup_terminal_run_workspaces(self.config, self.store, reservation.root_run_id)
         if interruption is not None:
             raise interruption
+        if replacement_id and not reservation.parent_run_id:
+            return None
         if result.status != "completed":
             raise AgentExecutionError(
                 result.error or f"Agent {agent_name} 执行失败",

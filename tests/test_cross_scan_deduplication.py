@@ -536,7 +536,7 @@ async def test_recheck_only_considers_winners_of_complete_scans(
         if batch != "writing":
             barriers.pop(key).set()
 
-    async def gate(item, *, event_ids):
+    async def gate(item, *, event_ids, replacement_check=None):
         """写入真实的成功记录，让编排器走 CI 后的登记事务。"""
 
         store.begin_preflight_run(
@@ -590,7 +590,7 @@ async def test_ci_recheck_per_rule_and_failure(configured_app_factory, snapshot_
     store.enqueue_events([event(snapshot_factory, 0)])
     calls = []
 
-    async def gate(current, *, event_ids):
+    async def gate(current, *, event_ids, replacement_check=None):
         """在门禁返回前插入新扫描，验证不依赖调度轮询频率。"""
 
         store.begin_preflight_run(
@@ -636,7 +636,7 @@ async def test_post_ci_recheck_preserves_retry_before_first_dispatch(configured_
     store.enqueue_events([current])
     calls = []
 
-    async def gate(item, *, event_ids):
+    async def gate(item, *, event_ids, replacement_check=None):
         """第二次检查期间同一 PR 的目标分支更新。"""
 
         calls.append(item.id)
@@ -746,7 +746,7 @@ def test_queue_priority_boundaries(configured_app_factory, snapshot_factory, cas
 
 @pytest.mark.parametrize("case", ["newer", "same-batch", "manual", "other-pr", "already-started", "cancelled", "group"])
 def test_recheck_at_workspace_admission(configured_app_factory, snapshot_factory, case):
-    """排队后按原规则再核对，管理员取消、其他同规则调用和已经启动的运行优先。"""
+    """排队后按原规则再核对，同规则任务分别让位，管理员取消和已开始的运行由各自路径结算。"""
 
     store = Orchestrator(configured_app_factory(), recover_interrupted=False).store
     current = event(snapshot_factory, 1)
@@ -765,9 +765,9 @@ def test_recheck_at_workspace_admission(configured_app_factory, snapshot_factory
     store.enqueue_events([newer])
     result = store.mark_agent_run_preparing(current.id, queue_check=check)
     row = store.get_event_detail(current.id)
-    if case == "newer":
+    if case in {"newer", "group"}:
         assert result is None and row["post_ci_skipped_rules"] == ["review"]
-        assert row["trigger_count"] == 0 and store.get_run(current.id)["error_code"] == "cross_scan_deduplicated"
+        assert row["trigger_count"] == int(case == "group") and store.get_run(current.id)["error_code"] == "cross_scan_deduplicated"
     else:
         assert result is (case not in {"cancelled", "already-started"})
         assert row["post_ci_skipped_rules"] == []

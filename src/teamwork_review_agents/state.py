@@ -2085,49 +2085,111 @@ class StateStore:
             )
         return claimed
 
+    def scan_replacements(
+        self, checks: dict[tuple[str, str], ScanReplacement],
+    ) -> dict[tuple[str, str], ChangeEvent]:
+        """按同一快照复查活跃规则。只处理首轮自动任务，必须有已确认的更新批次。"""
+
+        if not checks:
+            return {}
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            return self._scan_replacements(connection, checks)
+
+    def _scan_replacements(
+        self, connection: sqlite3.Connection, checks: dict[tuple[str, str], ScanReplacement],
+    ) -> dict[tuple[str, str], ChangeEvent]:
+        """读取和登记复用同一套选胜条件，写事务内不另开连接。"""
+
+        ids = list(dict.fromkeys(key[0] for key in checks))
+        sources = connection.execute(
+            """SELECT rowid, event_id, repository_id, number FROM event_inbox
+               WHERE event_id IN (SELECT value FROM json_each(?))
+                 AND attempts=1 AND status IN ('processing','triggered')
+                 AND COALESCE(json_extract(payload,'$.origin'),'scanner')='scanner'""",
+            (json.dumps(ids),),
+        ).fetchall()
+        if not sources:
+            return {}
+        # 一份检查只服务同一仓库的一批事件。大多数轮询没有新扫描，跳过事件正文读取。
+        repo = sources[0]["repository_id"]
+        first = min(row["rowid"] for row in sources)
+        if not connection.execute(
+            """SELECT 1 FROM event_inbox NOT INDEXED WHERE rowid>? AND repository_id=?
+               AND scan_status='completed' LIMIT 1""", (first, repo),
+        ).fetchone():
+            return {}
+        rows = self._pending_scan_rows(connection, repository_id=repo)
+        # 分支规则可以跨 PR。另一 PR 可能在本任务的两次检查之间已被领取甚至完成。
+        taken = connection.execute(
+            """SELECT e.rowid AS position, event_id, payload,
+                  (SELECT json_group_array(rule_name) FROM event_rule_suppressions s
+                   WHERE s.event_id = e.event_id) AS suppressed
+               FROM event_inbox e NOT INDEXED WHERE repository_id=? AND e.rowid>? AND number<>?
+                 AND scan_status='completed' AND attempts>0
+                 AND status IN ('processing','triggered','completed','failed','waiting_for_space')
+                 AND COALESCE(json_extract(payload,'$.origin'),'scanner')='scanner'""",
+            (repo, first, sources[0]["number"]),
+        ).fetchall()
+        rows.extend(taken)
+        if not rows:
+            return {}
+        rows.sort(key=lambda row: row["position"])
+        events, suppressed = self._scan_candidates(rows)
+        positions = {row["event_id"]: row["position"] for row in rows}
+        previous = {row["event_id"]: row["rowid"] for row in sources}
+        replacements = {}
+        for key, select in checks.items():
+            if key[0] in previous:
+                winner = select(events, suppressed)
+                if winner and positions[winner.id] > previous[key[0]]:
+                    replacements[key] = winner
+        return replacements
+
     def _recheck_after_ci(
         self,
         connection: sqlite3.Connection,
         checks: dict[tuple[str, str], ScanReplacement],
-        *, queued_key: str | None = None,
+        *, queued: bool = False,
     ) -> set[tuple[str, str]]:
-        """在登记调度的写事务内按规则复查，已登记的运行及其重试不受影响。"""
+        """已登记的调用只在各自的排队或运行边界退出，不在重新登记时改写。"""
 
-        skipped: set[tuple[str, str]] = set()
-        for event_id in dict.fromkeys(key[0] for key in checks):
-            # 首次领取会把 attempts 从 0 加到 1。登记 Agent 前失败的重试也必须保留原规则。
-            current = connection.execute(
-                "SELECT rowid AS position, repository_id FROM event_inbox WHERE event_id=? AND attempts=1", (event_id,),
-            ).fetchone()
-            if not current:
-                continue
+        if not queued:
             dispatched = {
-                row["rule_name"] for row in connection.execute(
-                    """SELECT rule_name FROM event_agent_dispatches WHERE event_id = ?
-                       AND idempotency_key IS NOT ?""", (event_id, queued_key),
+                (row["event_id"], row["rule_name"]) for row in connection.execute(
+                    """SELECT event_id,rule_name FROM event_agent_dispatches
+                       WHERE event_id IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(list({key[0] for key in checks})),),
                 )
             }
-            remaining = {
-                name: select for (source, name), select in checks.items()
-                if source == event_id and name not in dispatched
-            }
-            if not remaining:
-                continue
-            rows = self._pending_scan_rows(connection, repository_id=current["repository_id"])
-            newer = {row["event_id"] for row in rows if row["position"] > current["position"]}
-            if not newer:
-                continue
-            events, suppressed = self._scan_candidates(rows)
-            for name, select in remaining.items():
-                candidate = select(events, suppressed)
-                if not candidate or candidate.id not in newer:
-                    continue
-                connection.execute(
-                    """INSERT INTO event_rule_suppressions (event_id, rule_name, post_ci_replacement)
-                       VALUES (?, ?, ?)""",
-                    (event_id, name, candidate.id),
-                )
-                skipped.add((event_id, name))
+            checks = {key: select for key, select in checks.items() if key not in dispatched}
+        winners = self._scan_replacements(connection, checks) if checks else {}
+        # 同规则的多个 Agent 可能先后退出，保留第一次替代的对象。
+        connection.executemany(
+            """INSERT OR IGNORE INTO event_rule_suppressions(event_id,rule_name,post_ci_replacement)
+               VALUES (?, ?, ?)""",
+            [(event, name, winner.id) for (event, name), winner in winners.items()],
+        )
+        return set(winners)
+
+    def supersede_deferred_reviews(
+        self, checks: dict[tuple[str, str], ScanReplacement],
+    ) -> set[tuple[str, str]]:
+        """交接后先结清过时的排队记录，防止旧 CI 已失效时再也走不到 Agent 准入。"""
+
+        skipped = set()
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            deferred = connection.execute(
+                """SELECT run_id, event_id, rule_name FROM agent_runs
+                   WHERE status='queued' AND queue_reason='backend_update' AND parent_run_id IS NULL
+                     AND event_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(list({key[0] for key in checks})),),
+            ).fetchall()
+            for row in deferred:
+                key = (row["event_id"], row["rule_name"])
+                if key in checks and self._supersede_queued_agent(connection, row["run_id"], checks[key]):
+                    skipped.add(key)
         return skipped
 
     def record_event_dispatches(
@@ -3353,7 +3415,7 @@ class StateStore:
 
     def finish_preflight_run(
         self, result: PreflightResult, *, performance: dict[str, Any] | None = None,
-        expected_started_at: float | None = None,
+        expected_started_at: float | None = None, release_key: bool = False,
     ) -> bool:
         """原子结算运行和全部未结束的步骤，拒绝补偿事务覆盖后续尝试。"""
 
@@ -3389,14 +3451,15 @@ class StateStore:
             if not updated.rowcount:
                 return False
             if result.status == "superseded":
-                # 强制重跑若在检出阶段失效，只保留审计记录。同一 SHA 重新打开时应能正常领取。
+                # 跨轮替代可能仅由配置或其他 PR 引起，不能让被中断的运行占住可复用键。
+                # 强制重跑若在检出阶段失效，同一 SHA 重新打开时也应能正常领取。
                 connection.execute(
                     """UPDATE preflight_runs SET idempotency_key=idempotency_key || ':replaced:' || run_id
-                       WHERE run_id=? AND instr(idempotency_key, ':replaced:')=0 AND EXISTS (
+                       WHERE run_id=? AND instr(idempotency_key, ':replaced:')=0 AND (? OR EXISTS (
                            SELECT 1 FROM event_inbox WHERE event_id=preflight_runs.event_id
                            AND json_extract(payload, '$.origin')='manual'
                            AND json_extract(payload, '$.preflight_rerun_of') IS NOT NULL
-                       )""", (result.run_id,),
+                       ))""", (result.run_id, release_key),
                 )
             if result.status == "waiting_for_space" and result.disk_wait:
                 self._park_preflight_for_disk(connection, result.run_id, result.disk_wait)
@@ -4275,14 +4338,15 @@ class StateStore:
                JOIN event_agent_dispatches d ON d.event_id = e.event_id AND d.idempotency_key = a.idempotency_key
                WHERE a.run_id = ? AND a.status = 'queued' AND a.cancel_requested = 0
                  AND a.parent_run_id IS NULL AND a.attempts = 1 AND a.trigger_context IS NULL
-                 AND a.workspace_path IS NULL AND e.attempts = 1 AND e.status = 'triggered'
+                 AND a.workspace_path IS NULL AND e.attempts = 1
+                 AND (e.status='triggered' OR (e.status='processing' AND a.queue_reason='backend_update'))
                  AND COALESCE(json_extract(e.payload, '$.origin'), 'scanner') = 'scanner'""", (run_id,),
         ).fetchone()
         if not run:
             return False
-        # 只忽略本条未启动的登记，若同一规则还登记了其他 Agent，保持整组原有语义。
+        # 同规则的兄弟任务分别结算，仅移除本条尚未启动的登记。
         if not self._recheck_after_ci(
-            connection, {(run["event_id"], run["rule_name"]): check}, queued_key=run["idempotency_key"],
+            connection, {(run["event_id"], run["rule_name"]): check}, queued=True,
         ):
             return False
         now = time.time()
@@ -4697,10 +4761,25 @@ class StateStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def finish_agent_run(self, result: AgentResult) -> None:
-        """保存 Codex CLI 最终结果与截断后的 JSONL 事件。"""
+    def finish_agent_run(self, result: AgentResult, *, replacement_id: str | None = None) -> None:
+        """保存运行结论。已启动的任务即使被替代，也保留调度关联和完整运行历史。"""
 
         with self.connect() as connection:
+            if replacement_id:
+                # 抑制记录与运行终态同时生效，避免重启时只写入其中一半。
+                connection.execute(
+                    """INSERT OR IGNORE INTO event_rule_suppressions(event_id,rule_name,post_ci_replacement)
+                       SELECT event_id,rule_name,? FROM agent_runs WHERE run_id=? AND parent_run_id IS NULL
+                         AND cancel_requested=0 AND status IN ('queued','preparing','running')""",
+                    (replacement_id, result.run_id),
+                )
+                # 取得并发名额后仍可能在等缓存锁，此时尚未开始准备，按排队跳过结算。
+                connection.execute(
+                    """DELETE FROM event_agent_dispatches WHERE idempotency_key IN (
+                           SELECT idempotency_key FROM agent_runs WHERE run_id=? AND status='queued'
+                             AND parent_run_id IS NULL AND cancel_requested=0
+                       )""", (result.run_id,),
+                )
             connection.execute(
                 """
                 UPDATE agent_runs
@@ -5349,6 +5428,9 @@ class StateStore:
                        json_extract(event_inbox.payload, '$.source_event_occurred_at')
                            AS source_event_occurred_at,
                        preflight.status AS preflight_status,
+                       CASE WHEN preflight.status='superseded' AND json_valid(preflight.performance)
+                            THEN json_extract(preflight.performance, '$.replacement_event_id')
+                       END AS preflight_replacement_event_id,
                        (SELECT payload FROM preflight_disk_waits WHERE run_id = preflight.run_id) AS disk_wait,
                        preflight.run_id AS preflight_run_id,
                        preflight.exit_code AS preflight_exit_code,
@@ -5372,7 +5454,9 @@ class StateStore:
                        COALESCE(dispatch_stats.agent_timed_out_count, 0)
                            AS agent_timed_out_count,
                        COALESCE(dispatch_stats.agent_cancelled_count, 0)
-                           AS agent_cancelled_count
+                           AS agent_cancelled_count,
+                       COALESCE(dispatch_stats.agent_deduplicated_count, 0)
+                           AS agent_deduplicated_count
                 FROM event_page
                 JOIN event_inbox ON event_inbox.event_id = event_page.event_id
                 LEFT JOIN (
@@ -5403,7 +5487,9 @@ class StateStore:
                            SUM(CASE WHEN family.status = 'timed_out' THEN 1 ELSE 0 END)
                                AS agent_timed_out_count,
                            SUM(CASE WHEN family.status = 'cancelled' THEN 1 ELSE 0 END)
-                               AS agent_cancelled_count
+                               AS agent_cancelled_count,
+                           SUM(CASE WHEN family.status = 'cancelled' AND family.error_code = 'cross_scan_deduplicated'
+                                    THEN 1 ELSE 0 END) AS agent_deduplicated_count
                     FROM event_agent_dispatches AS dispatch
                     LEFT JOIN agent_runs AS root_run
                         ON root_run.idempotency_key = dispatch.idempotency_key

@@ -798,6 +798,9 @@ export type EventRecord = {
   agent_failed_count: number;
   agent_timed_out_count: number;
   agent_cancelled_count: number;
+  // 自动去重属于已结束的运行，单独显示以免被计为异常。
+  agent_deduplicated_count?: number;
+  preflight_replacement_event_id?: string | null;
   occurred_at: string;
   origin: "scanner" | "manual";
   source_activity_id?: string | null;
