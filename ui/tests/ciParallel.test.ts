@@ -44,8 +44,10 @@ test("编辑器提示第一组可并行步骤，包括有共同前置步骤的�
 test("可信预热默认关闭，支持混合配置精确分支与单层通配符", () => {
   const ci = preflightDefaults({ enabled: true, steps });
   assert.deepEqual(ci.trusted_warmup_branches, []);
+  assert.equal(ci.warmup_latest_version_only, false);
   const rules = ["release/v1", "release/*", "feat/agent-1.0.*", "feat/agent-*"];
-  const draft = preflightDefaults({ ...ci, trusted_warmup_branches: [...rules] });
+  const draft = preflightDefaults({ ...ci, trusted_warmup_branches: [...rules], warmup_latest_version_only: true });
+  assert.equal(preflightDefaults(draft).warmup_latest_version_only, true);
   assert.deepEqual(draft.trusted_warmup_branches, rules);
   assert.match(preflightError({ ...draft, trusted_warmup_branches: [...rules, "release/*"] }) ?? "", /重复/);
   assert.equal(preflightError(draft), undefined);

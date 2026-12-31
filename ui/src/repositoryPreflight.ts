@@ -39,6 +39,7 @@ export function preflightDefaults(value?: RepositoryPreflight): Required<Reposit
     snapshot_paths: value?.snapshot_paths ?? [],
     snapshot_inputs: value?.snapshot_inputs ?? [],
     trusted_warmup_branches: value?.trusted_warmup_branches ?? [],
+    warmup_latest_version_only: value?.warmup_latest_version_only ?? false,
     runtime_cache_paths: value?.runtime_cache_paths ?? [],
     runtime_cache_inputs: value?.runtime_cache_inputs ?? [],
     cancel_superseded: value?.cancel_superseded ?? true,

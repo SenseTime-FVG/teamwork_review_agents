@@ -899,6 +899,9 @@ async def run_ci_pipeline(
                 performance["script_stages"] = [stage for stage in stages if "seconds" in stage]
             performance["prepare_seconds" if preparing else "check_seconds"] = clock.elapsed() - start
 
+    # 仅伴随成功的独立预热结算持久化，避免将准备成功或写盘失败当成切换依据。
+    artifacts: dict[str, dict[str, str]] = {}
+
     async def restore(*, runtime: bool) -> tuple[CISnapshot | None, bool]:
         """依赖和工具在各自阶段恢复，归档损坏时保留计划供成功后重建。"""
 
@@ -912,6 +915,8 @@ async def run_ci_pipeline(
                 runtime=runtime, target_branch=target_branch,
             )
             restored = await asyncio.to_thread(plan.restore, environment, interrupted)
+            if restored and plan.artifact:
+                artifacts[plan.kind] = plan.artifact
             performance[key] = "hit" if restored else "miss"
             performance[f"{key}_reason"] = plan.reason
             return plan, restored
@@ -935,6 +940,8 @@ async def run_ci_pipeline(
         start = time.monotonic()
         try:
             await asyncio.to_thread(plan.save, environment, interrupted)
+            if plan.artifact:
+                artifacts[plan.kind] = plan.artifact
             await on_output(f"\n[{label}] 已保存。\n")
         except WorkspaceSnapshotCancelled:
             performance[key] = "interrupted"
@@ -973,6 +980,8 @@ async def run_ci_pipeline(
         await save(runtime_plan, runtime=True)
         if cancel_check and cancel_check():
             checked = replace(checked, status="cancelled", error=message)
+    if target_branch and scope is None and checked.status == "success" and not interrupted():
+        performance["warmup_artifacts"] = artifacts
     return replace(checked, output=_append_bounded_output(output, checked.output.encode(), ci.max_output_bytes))
 
 

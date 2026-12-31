@@ -36,6 +36,8 @@ export type RepositoryPreflight = {
   snapshot_inputs?: string[];
   // 精确分支和只匹配开放请求目标的单层通配符规则。
   trusted_warmup_branches?: string[];
+  // 仅应用于通配符规则，精确项仍然独立执行。
+  warmup_latest_version_only?: boolean;
   // 运行环境在准备完成后恢复，命中仍执行全部检查。
   runtime_cache_paths?: string[];
   runtime_cache_inputs?: string[];

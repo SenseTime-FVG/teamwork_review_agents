@@ -69,16 +69,28 @@ class WarmupCacheHint:
     signature: str
     paths: tuple[Path, ...]
 
-    def available(self) -> bool:
-        """此处只读元数据，真正恢复时仍完整校验归档。"""
+    def available(self, artifacts: dict[str, dict[str, str]] | None = None) -> bool:
+        """可选核对成功运行实际用过的归档，不能把只有准备成功的快照当作预热成功。"""
 
-        return any(not path.is_symlink() and _read_metadata(path) for path in self.paths)
+        for path in self.paths:
+            metadata = None if path.is_symlink() else _read_metadata(path)
+            if not metadata:
+                continue
+            if artifacts is None:
+                return True
+            record = artifacts.get("runtime" if self.runtime else "snapshot", {})
+            if record.get("key") == path.name and record.get("sha256") == metadata.get("sha256"):
+                return True
+        return False
 
-    def current(self, repo: RepositoryConfig, environment: dict[str, str], variables: dict[str, str]) -> bool:
+    def current(
+        self, repo: RepositoryConfig, environment: dict[str, str], variables: dict[str, str],
+        artifacts: dict[str, dict[str, str]] | None = None,
+    ) -> bool:
         """程序更新、CI 变量变化或容量淘汰均需要重新探测。"""
 
         _, signature = _cache_signature(repo, repo.workspace, environment, variables, self.runtime)
-        return self.signature == signature and self.available()
+        return self.signature == signature and self.available(artifacts)
 
 
 @dataclass
@@ -94,6 +106,9 @@ class CISnapshot:
     kind: str
     reason: str = ""
     trusted_key: str | None = None
+    trusted_branch: str | None = None
+    # 只记录确实恢复或发布成功的归档，不以计划中的候选键证明预热完成。
+    artifact: dict[str, str] | None = None
 
     @classmethod
     def plan(
@@ -167,7 +182,7 @@ class CISnapshot:
         if root.is_symlink():
             raise WorkspaceSnapshotError("CI 快照根目录不能是符号链接")
         return cls(config, source, root, signature, keys, tuple(paths), "runtime" if runtime else "snapshot",
-                   trusted_key=trusted)
+                   trusted_key=trusted, trusted_branch=target_branch if trusted and scope is None else None)
 
     def warmup_hint(self) -> WarmupCacheHint:
         """已核对远端提交及配置时，可复用这次解析出的目录。"""
@@ -241,6 +256,7 @@ class CISnapshot:
                     for name in reversed(moved):
                         (workspace / name).rename(staging / name)
                     raise
+                self.artifact = {"key": key, "sha256": metadata["sha256"]}
                 if key == self.trusted_key:
                     self.reason = "命中可信目标分支预热"
                 else:
@@ -275,8 +291,10 @@ class CISnapshot:
         # 准备命令已执行完毕，再次确认写入目标仍在受管目录下。
         if self.root.is_symlink() or (self.root / self.keys[-1]).is_symlink():
             raise WorkspaceSnapshotError("CI 快照目录不能是符号链接")
-        create_workspace_snapshot(
+        metadata = create_workspace_snapshot(
             self.config, self.repository, self.keys[-1], self.signature,
-            ci_kind=self.kind, ci_common_key=self.keys[0],
+            ci_kind=self.kind, ci_common_key=self.keys[0], ci_trusted_branch=self.trusted_branch,
             environment=environment, cancel_check=cancelled, snapshot_root=self.root, artifact_paths=paths,
         )
+        if metadata and metadata.get("sha256"):
+            self.artifact = {"key": self.keys[-1], "sha256": metadata["sha256"]}

@@ -13,13 +13,14 @@ from typing import Any
 from urllib.parse import quote
 
 from .ci_snapshot import CISnapshot, WarmupCacheHint
-from .config import AppConfig, RepositoryConfig
+from .ci_warmup_cleanup import retire_old_warmups
+from .config import AppConfig, RepositoryConfig, warmup_version
 from .config_manager import ConfigManager
 from .disk_space import is_disk_full_error
 from .environment import resolve_provider_token, resolve_repository_process_environment
 from .filesystem import temporary_directory
 from .git_auth import GitCredentialContext
-from .locks import LockCancelledError, ResourceLease
+from .locks import LockCancelledError, LockTimeoutError, ResourceLease
 from .dependency_cache import RepositoryCacheUsage
 from .models import PreflightResult
 from .preflight import (
@@ -117,12 +118,10 @@ class ManualPreflightManager:
         targets = []
         for repo in repositories:
             ci = repo.preflight
-            names = dict.fromkeys(name for name in ci.trusted_warmup_branches if "*" not in name)
+            opened = []
             if any("*" in pattern for pattern in ci.trusted_warmup_branches):
-                for branch in self.config_manager.store.open_target_branches(repo.id, repo.provider):
-                    if ci.trusts_warmup_branch(branch):
-                        names[branch] = None
-            targets.extend((repo, name) for name in names)
+                opened = self.config_manager.store.open_target_branches(repo.id, repo.provider)
+            targets.extend((repo, name) for name in ci.warmup_targets(opened))
         return targets
 
     async def warm_if_idle(self) -> None:
@@ -260,6 +259,47 @@ class ManualPreflightManager:
         )
         return True
 
+    async def _retire_versions(
+        self, config: AppConfig, repository: RepositoryConfig, branch: str, stop: asyncio.Event,
+    ) -> None:
+        """只在预热释放共享锁并完成结算后尝试清理。忙碌时交给下一次空闲探测。"""
+
+        def cancelled() -> bool:
+            """取消或中途改变配置时不再按旧规则删除。"""
+
+            return stop.is_set() or self.config_manager.config.revision != config.revision
+
+        try:
+            async with RepositoryCacheUsage(
+                repository_cache_root(config, repository), exclusive=True, timeout_seconds=0, cancel_check=cancelled,
+            ):
+                # 任务被取消时也要等文件操作退出，避免独占锁早于清理线程释放。
+                task = asyncio.create_task(asyncio.to_thread(
+                    retire_old_warmups, config, repository, branch, self.config_manager.store, cancelled,
+                ))
+                try:
+                    removed = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    stop.set()
+                    # 反复请求停止也须持锁到文件线程退出。
+                    while not task.done():
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if not task.cancelled():
+                        task.exception()
+                    raise
+                if removed:
+                    LOGGER.info("仓库 %s 预热 %s 成功，已清理 %d 份旧版本公共缓存", repository.id, branch, removed)
+        except LockTimeoutError:
+            self._next_probe[repository.id, branch] = time.monotonic() + 30
+        except Exception as exc:
+            # 清理失败不能改写已落库的成功状态，后续缓存命中时仍可补做。
+            LOGGER.warning("仓库 %s 暂未清理旧版本预热缓存：%s", repository.id, type(exc).__name__)
+
     async def _run(
         self,
         run_id: str,
@@ -287,6 +327,13 @@ class ManualPreflightManager:
         manager = None
         checkout: Path | None = None
         git_credentials = None
+        ci = repository.preflight
+        versioned = bool(
+            warmup_branch and ci.warmup_latest_version_only and warmup_version(warmup_branch)
+            and any("*" in rule and ci.matches_warmup_branch(rule, warmup_branch)
+                    for rule in ci.trusted_warmup_branches)
+        )
+        verified_hit = False
 
         async def initialize_steps() -> None:
             """两种独立 CI 同步记录命令，自动预热遵守仓库超时。"""
@@ -372,10 +419,13 @@ class ManualPreflightManager:
                     variables = ci_variables(repository.preflight)
                     probe_environment = build_preflight_environment()
                     probe_environment.update(variables)
+                    # 开关首次启用时，缺少成功凭据的旧缓存需要一次完整验证。
+                    artifacts = await asyncio.to_thread(store.warmup_artifacts, repository_id, branch) if versioned else None
                     hint = self._probes.get((repository_id, branch))
                     if hint and hint[:2] == (config.revision, head_sha) and await asyncio.to_thread(
-                        lambda: all(item.current(repository, probe_environment, variables) for item in hint[2])
+                        lambda: all(item.current(repository, probe_environment, variables, artifacts) for item in hint[2])
                     ):
+                        verified_hit = True
                         return
                     manager = temporary_branch_worktree(workspace, branch, head_sha, **options)
                 else:
@@ -386,7 +436,6 @@ class ManualPreflightManager:
                 if warmup_branch:
                     # 工作树已固定到可信提交，后续探测与命令不长时间占用仓库 Git 锁。
                     await lease.release()
-                    ci = repository.preflight
                     hints = []
                     for runtime, enabled in ((False, ci.snapshot_enabled), (True, bool(ci.runtime_cache_paths))):
                         if enabled:
@@ -396,8 +445,8 @@ class ManualPreflightManager:
                             )
                             hints.append(plan.warmup_hint())
                     self._probes[repository_id, branch] = (config.revision, head_sha, hints)
-                    missing = not await asyncio.to_thread(lambda: all(item.available() for item in hints))
-                    if not missing or cancel_event.is_set() or not self._idle():
+                    verified_hit = await asyncio.to_thread(lambda: all(item.available(artifacts) for item in hints))
+                    if verified_hit or cancel_event.is_set() or not self._idle():
                         return
                     # 等待 Git 锁、检出及计算指纹期间，最后一个 PR/MR 可能已经关闭或改投。
                     if needs_open_target and not await _has_open_target(config, repository, branch, git_credentials.token):
@@ -408,6 +457,7 @@ class ManualPreflightManager:
                         store.create_manual_preflight_run, run_id=run_id, repository_id=repository_id,
                         config_revision=config.revision, warmup_branch=branch,
                         require_open_provider=repository.provider if needs_open_target else None,
+                        warmup_policy=ci,
                     )
                     if started_at is None:
                         return
@@ -548,6 +598,10 @@ class ManualPreflightManager:
                             },
                             event_type="completed",
                         )
+            warmed = (started_at is not None and result is not None and result.status == "success"
+                      and performance.get("warmup_artifacts"))
+            if versioned and warmup_branch and (verified_hit or warmed):
+                await self._retire_versions(config, repository, warmup_branch, cancel_event)
 
     async def close(self) -> None:
         """服务退出时取消并等待全部手动 CI 后台任务完成。"""

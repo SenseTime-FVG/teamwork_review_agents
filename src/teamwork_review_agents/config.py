@@ -497,6 +497,19 @@ class PreflightCheckStepConfig(PreflightStepConfig):
     depends_on: list[str] | None = None
 
 
+def warmup_version(branch: str) -> tuple[int, ...] | None:
+    """按分支末尾的数字段比较版本，兼容 release/v1.2 和 feat/agent-1.0.12。"""
+
+    match = re.search(r"(?:^|[/_-])[vV]?([0-9]+(?:\.[0-9]+)*)\Z", branch)
+    if not match or len(match[1]) > 255:
+        return None
+    numbers = [int(part) for part in match[1].split(".")]
+    # 等价版本只选一个名字预热，不相互删除归档。
+    while len(numbers) > 1 and numbers[-1] == 0:
+        numbers.pop()
+    return tuple(numbers)
+
+
 class PreflightConfig(BaseModel):
     """仓库级 CI 能力与执行步骤配置。"""
 
@@ -524,6 +537,8 @@ class PreflightConfig(BaseModel):
     runtime_cache_inputs: list[str] = Field(default_factory=list)
     # 管理员授权目标分支范围，模式只用于筛选，检出和归档都使用具体名称。
     trusted_warmup_branches: list[str] = Field(default_factory=list)
+    # 只限制通配符自动预热，手动执行和普通事件检查不受影响。
+    warmup_latest_version_only: bool = False
     # 新源版本默认取消旧版自动 CI，显式关闭时保留原选择。
     cancel_superseded: bool = True
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
@@ -551,19 +566,36 @@ class PreflightConfig(BaseModel):
             raise ValueError("可信预热分支规则不能重复")
         return names
 
-    def trusts_warmup_branch(self, name: str | None) -> bool:
+    @classmethod
+    def matches_warmup_branch(cls, pattern: str, name: str) -> bool:
         """逐段区分大小写匹配，防止星号跨越斜杠扩大授权范围。"""
 
-        if not name or not self._valid_warmup_branch(name):
+        if not cls._valid_warmup_branch(name):
             return False
-        parts = name.split("/")
-        for pattern in self.trusted_warmup_branches:
-            segments = pattern.split("/")
-            if len(parts) == len(segments) and all(
-                fnmatchcase(part, segment) for part, segment in zip(parts, segments)
-            ):
-                return True
-        return False
+        parts, segments = name.split("/"), pattern.split("/")
+        return len(parts) == len(segments) and all(
+            fnmatchcase(part, segment) for part, segment in zip(parts, segments)
+        )
+
+    def trusts_warmup_branch(self, name: str | None) -> bool:
+        """校验具体分支的授权，旧版请求仍可读取自己原有的匹配缓存。"""
+
+        return bool(name) and any(self.matches_warmup_branch(rule, name) for rule in self.trusted_warmup_branches)
+
+    def warmup_targets(self, opened: list[str]) -> dict[str, set[str]]:
+        """按实际分支去重，并记录它在哪些通配符规则中胜出，供回收时重新核对。"""
+
+        targets: dict[str, set[str]] = {rule: set() for rule in self.trusted_warmup_branches if "*" not in rule}
+        for rule in self.trusted_warmup_branches:
+            if "*" not in rule:
+                continue
+            matches = [name for name in opened if self.matches_warmup_branch(rule, name)]
+            if self.warmup_latest_version_only:
+                versions = [(version, name) for name in matches if (version := warmup_version(name)) is not None]
+                matches = [max(versions)[1]] if versions else []
+            for name in matches:
+                targets.setdefault(name, set()).add(rule)
+        return targets
 
     @field_validator("snapshot_paths", "snapshot_inputs", "runtime_cache_paths", "runtime_cache_inputs")
     @classmethod

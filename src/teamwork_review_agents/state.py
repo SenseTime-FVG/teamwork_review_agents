@@ -18,6 +18,7 @@ from typing import Any, Iterable, Iterator, Sequence
 from .agent_performance import agent_performance
 from .ci_performance import notify_commands
 from .ci_analysis import analyze_test_timings, config_change_reason
+from .config import PreflightConfig
 from .disk_space import is_disk_full_error
 from .event_retention import latest_detected_row, prune_event_history
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
@@ -3009,6 +3010,28 @@ class StateStore:
         with self.connect() as connection:
             return self._ci_idle(connection)
 
+    def warmup_artifacts(self, repository_id: str, branch: str) -> dict[str, dict[str, str]]:
+        """只承认最近一次成功结算的独立预热，重启后也可补做因缓存繁忙而延迟的回收。"""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT status, performance FROM preflight_runs
+                   WHERE repository_id=? AND trigger_source='warmup' AND branch=?
+                   ORDER BY started_at DESC LIMIT 1""", (repository_id, branch),
+            ).fetchone()
+        if not row or row["status"] != "success":
+            return {}
+        return json.loads(row["performance"] or "{}").get("warmup_artifacts", {})
+
+    def previous_warmup_branches(self, repository_id: str) -> set[str]:
+        """老归档没有分支字段，用本仓库历史预热分支重算键，不能仅靠提交号认领。"""
+
+        with self.connect() as connection:
+            return {row[0] for row in connection.execute(
+                """SELECT DISTINCT branch FROM preflight_runs WHERE repository_id=?
+                   AND trigger_source='warmup' AND branch IS NOT NULL""", (repository_id,),
+            )}
+
     def create_manual_preflight_run(
         self,
         *,
@@ -3017,6 +3040,7 @@ class StateStore:
         config_revision: str,
         warmup_branch: str | None = None,
         require_open_provider: str | None = None,
+        warmup_policy: PreflightConfig | None = None,
     ) -> float | None:
         """创建独立 CI，自动预热还要在同一写事务内确认空闲。"""
 
@@ -3027,10 +3051,11 @@ class StateStore:
                 if not self._ci_idle(connection):
                     return None
                 # 平台查询期间可能已完成新一轮扫描，防止关闭或改投的请求继续触发预热。
-                if require_open_provider is not None and warmup_branch not in self._open_targets(
-                    connection, repository_id, require_open_provider,
-                ):
-                    return None
+                if require_open_provider is not None:
+                    opened = self._open_targets(connection, repository_id, require_open_provider)
+                    # 领取前可能出现新的更高版本，必须按同一规则重新选取。
+                    if warmup_branch not in (warmup_policy.warmup_targets(opened) if warmup_policy else opened):
+                        return None
             connection.execute(
                 """
                 INSERT INTO preflight_runs (

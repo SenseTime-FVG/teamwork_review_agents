@@ -5582,6 +5582,12 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
               <p className="section-note">开启仓库级依赖缓存并配置依赖快照或运行环境缓存后生效。精确分支可直接预热，含 * 的规则只预热有开放 PR/MR 的目标分支。后台会执行匹配分支的 CI 脚本，请确保这些分支的写入权限受控。</p>
               <SnapshotFiles label="可信目标分支（留空关闭）" placeholder={"release/stable\nfeat/agent-*"} help="每行一条规则。* 区分大小写且不跨 /，例如 feat/agent-* 可匹配 feat/agent-1.0.13。"
                 value={preflight.trusted_warmup_branches} onChange={trusted_warmup_branches => updatePreflight({ trusted_warmup_branches })} />
+              <div className="repository-preflight-cache-option">
+                <Toggle label="仅预热最新版本分支" checked={preflight.warmup_latest_version_only}
+                  onChange={warmup_latest_version_only => updatePreflight({ warmup_latest_version_only })} />
+                <p>每条通配符规则只预热有开放请求且版本号最高的目标分支。预热成功并验证缓存后，自动清理该规则下的旧版本公共缓存。精确指定的分支和其他规则仍需使用的分支会保留。</p>
+              </div>
+              {preflight.warmup_latest_version_only && <p className="section-note">版本号按数字比较，例如 1.0.12 高于 1.0.9。没有版本号的分支请填写精确名称。</p>}
             </details>
             <details className="ci-options repository-environment">
               <summary>CI 独立环境变量 <span>{Object.keys(preflight.environment).length} 个变量</span></summary>

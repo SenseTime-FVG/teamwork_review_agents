@@ -731,6 +731,7 @@ def create_workspace_snapshot(
     snapshot_root: Path | None = None,
     ci_kind: str | None = None,
     ci_common_key: str | None = None,
+    ci_trusted_branch: str | None = None,
     artifact_paths: list[Path] | None = None,
     source_head: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
@@ -797,6 +798,9 @@ def create_workspace_snapshot(
                 metadata["sha256"] = _hash_file(archive, cancel_check)
             if ci_kind:
                 metadata.update(ci_kind=ci_kind, ci_common_key=ci_common_key)
+                if ci_trusted_branch:
+                    # 只标记独立预热写入的公共归档，读取者不能改变其归属。
+                    metadata["ci_trusted_branch"] = ci_trusted_branch
             (temporary / METADATA_FILE_NAME).write_text(
                 json.dumps(metadata, ensure_ascii=False, indent=2),
                 encoding="utf-8",

@@ -354,6 +354,9 @@ web:
 #       # 精确分支无需开放请求。含 * 的规则只预热有开放 PR/MR 的实际目标，* 不跨 /。
 #       # 例如 trusted_warmup_branches: [release/stable, "feat/agent-*"]
 #       trusted_warmup_branches: []
+#       # 开启后，每条通配符只预热数字版本最高的开放目标，例如 1.0.12 高于 1.0.9。
+#       # 新版本预热成功并验证缓存后，自动清理同规则下的旧版公共缓存。无版本分支请写精确名称。
+#       warmup_latest_version_only: false
 #       # 源分支提交变化时默认停止旧版自动 CI。目标分支变化和重复扫描不会取消。
 #       cancel_superseded: true
 #       # 自动 MR / PR CI 失败时创建或更新同一条评论；后续通过后删除。
