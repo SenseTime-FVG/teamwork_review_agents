@@ -8,8 +8,41 @@ name: 跨平台测试
 permissions:
   contents: read
 
+# Windows 日志和校验报告包含中文，统一使用 UTF-8。
+env:
+  PYTHONUTF8: "1"
+
+# 同一 PR 或同一开发分支的新提交淘汰旧轮次，不让推送取消 PR 的合并结果校验。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch)) && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  push_guard:
+    name: 检查同版本 PR 工作流
+    if: ${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    # 无法探测时仍让后续测试验证这次推送。
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      duplicate: ${{ steps.check.outputs.duplicate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/duplicate_push.py
+
   posix:
+    needs: push_guard
+    # PR、默认分支、标签和手动触发跳过探测，探测失败也要运行测试。
+    if: ${{ !cancelled() && needs.push_guard.outputs.duplicate != 'true' }}
     name: 全量测试（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
     strategy:
@@ -27,11 +60,14 @@ jobs:
       - name: 安装项目
         run: python -m pip install -e ".[dev]"
       - name: 运行 Python 测试
-        run: python -m pytest
+        run: python .github/scripts/parallel_pytest.py
       - name: 检查 Python 编译
         run: python -m compileall -q src tests
 
   windows:
+    needs: push_guard
+    # PR、默认分支、标签和手动触发跳过探测，探测失败也要运行测试。
+    if: ${{ !cancelled() && needs.push_guard.outputs.duplicate != 'true' }}
     name: 原生 Windows 生命周期与执行环境
     runs-on: windows-latest
     steps:
@@ -50,7 +86,7 @@ jobs:
           teamwork-review-agents validate -c config.windows-ci.yaml
       - name: 验证 Windows CLI 与进程树
         run: >-
-          python -m pytest -vv -o faulthandler_timeout=120
+          python .github/scripts/parallel_pytest.py -vv -o faulthandler_timeout=120
           tests/test_filesystem.py
           tests/test_subprocess_utils.py
           tests/test_agent_home.py
