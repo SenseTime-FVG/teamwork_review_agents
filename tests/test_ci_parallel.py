@@ -531,3 +531,38 @@ async def test_parallel_log_marks_continuations_without_dropping_text(tmp_path, 
         "[a] 开始执行", "[a] 12345678", "[a] abcdefgh [长行未完]",
         "[a] [续行] ijklmnop [长行未完]", "[a] [续行] 尾",
     ]
+
+
+async def test_capacity_fifo_across_connections_and_cancel(tmp_path):
+    """不同实例按首次申请排队，先抢到写锁的后来者不能插队，取消释放队首。"""
+
+    from teamwork_review_agents.ci_performance import command_notification
+
+    store = StateStore(tmp_path / "state.db")
+    store.initialize()
+    other = StateStore(store.path)
+    for run in ("active", "first", "second", "last"):
+        store.create_manual_preflight_run(run_id=run, repository_id=run, config_revision="test")
+        store.initialize_preflight_steps(run, [step("检查")])
+
+    def claim(run):
+        """模拟其他数据库连接上的工作线程。"""
+
+        return other.update_preflight_step(run, 0, status="running", concurrency_limit=1)
+
+    assert claim("active")
+    assert not claim("first")
+    assert not claim("second")
+    assert not claim("first")
+    with command_notification(store.path) as wake:
+        await asyncio.to_thread(store.update_preflight_step, "active", 0, status="success")
+        await asyncio.wait_for(wake.wait(), 1)
+    assert not claim("last")
+    assert not claim("second")
+    assert store.request_cancel_preflight("first")
+    assert not claim("last")
+    assert claim("second")
+    store.finish_preflight_run(PreflightResult(run_id="second", repository_id="second", head_sha="", status="error"))
+    assert claim("last")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM preflight_step_queue").fetchone()[0] == 0

@@ -4,6 +4,7 @@ import type { EventDetailRecord, PreflightRunDetail } from "./types";
 const reasons: Record<string, string> = {
   reused: "源提交与 CI 执行配置匹配",
   manual: "手动启动 CI",
+  warmup: "可信分支自动预热",
   forced: "手动强制重跑，未复用历史结果",
   retry: "运行异常后重试",
   no_history: "未找到该 MR / PR 的历史检查",

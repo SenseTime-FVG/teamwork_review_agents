@@ -5305,7 +5305,7 @@ function PreflightArguments(props: { command: string[]; onChange: (command: stri
 }
 
 // 编辑中保留换行和光标，只将有内容的路径写入草稿。
-function SnapshotFiles(props: { label: string; placeholder: string; value: string[]; onChange: (paths: string[]) => void }) {
+function SnapshotFiles(props: { help?: string; label: string; placeholder: string; value: string[]; onChange: (paths: string[]) => void }) {
   const [draft, setDraft] = useState<string>();
   return <label className="field">
     <span>{props.label}</span>
@@ -5316,7 +5316,7 @@ function SnapshotFiles(props: { label: string; placeholder: string; value: strin
         props.onChange(text.split("\n").map(path => path.trim()).filter(Boolean));
       }}
       onBlur={() => setDraft(undefined)} />
-    <small>每行一个仓库内相对路径</small>
+    <small>{props.help ?? "每行一个仓库内相对路径"}</small>
   </label>;
 }
 
@@ -5574,6 +5574,14 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
               <p className="section-note">{preflight.cache_enabled
                 ? "自动识别常用依赖清单与入口脚本。工具目录应与依赖快照目录分开，已存在的目录不会被覆盖。"
                 : "开启仓库级依赖缓存后生效。"}</p>
+            </details>
+            <details className="ci-options repository-environment">
+              <summary>可信分支自动预热 <span>{preflight.trusted_warmup_branches.length && preflight.cache_enabled
+                && (preflight.snapshot_enabled || preflight.runtime_cache_paths.length)
+                ? `${preflight.trusted_warmup_branches.length} 个分支` : "未开启"}</span></summary>
+              <p className="section-note">开启仓库级依赖缓存并配置依赖快照或运行环境缓存后生效。后台空闲时会执行这些分支上的 CI 脚本，请只填写写入权限受控的可信分支。相同目标分支的请求可复用匹配的缓存。</p>
+              <SnapshotFiles label="可信目标分支（留空关闭）" placeholder="release/stable" help="每行一个精确分支名，不支持通配符"
+                value={preflight.trusted_warmup_branches} onChange={trusted_warmup_branches => updatePreflight({ trusted_warmup_branches })} />
             </details>
             <details className="ci-options repository-environment">
               <summary>CI 独立环境变量 <span>{Object.keys(preflight.environment).length} 个变量</span></summary>
@@ -10048,7 +10056,7 @@ function PreflightRunDetailDrawer(props: {
   }, [onClose, diagnosisRunId]);
 
   async function cancelManualPreflight() {
-    if (!detail || detail.trigger_source !== "manual" || detail.status !== "running") return;
+    if (!detail || detail.trigger_source === "event" || detail.status !== "running") return;
     setCancelling(true);
     setError("");
     try {
@@ -10110,13 +10118,13 @@ function PreflightRunDetailDrawer(props: {
                     number={detail.number}
                     url={detail.change_request_url}
                   />
-                ) : detail.branch ?? "默认分支"} · {detail.trigger_source === "manual" ? "手动执行" : detail.event_type ?? "事件检查"}
+                ) : detail.branch ?? "默认分支"} · {detail.trigger_source === "warmup" ? "可信分支预热" : detail.trigger_source === "manual" ? "手动执行" : detail.event_type ?? "事件检查"}
               </p>
             )}
           </div>
           <div className="run-drawer-actions">
             {detail && <span className={`status-pill status-${preflightStatusClass(detail.status)}`}>{preflightStatusLabel(detail.status)}</span>}
-            {!removed && detail?.trigger_source === "manual" && detail.status === "running" && (
+            {!removed && detail && detail.trigger_source !== "event" && detail.status === "running" && (
               <button
                 type="button"
                 className="button danger compact"
@@ -10168,7 +10176,7 @@ function PreflightRunDetailDrawer(props: {
                       .catch(reason => setCopyNotice(reason instanceof Error ? reason.message : "复制失败"));
                   }}>复制 Markdown</button>}
                   {detail.diagnosis.agent_run_id && <button type="button" className="button secondary compact" onClick={() => setDiagnosisRunId(detail.diagnosis!.agent_run_id!)}>查看诊断运行</button>}
-                  {!removed && detail.trigger_source !== "manual" && detail.diagnosis.attempt != null && canRetryDiagnosis(detail.status, detail.diagnosis.status) &&
+                  {!removed && detail.trigger_source === "event" && detail.diagnosis.attempt != null && canRetryDiagnosis(detail.status, detail.diagnosis.status) &&
                     <RetryDiagnosisButton key={detail.diagnosis.attempt} runId={runId} attempt={detail.diagnosis.attempt}
                       onRefresh={() => {
                         setDiagnosisRefresh(value => value + 1);
@@ -10198,7 +10206,7 @@ function PreflightRunDetailDrawer(props: {
                 <dl className="run-metadata">
                   <div><dt>失败步骤</dt><dd>{detail.failed_step ?? "—"}</dd></div>
                   <div><dt>退出码</dt><dd>{detail.exit_code ?? "—"}</dd></div>
-                  <div><dt>触发来源</dt><dd>{detail.trigger_source === "manual" ? "仓库手动执行" : "MR / PR 事件"}</dd></div>
+                  <div><dt>触发来源</dt><dd>{detail.trigger_source === "warmup" ? "可信分支自动预热" : detail.trigger_source === "manual" ? "仓库手动执行" : "MR / PR 事件"}</dd></div>
                   <div><dt>当前阶段</dt><dd>{progressLabel}</dd></div>
                   <div><dt>分支</dt><dd>{detail.branch ?? "—"}</dd></div>
                   <div><dt>Head SHA</dt><dd>{detail.head_sha}</dd></div>
@@ -10208,7 +10216,7 @@ function PreflightRunDetailDrawer(props: {
                   <div><dt>开始时间</dt><dd>{timeText(detail.started_at)}</dd></div>
                   <div><dt>结束时间</dt><dd>{timeText(detail.finished_at)}</dd></div>
                   <div><dt>总耗时</dt><dd>{durationText(detail.started_at, detail.finished_at)}</dd></div>
-                  <div><dt>平台状态回写</dt><dd>{detail.trigger_source === "manual" ? "手动 CI 不回写" : detail.status === "superseded" ? "检查已过期" : detail.status_published ? "成功" : "未完成"}</dd></div>
+                  <div><dt>平台状态回写</dt><dd>{detail.trigger_source !== "event" ? "独立 CI 不回写" : detail.status === "superseded" ? "检查已过期" : detail.status_published ? "成功" : "未完成"}</dd></div>
                 </dl>
                 {detail.error && <><h4>{detail.status === "superseded" ? "跳过原因" : "错误信息"}</h4><pre className="detail-pre detail-error">{detail.error}</pre></>}
                 <h4>命令步骤</h4>
@@ -10249,8 +10257,8 @@ function PreflightRunDetailDrawer(props: {
                 <div className="event-linked-list">
                   {detail.linked_events.length === 0 && (
                     <div className="event-detail-empty">
-                      {detail.trigger_source === "manual"
-                        ? "手动 CI 不绑定 MR / PR 事件，也不会触发 Agent。"
+                      {detail.trigger_source !== "event"
+                        ? "独立 CI 不绑定 MR / PR 事件，也不会触发 Agent。"
                         : "当前 CI 记录没有可读取的关联事件。"}
                     </div>
                   )}
@@ -10971,7 +10979,7 @@ function RunsView(props: {
                 <button key={`preflight:${preflight.run_id}`} className={`run-row ${selected?.kind === "preflight" && selected.id === preflight.run_id ? "selected" : ""}`} onClick={() => setSelected({ kind: "preflight", id: preflight.run_id })}>
                   <span className="run-agent-cell"><span className="run-status-dot" data-status={preflight.status} /><span><strong>本地 Preflight / CI</strong><small>CI · {preflight.run_id.slice(0, 8)}</small></span></span>
                   <span className="run-target-cell"><strong><RepositoryName id={preflight.repository_id} /> · {preflight.number ? `#${preflight.number}` : preflight.branch ?? "默认分支"}</strong><small>{preflight.change_request_title ?? preflight.head_sha}</small></span>
-                  <span className="run-source-cell"><strong>{preflight.trigger_source === "manual" ? "仓库手动执行" : preflight.event_type ?? "事件检查"}</strong><small>{preflight.trigger_source === "manual" ? "不触发 Agent、不回写 PR 状态" : preflight.reused_event_count > 0 ? `被 ${preflight.reused_event_count} 个事件复用` : "本批次新执行"}</small></span>
+                  <span className="run-source-cell"><strong>{preflight.trigger_source === "warmup" ? "可信分支自动预热" : preflight.trigger_source === "manual" ? "仓库手动执行" : preflight.event_type ?? "事件检查"}</strong><small>{preflight.trigger_source !== "event" ? "不触发 Agent、不回写 PR 状态" : preflight.reused_event_count > 0 ? `被 ${preflight.reused_event_count} 个事件复用` : "本批次新执行"}</small></span>
                   <span className="run-status-cell"><span className={`status-pill status-${preflightStatusClass(preflight.status)}`}>{preflightStatusLabel(preflight.status)}</span>{preflight.failed_step && <small>{preflight.failed_step}</small>}</span>
                   <span className="run-time-cell"><strong>{timeText(preflight.started_at)}</strong></span>
                   <span className="run-duration-cell">

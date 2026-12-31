@@ -521,9 +521,26 @@ class PreflightConfig(BaseModel):
     # 仅复用正式检查中生成的可迁移工具目录，留空不收集任何运行产物。
     runtime_cache_paths: list[str] = Field(default_factory=list)
     runtime_cache_inputs: list[str] = Field(default_factory=list)
+    # 自动执行仓库脚本必须由管理员逐个授权精确分支，不能从 PR 推导信任。
+    trusted_warmup_branches: list[str] = Field(default_factory=list)
     # 新源版本默认取消旧版自动 CI，显式关闭时保留原选择。
     cancel_superseded: bool = True
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
+
+    @field_validator("trusted_warmup_branches")
+    @classmethod
+    def validate_warmup_branches(cls, names: list[str]) -> list[str]:
+        """只允许完整短分支名，不接受通配符、引用表达式和参数。"""
+
+        for name in names:
+            if (not name or name in {"HEAD", "@"} or name.startswith(("-", "refs/"))
+                    or name.endswith(".") or ".." in name or "@{" in name
+                    or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", name)
+                    or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/"))):
+                raise ValueError("可信预热分支必须填写精确的分支名，不能使用通配符或 Git 引用")
+        if len(set(names)) != len(names):
+            raise ValueError("可信预热分支不能重复")
+        return names
 
     @field_validator("snapshot_paths", "snapshot_inputs", "runtime_cache_paths", "runtime_cache_inputs")
     @classmethod

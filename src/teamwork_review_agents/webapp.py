@@ -363,6 +363,11 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if start_scheduler:
             await runtime.start()
+            # 自动预热复用独立 CI 管理器。维护、热更新、扫描和管理员写操作优先。
+            manual_preflight_manager.start_warmups(
+                lambda: not (runtime.paused or runtime.draining or runtime.activity.blocked
+                             or runtime.pending_operations() or active_api_writes)
+            )
         try:
             yield
         finally:
@@ -1865,7 +1870,7 @@ def create_app(
         run = await asyncio.to_thread(manager.store.get_preflight_run, run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="本地 CI 运行记录不存在")
-        if run.get("trigger_source") != "manual":
+        if run.get("trigger_source") not in {"manual", "warmup"}:
             raise HTTPException(status_code=409, detail="自动事件 CI 不支持手动取消")
         accepted = await manual_preflight_manager.cancel(run_id)
         return {

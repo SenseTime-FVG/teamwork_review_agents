@@ -30,9 +30,60 @@ def _checked_directory(workspace: Path, name: str) -> Path:
     return path
 
 
+def _cache_signature(
+    repository: RepositoryConfig, workspace: Path, environment: dict[str, str],
+    variables: dict[str, str], runtime: bool,
+) -> tuple[RepositoryConfig, str]:
+    """不依赖检出内容的配置及工具版本签名，用于快速复核同一提交。"""
+
+    ci = repository.preflight
+    paths = ci.runtime_cache_paths if runtime else ci.snapshot_paths
+    steps = [*ci.prepare_steps, *ci.steps] if runtime else ci.prepare_steps
+    # 使用归档器已有的 Python 入口白名单和脚本重定位校验。
+    venv = next((name for name in paths if Path(name).name in {".venv", "venv"}), None)
+    preparation = AgentWorkspaceConfig(
+        prepare_steps=[AgentWorkspacePrepareStepConfig(**step.model_dump()) for step in steps],
+        python_venv=venv,
+    )
+    source = repository.model_copy(update={"workspace": workspace, "agent_workspace": preparation})
+    step_signature = workspace_preparation_signature(source, environment)
+    if runtime:
+        # 步骤签名已记录串行声明顺序。并行时还要按调度器的实际依赖区分工具安装顺序。
+        parallel = None
+        if ci.parallel_enabled:
+            parallel = {
+                "max_parallel_steps": ci.max_parallel_steps,
+                "dependencies": {name: sorted(required) for name, required in ci.check_dependencies().items()},
+            }
+        signature = stable_hash("ci-runtime-v2", step_signature, paths, variables, parallel)
+    else:
+        signature = stable_hash("ci-snapshot-v2", step_signature, paths, variables)
+    return source, signature
+
+
+@dataclass(frozen=True)
+class WarmupCacheHint:
+    """只记住输入摘要及候选归档位置，不保留配置对象、凭据或历史工作树。"""
+
+    runtime: bool
+    signature: str
+    paths: tuple[Path, ...]
+
+    def available(self) -> bool:
+        """此处只读元数据，真正恢复时仍完整校验归档。"""
+
+        return any(not path.is_symlink() and _read_metadata(path) for path in self.paths)
+
+    def current(self, repo: RepositoryConfig, environment: dict[str, str], variables: dict[str, str]) -> bool:
+        """程序更新、CI 变量变化或容量淘汰均需要重新探测。"""
+
+        _, signature = _cache_signature(repo, repo.workspace, environment, variables, self.runtime)
+        return self.signature == signature and self.available()
+
+
 @dataclass
 class CISnapshot:
-    """公共快照只由手动默认分支预热写入，PR 使用自己的写入键。"""
+    """默认分支、可信目标分支及各 PR 分开写入，最后一个键是唯一写入目标。"""
 
     config: AppConfig
     repository: RepositoryConfig
@@ -42,12 +93,13 @@ class CISnapshot:
     paths: tuple[str, ...]
     kind: str
     reason: str = ""
+    trusted_key: str | None = None
 
     @classmethod
     def plan(
         cls, config: AppConfig, repository: RepositoryConfig, cwd: Path, environment: dict[str, str],
         variables: dict[str, str], scope: tuple[int, str | None] | None, cancelled: Callable[[], bool],
-        *, runtime: bool = False,
+        *, runtime: bool = False, target_branch: str | None = None, probe: bool = False,
     ) -> CISnapshot:
         """检查产物目录未被源码占用，用当前检出的依赖输入和工具版本计算指纹。"""
 
@@ -59,7 +111,7 @@ class CISnapshot:
         for name in paths:
             if _checked_directory(workspace, name).exists():
                 raise WorkspaceSnapshotError("快照目录已存在，保留检出的文件")
-            if runtime:
+            if runtime and not probe:
                 # 不能在安装命令之前创建只有工具子目录的空壳虚拟环境，uv 会拒绝使用。
                 for parent in Path(name).parents:
                     if parent.name in {".venv", "venv"} and not (workspace / parent / "pyvenv.cfg").is_file():
@@ -99,31 +151,28 @@ class CISnapshot:
                 extra[name] = (digest, stat.S_IFMT(mode), mode & 0o111)
             else:
                 extra[name] = digest
-        # 使用归档器已有的 Python 入口白名单和脚本重定位校验。
-        venv = next((name for name in paths if Path(name).name in {".venv", "venv"}), None)
-        preparation = AgentWorkspaceConfig(
-            prepare_steps=[AgentWorkspacePrepareStepConfig(**step.model_dump()) for step in steps],
-            python_venv=venv,
-        )
-        source = repository.model_copy(update={"workspace": workspace, "agent_workspace": preparation})
-        step_signature = workspace_preparation_signature(source, environment)
-        if runtime:
-            # 步骤签名已记录串行声明顺序。并行时还要按调度器的实际依赖区分工具安装顺序。
-            parallel = None
-            if ci.parallel_enabled:
-                parallel = {
-                    "max_parallel_steps": ci.max_parallel_steps,
-                    "dependencies": {name: sorted(required) for name, required in ci.check_dependencies().items()},
-                }
-            signature = stable_hash("ci-runtime-v2", step_signature, paths, variables, parallel)
-        else:
-            signature = stable_hash("ci-snapshot-v2", step_signature, paths, variables)
+        source, signature = _cache_signature(repository, workspace, environment, variables, runtime)
         common = stable_hash(signature, descriptors, extra)
-        keys = (common, stable_hash(common, scope)) if scope else (common,)
+        keys = (common,)
+        trusted = None
+        if target_branch in ci.trusted_warmup_branches:
+            trusted = stable_hash("ci-trusted-v1", common, target_branch)
+            keys += (trusted,)
+        elif target_branch is not None and scope is None:
+            raise WorkspaceSnapshotError("可信预热分支已停用")
+        if scope is not None:
+            # 即使来自同仓库同名源分支，事件也只能写请求专属缓存。
+            keys += (stable_hash(common, scope),)
         root = repository_cache_root(config, repository) / "ci-snapshots"
         if root.is_symlink():
             raise WorkspaceSnapshotError("CI 快照根目录不能是符号链接")
-        return cls(config, source, root, signature, keys, tuple(paths), "runtime" if runtime else "snapshot")
+        return cls(config, source, root, signature, keys, tuple(paths), "runtime" if runtime else "snapshot",
+                   trusted_key=trusted)
+
+    def warmup_hint(self) -> WarmupCacheHint:
+        """已核对远端提交及配置时，可复用这次解析出的目录。"""
+
+        return WarmupCacheHint(self.kind == "runtime", self.signature, tuple(self.root / key for key in self.keys))
 
     def _miss_reason(self) -> str:
         """只检查本地元数据，解释现存归档差异。诊断不参与选键，不读取其他请求的产物。"""
@@ -192,7 +241,10 @@ class CISnapshot:
                     for name in reversed(moved):
                         (workspace / name).rename(staging / name)
                     raise
-                self.reason = "命中默认分支预热" if key == self.keys[0] else "命中本请求缓存"
+                if key == self.trusted_key:
+                    self.reason = "命中可信目标分支预热"
+                else:
+                    self.reason = "命中默认分支预热" if key == self.keys[0] else "命中本请求缓存"
                 return True
         self.reason = self._miss_reason()
         return False

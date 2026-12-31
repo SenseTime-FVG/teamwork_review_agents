@@ -20,7 +20,7 @@ from urllib.parse import quote
 import yaml
 
 from .agent_resources import watch_agent_process
-from .ci_performance import CIExecutionClock, CIMemorySampler, ScriptStages, command_capacity
+from .ci_performance import CIExecutionClock, CIMemorySampler, ScriptStages, command_capacity, command_notification
 from .ci_snapshot import CISnapshot
 from .workspace_snapshot import WorkspaceSnapshotError, WorkspaceSnapshotCancelled
 from .config import AgentWorkspaceConfig, AppConfig, PreflightConfig, RepositoryConfig
@@ -546,6 +546,11 @@ async def _execute_serial_steps(
         # 等待时仍响应取消，其他并行分支也可能耗尽本次 CI 的执行预算。
         while True:
             if cancel_check is not None and cancel_check():
+                # 排队分支退出时立即放行后继，不必等待同一运行的其他分支结束。
+                if isinstance(config, PreflightConfig):
+                    await _emit_step_update(
+                        on_step_update, PreflightStepUpdate(step_index, "cancelled", error=cancellation_message),
+                    )
                 return StepExecutionOutcome(
                     status="cancelled",
                     failed_step=step.name,
@@ -582,9 +587,18 @@ async def _execute_serial_steps(
                     await on_output(heading)
                 await _emit_step_update(on_step_update, update)
                 break
-            if on_step_update is None or await on_step_update(update) is not False:
-                break
-            await asyncio.sleep(0.2)
+            with command_notification(clock.database) as wake:
+                if on_step_update is None or await on_step_update(update) is not False:
+                    break
+                # 跨进程释放和容量上调依靠定期复查。取消与并行超时仍按原频率检查。
+                for _ in range(5 if clock.database else 1):
+                    try:
+                        await asyncio.wait_for(wake.wait(), 0.2)
+                        break
+                    except TimeoutError:
+                        remaining = clock.remaining()
+                        if (cancel_check and cancel_check()) or (remaining is not None and remaining <= 0):
+                            break
         if cancel_check and cancel_check():
             await _emit_step_update(
                 on_step_update, PreflightStepUpdate(step_index, "cancelled", error=cancellation_message),
@@ -790,7 +804,7 @@ async def _execute_serial_steps(
     return StepExecutionOutcome(status="success", output=output)
 
 
-def _ci_variables(ci: PreflightConfig) -> dict[str, str]:
+def ci_variables(ci: PreflightConfig) -> dict[str, str]:
     """仅解析 CI 明确声明的进程变量，不继承 Agent 和 Prompt 变量。"""
 
     return {name: _resolve_variable(variable) for name, variable in ci.environment.items()
@@ -801,14 +815,14 @@ async def run_ci_pipeline(
     config: AppConfig, repository: RepositoryConfig, *, cwd: Path, environment: dict[str, str],
     on_step_update: StepUpdateCallback, on_output: OutputCallback, performance: dict[str, Any],
     secrets: tuple[str, ...], cancel_check: CancelCheck | None = None, unlimited: bool = False,
-    scope: tuple[int, str | None] | None = None,
+    scope: tuple[int, str | None] | None = None, target_branch: str | None = None,
     publish_peak: Callable[[int], None] | None = None,
     publish_queue: Callable[[float, float | None], None] | None = None,
 ) -> StepExecutionOutcome:
     """共享自动门禁和手动预热逻辑。准备成功或快照命中后仍完整执行检查。"""
 
     ci = repository.preflight
-    variables = _ci_variables(ci)
+    variables = ci_variables(ci)
     # 平台隔离目录和缓存位置不能被用户变量覆盖。
     reserved = {key.upper() for key in environment if key not in SAFE_HOST_ENVIRONMENT}
     if any(name.upper() in reserved for name in variables):
@@ -816,8 +830,12 @@ async def run_ci_pipeline(
     environment.update(variables)
     redactor = SecretRedactor([*secrets, *(v for k, v in variables.items() if ci.environment[k].secret)])
     clock = CIExecutionClock(None if unlimited else ci.timeout_seconds, publish_queue)
+    if config.runtime.ci_shared_host or config.runtime.ci_step_concurrency_limit is not None:
+        clock.database = config.database.path.resolve()
     memory = CIMemorySampler(performance, publish_peak)
     message = "用户取消了手动 CI" if unlimited else "已有新提交，旧版 CI 已停止"
+    if target_branch and scope is None:
+        message = "已取消可信分支自动预热"
     performance["snapshot"] = "disabled"
     snapshot = None
     hit = False
@@ -891,7 +909,7 @@ async def run_ci_pipeline(
         try:
             plan = await asyncio.to_thread(
                 CISnapshot.plan, config, repository, cwd, environment, variables, scope, interrupted,
-                runtime=runtime,
+                runtime=runtime, target_branch=target_branch,
             )
             restored = await asyncio.to_thread(plan.restore, environment, interrupted)
             performance[key] = "hit" if restored else "miss"
@@ -1042,7 +1060,7 @@ def _preflight_execution_fingerprint(config: AppConfig, repository_id: str) -> s
             "dependencies": [step.depends_on for step in repository.preflight.steps],
         }
     if repository.preflight.environment:
-        extra["process_digest"] = stable_hash(_ci_variables(repository.preflight))
+        extra["process_digest"] = stable_hash(ci_variables(repository.preflight))
     return stable_hash(
         repository.provider, provider.kind, provider.base_url, provider.token_env, token_source,
         repository.project, repository.clone_url, repository.workspace,
@@ -2115,7 +2133,7 @@ class PreflightExecutor:
                             reservation.run_id, reservation.attempts, peak,
                         ),
                         secrets=(*repository_process_environment.secret_values, git_credentials.token),
-                        scope=(event.number, snapshot.source_project),
+                        scope=(event.number, snapshot.source_project), target_branch=snapshot.target_branch,
                         cancel_check=lambda: bool(disk_write_error) or superseded.is_set(),
                         cwd=checkout,
                         environment=build_preflight_environment(

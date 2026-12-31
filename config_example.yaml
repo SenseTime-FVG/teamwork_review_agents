@@ -349,6 +349,10 @@ web:
 #       # 可选，填写脚本自行安装的工具目录及版本输入文件，保持为空则不归档。
 #       runtime_cache_paths: []
 #       runtime_cache_inputs: []
+#       # 空闲时在可信目标分支执行独立 CI 并预热公共缓存。留空关闭。
+#       # 需启用 cache_enabled 并配置依赖快照或工具目录。只填写入权限受控的分支。
+#       # 例如 trusted_warmup_branches: [release/stable]
+#       trusted_warmup_branches: []
 #       # 源分支提交变化时默认停止旧版自动 CI。目标分支变化和重复扫描不会取消。
 #       cancel_superseded: true
 #       # 自动 MR / PR CI 失败时创建或更新同一条评论；后续通过后删除。

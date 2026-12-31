@@ -38,6 +38,7 @@ export function preflightDefaults(value?: RepositoryPreflight): Required<Reposit
     snapshot_enabled: value?.snapshot_enabled ?? false,
     snapshot_paths: value?.snapshot_paths ?? [],
     snapshot_inputs: value?.snapshot_inputs ?? [],
+    trusted_warmup_branches: value?.trusted_warmup_branches ?? [],
     runtime_cache_paths: value?.runtime_cache_paths ?? [],
     runtime_cache_inputs: value?.runtime_cache_inputs ?? [],
     cancel_superseded: value?.cancel_superseded ?? true,
@@ -53,6 +54,14 @@ export function preflightError(value?: Required<RepositoryPreflight>): string | 
   if (!positive(value.timeout_seconds)) return "CI 总超时必须是正整数。";
   if (!positive(value.max_output_bytes)) return "最大日志字节数必须是正整数。";
   if (!positive(value.max_parallel_steps)) return "单次 CI 并发上限必须是正整数。";
+  // 分支名按原始大小写匹配，禁止把通配符和 Git 引用表达式交给预热任务。
+  const branches = value.trusted_warmup_branches;
+  if (branches.some(name => !name || name === "HEAD" || name === "@" || /^(-|refs\/)/.test(name)
+    || name.endsWith(".") || name.includes("..") || name.includes("@{") || /[\x00-\x20\x7f~^:?*\[\\]/.test(name)
+    || name.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock")))) {
+    return "可信预热分支必须填写精确的分支名，不能使用通配符或 Git 引用。";
+  }
+  if (new Set(branches).size !== branches.length) return "可信预热分支不能重复。";
   if (!value.steps.length) return "启用本地 CI 时至少需要一个命令步骤。";
   if (value.snapshot_enabled && !(value.cache_enabled && value.prepare_steps.length && value.snapshot_paths.length)) {
     return "启用依赖快照需要开启仓库缓存，添加准备步骤并填写产物目录。";

@@ -1083,3 +1083,145 @@ async def test_capacity_rechecked_when_host_recovers(tmp_path, monkeypatch):
     assert result.status == "success" and attempts == [1, 2]
     assert stats["command_limit"] == 2 and stats["queue_seconds"] > 0
     assert str(logs.await_args_list).count("等待全局名额") == 1
+
+
+@pytest.mark.parametrize("name", ["", "..", "feat/*", "refs/heads/dev", "-x", "dev:", "a//b", "HEAD", "dev.lock"])
+def test_trusted_branch_config_requires_exact_name(name):
+    """只信任明确列入配置的合法短分支名。"""
+
+    with pytest.raises(ValueError, match="可信预热"):
+        PreflightConfig(trusted_warmup_branches=[name])
+
+
+async def test_trusted_branch_cache_scope_and_failure(tmp_path):
+    """只有可信分支可写入对应公共键。不同目标、不同输入以及未授权请求仍保持隔离。"""
+
+    config = configuration(
+        tmp_path, trusted_warmup_branches=["release/v1", "release/v2"], runtime_cache_paths=["tools"],
+        steps=[{"name": "检查", "command": [sys.executable, "-c",
+            "from pathlib import Path; p=Path('tools'); print('hit' if p.exists() else 'cold'); "
+            "p.mkdir(exist_ok=True); (p/'file').write_text('ok'); assert not Path('bad').exists()"]}],
+    )
+    repo = config.repositories[0]
+
+    async def run(name, target, number=None, *, lock="v1", fail=False):
+        """模拟干净检出并保留每次正式检查的输出。"""
+
+        cwd = tmp_path / name
+        cwd.mkdir()
+        (cwd / "requirements.txt").write_text(lock)
+        if fail:
+            (cwd / "bad").touch()
+        stats = {}
+        outcome = await run_ci_pipeline(
+            config, repo, cwd=cwd, environment=build_preflight_environment(), on_step_update=AsyncMock(),
+            on_output=AsyncMock(), performance=stats, secrets=(), target_branch=target,
+            scope=(number, "owner/demo") if number else None,
+        )
+        assert outcome.status == ("failure" if fail else "success")
+        assert ("hit" if stats["runtime_cache"] == "hit" else "cold") in outcome.output
+        return stats["runtime_cache_reason"]
+
+    await run("failed", "release/v1", fail=True)
+    assert "命中" not in await run("first", "release/v1", 1)
+    assert "命中" not in await run("other", "release/v1", 2)
+    assert "命中" not in await run("warm", "release/v1")
+    assert await run("hit", "release/v1", 3) == "命中可信目标分支预热"
+    assert "命中" not in await run("different", "release/v2", 4)
+    assert "命中" not in await run("changed", "release/v1", 5, lock="v2")
+    repo.preflight.trusted_warmup_branches.clear()
+    assert "命中" not in await run("removed", "release/v1", 6)
+
+
+async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch):
+    """真实 Git 远端只在空闲且缺少归档时执行，输入更新才重建，删分支不能回退旧引用。"""
+
+    import subprocess
+    from types import SimpleNamespace
+    from teamwork_review_agents.preflight_manager import ManualPreflightManager
+    from teamwork_review_agents.workspace import WorkspaceError, prepare_trusted_branch_workspace
+
+    branch = "release/stable"
+    origin = tmp_path / "origin"
+    origin.mkdir()
+
+    def git(*args):
+        """只使用临时仓库，不访问外部远端。"""
+
+        return subprocess.check_output(
+            ["git", "-C", str(origin), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+             "-c", "commit.gpgsign=false", *args], text=True,
+        ).strip()
+
+    git("init", "-q", "-b", "main")
+    lock = origin / "requirements.txt"
+    lock.write_text("main")
+    git("add", ".")
+    git("commit", "-qm", "默认分支")
+    git("checkout", "-qb", branch)
+    lock.write_text("release")
+    git("commit", "-qam", "可信分支")
+    config = configuration(
+        tmp_path, trusted_warmup_branches=[branch], runtime_cache_paths=["tools"],
+        prepare_steps=[{"name": "准备", "command": [sys.executable, "-c", "print('ready')"]}],
+        steps=[{"name": "验证", "command": [sys.executable, "-c",
+            "from pathlib import Path; assert Path('requirements.txt').read_text().startswith('release'); "
+            "Path('tools').mkdir(); Path('tools/node').write_text('ok')"]}],
+    )
+    repo = config.repositories[0]
+    repo.clone_url = str(origin)
+    store = StateStore(config.database.path)
+    store.initialize()
+    manager = ManualPreflightManager(SimpleNamespace(config=config, store=store))
+
+    async def tick():
+        """模拟下一轮探测，同步等到后台任务和清理均完成。"""
+
+        manager._next_probe.clear()
+        await manager.warm_if_idle()
+        await asyncio.gather(*list(manager._tasks.values()))
+        return store.list_preflight_runs()
+
+    store.create_manual_preflight_run(run_id="busy", repository_id="another", config_revision="v1")
+    assert len(await tick()) == 1 and not repo.workspace.exists()
+    from teamwork_review_agents.models import PreflightResult
+    store.finish_preflight_run(PreflightResult(run_id="busy", repository_id="another", head_sha="", status="success"))
+    runs = await tick()
+    assert len(runs) == 2
+    assert runs[0]["trigger_source"] == "warmup" and runs[0]["branch"] == branch
+    assert runs[0]["status"] == "success" and runs[0]["head_sha"] == git("rev-parse", "HEAD")
+    assert runs[0]["number"] is None and not runs[0]["status_published"]
+    with monkeypatch.context() as probe:
+        probe.setattr("teamwork_review_agents.preflight_manager.temporary_branch_worktree",
+                      lambda *args, **kwargs: pytest.fail("相同提交已预热，无须重复检出"))
+        assert len(await tick()) == 2
+    lock.write_text("release2")
+    git("commit", "-qam", "更新依赖")
+    assert len(await tick()) == 3
+
+    # 预热正式执行后沿用管理页取消接口。取消只影响本次独立运行。
+    lock.write_text("release3")
+    git("commit", "-qam", "触发可取消预热")
+    waiting = asyncio.Event()
+
+    async def wait_for_cancel(*args, cancel_check, **kwargs):
+        """用可控的等待阶段验证取消能传递到执行器。"""
+
+        waiting.set()
+        while not cancel_check():
+            await asyncio.sleep(0.01)
+        return StepExecutionOutcome("cancelled")
+
+    monkeypatch.setattr("teamwork_review_agents.preflight_manager.run_ci_pipeline", wait_for_cancel)
+    manager._next_probe.clear()
+    await manager.warm_if_idle()
+    await asyncio.wait_for(waiting.wait(), 10)
+    run_id = store.list_preflight_runs()[0]["run_id"]
+    assert await manager.cancel(run_id)
+    await asyncio.gather(*list(manager._tasks.values()))
+    assert store.get_preflight_run(run_id)["status"] == "cancelled"
+    git("checkout", "-q", "main")
+    git("branch", "-D", branch)
+    with pytest.raises(WorkspaceError):
+        prepare_trusted_branch_workspace(config.providers[repo.provider], repo, branch)
+    await manager.close()

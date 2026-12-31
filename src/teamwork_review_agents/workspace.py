@@ -1517,6 +1517,36 @@ def prepare_default_branch_workspace(
     return workspace, branch, head_sha
 
 
+def prepare_trusted_branch_workspace(
+    provider: ProviderConfig, repository: RepositoryConfig, trusted_branch: str, *,
+    timeout_seconds: int = 600, initialization_timeout_seconds: int = 1800,
+    cancel_check: GitCancelCheck | None = None, progress_callback: GitProgressCallback | None = None,
+) -> tuple[Path, str, str]:
+    """先更新精确远端引用；提交及缓存都未变化时不必创建工作树。"""
+
+    options = dict(timeout_seconds=timeout_seconds, cancel_check=cancel_check, progress_callback=progress_callback)
+    if trusted_branch not in repository.preflight.trusted_warmup_branches:
+        raise WorkspaceError("未授权的 CI 预热分支")
+    workspace = ensure_repository_workspace(
+        provider, repository, initialization_timeout_seconds=initialization_timeout_seconds, **options,
+    )
+    # 强制从 origin 抓取完整 heads 引用。远端删除或拒绝访问时不可回落到本地副本。
+    branch = trusted_branch
+    if _git_remote_url(workspace, timeout_seconds=timeout_seconds) != repository_clone_url(provider, repository):
+        raise WorkspaceError("基础仓库远端地址与可信预热仓库不一致")
+    # 使用本次独占引用，避免其他 fetch 重写 FETCH_HEAD 或同名标签造成误选。
+    ref = f"refs/tra/warmup/{uuid.uuid4().hex}"
+    try:
+        _run_git(["-C", str(workspace), "fetch", "--no-tags", "--no-write-fetch-head",
+                  "origin", f"+refs/heads/{branch}:{ref}"], operation="获取可信预热分支", **options)
+        head_sha = _run_git(["-C", str(workspace), "show-ref", "--hash", "--verify", ref],
+                            operation="核对可信预热提交", **options).stdout.strip()
+    finally:
+        _run_git(["-C", str(workspace), "update-ref", "-d", ref], check=False,
+                 timeout_seconds=timeout_seconds, operation="清理可信预热临时引用")
+    return workspace, branch, head_sha
+
+
 @contextmanager
 def temporary_default_branch_worktree(
     provider: ProviderConfig,
@@ -1527,16 +1557,27 @@ def temporary_default_branch_worktree(
     cancel_check: GitCancelCheck | None = None,
     progress_callback: GitProgressCallback | None = None,
 ) -> Iterator[tuple[Path, str, str]]:
-    """更新基础仓库，并在临时 worktree 检出远端默认分支最新提交。"""
+    """手动执行仍使用远端默认分支。"""
 
     workspace, branch, head_sha = prepare_default_branch_workspace(
-        provider,
-        repository,
-        timeout_seconds=timeout_seconds,
+        provider, repository, timeout_seconds=timeout_seconds,
         initialization_timeout_seconds=initialization_timeout_seconds,
-        cancel_check=cancel_check,
-        progress_callback=progress_callback,
+        cancel_check=cancel_check, progress_callback=progress_callback,
     )
+    with temporary_branch_worktree(
+        workspace, branch, head_sha, timeout_seconds=timeout_seconds,
+        cancel_check=cancel_check, progress_callback=progress_callback,
+    ) as prepared:
+        yield prepared
+
+
+@contextmanager
+def temporary_branch_worktree(
+    workspace: Path, branch: str, head_sha: str, *, timeout_seconds: int,
+    cancel_check: GitCancelCheck | None, progress_callback: GitProgressCallback | None,
+) -> Iterator[tuple[Path, str, str]]:
+    """基于已解析的远端提交准备隔离工作树并执行原有回收流程。"""
+
     with temporary_directory(
         directory=workspace.parent,
         prefix=f".{workspace.name}.manual-preflight-",

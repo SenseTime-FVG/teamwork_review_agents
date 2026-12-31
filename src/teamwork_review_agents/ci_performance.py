@@ -8,6 +8,8 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Literal
 
 import psutil
@@ -128,6 +130,42 @@ class CIMemorySampler:
         self._commands.clear()
 
 
+# 不同 StateStore 实例可能指向同一数据库。事件只用于唤醒，准入顺序由数据库决定。
+_wait_lock = threading.Lock()
+_waiters: dict[Path, dict[asyncio.Event, asyncio.AbstractEventLoop]] = {}
+
+
+@contextmanager
+def command_notification(database: Path | None):
+    """申请前登记，防止容量在事务返回和开始等待之间释放。"""
+
+    event = asyncio.Event()
+    if database is None:
+        yield event
+        return
+    with _wait_lock:
+        _waiters.setdefault(database, {})[event] = asyncio.get_running_loop()
+    try:
+        yield event
+    finally:
+        with _wait_lock:
+            del _waiters[database][event]
+            if not _waiters[database]:
+                del _waiters[database]
+
+
+def notify_commands(database: Path) -> None:
+    """事务提交后从数据库线程通知等待者，已关闭的事件循环无须再唤醒。"""
+
+    with _wait_lock:
+        waiting = list(_waiters.get(database, {}).items())
+    for event, loop in waiting:
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            continue
+
+
 class CIExecutionClock:
     """整次 CI 共享执行预算。只有本次运行纯等全局名额时才暂停计时。"""
 
@@ -135,6 +173,7 @@ class CIExecutionClock:
         self, timeout_seconds: float | None,
         publish_queue: Callable[[float, float | None], None] | None = None,
     ) -> None:
+        self.database: Path | None = None
         self._publish_queue = publish_queue
         self._publish_lock = asyncio.Lock()
         self._published_wait: tuple[float, float | None] = (0.0, None)

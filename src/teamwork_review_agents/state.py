@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 from .agent_performance import agent_performance
+from .ci_performance import notify_commands
 from .ci_analysis import analyze_test_timings, config_change_reason
 from .disk_space import is_disk_full_error
 from .event_retention import latest_detected_row, prune_event_history
@@ -361,6 +362,16 @@ class StateStore:
                     error TEXT,
                     PRIMARY KEY(run_id, step_index),
                     FOREIGN KEY(run_id) REFERENCES preflight_runs(run_id) ON DELETE CASCADE
+                );
+
+                -- 仅就绪且已申请过的步骤参与排队，重建尝试或删除历史时级联删除。
+                CREATE TABLE IF NOT EXISTS preflight_step_queue (
+                    ticket INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    UNIQUE(run_id, step_index),
+                    FOREIGN KEY(run_id, step_index)
+                        REFERENCES preflight_step_runs(run_id, step_index) ON DELETE CASCADE
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_preflight_steps_running
@@ -2957,24 +2968,45 @@ class StateStore:
             connection.commit()
             return PreflightReservation(str(row["run_id"]), attempts, now)
 
+    @staticmethod
+    def _ci_idle(connection: sqlite3.Connection) -> bool:
+        """已排队或执行中的用户任务优先，自动预热只在无待办时领取。"""
+
+        return not connection.execute(
+            """SELECT EXISTS(SELECT 1 FROM preflight_runs WHERE status='running')
+                   OR EXISTS(SELECT 1 FROM agent_runs WHERE status IN ('queued','preparing','running'))
+                   OR EXISTS(SELECT 1 FROM event_inbox WHERE status IN ('pending','processing'))"""
+        ).fetchone()[0]
+
+    def ci_idle(self) -> bool:
+        """避免忙碌期间检出仓库，正式领取前还会在事务中复查。"""
+
+        with self.connect() as connection:
+            return self._ci_idle(connection)
+
     def create_manual_preflight_run(
         self,
         *,
         run_id: str,
         repository_id: str,
         config_revision: str,
-    ) -> float:
-        """创建独立手动 CI，返回结算时校验归属所需的开始时间。"""
+        warmup_branch: str | None = None,
+    ) -> float | None:
+        """创建独立 CI，自动预热还要在同一写事务内确认空闲。"""
 
         started_at = time.time()
         with self.connect() as connection:
+            if warmup_branch is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                if not self._ci_idle(connection):
+                    return None
             connection.execute(
                 """
                 INSERT INTO preflight_runs (
                     run_id, idempotency_key, event_id, repository_id, number,
-                    head_sha, config_revision, trigger_source, phase,
+                    head_sha, config_revision, trigger_source, branch, phase,
                     status, attempts, started_at, performance
-                ) VALUES (?, ?, NULL, ?, NULL, '', ?, 'manual', 'queued',
+                ) VALUES (?, ?, NULL, ?, NULL, '', ?, ?, ?, 'queued',
                           'running', 1, ?, json_object('queue_only_seconds', 0))
                 """,
                 (
@@ -2982,6 +3014,8 @@ class StateStore:
                     f"manual:{run_id}",
                     repository_id,
                     config_revision,
+                    "warmup" if warmup_branch else "manual",
+                    warmup_branch,
                     started_at,
                 ),
             )
@@ -3034,11 +3068,13 @@ class StateStore:
                 """
                 UPDATE preflight_runs
                 SET cancel_requested = 1, phase = 'cancelling'
-                WHERE run_id = ? AND trigger_source = 'manual'
+                WHERE run_id = ? AND trigger_source IN ('manual','warmup')
                   AND status = 'running'
                 """,
                 (run_id,),
             )
+        if cursor.rowcount:
+            notify_commands(self._database_key)
         return cursor.rowcount > 0
 
     def link_events_to_preflight(
@@ -3187,6 +3223,7 @@ class StateStore:
 
         with self._deferred_lock:
             self._deferred[self._database_key, result.run_id, started_at] = result
+        notify_commands(self._database_key)
 
     def _deferred_attempts(self) -> list[tuple[str, float, PreflightResult]]:
         """复制本库待补交的尝试，避免持锁访问数据库。"""
@@ -3233,6 +3270,31 @@ class StateStore:
         with self.connect() as connection:
             if status == "running" and concurrency_limit is not None:
                 connection.execute("BEGIN IMMEDIATE")
+                # 只保留仍在等待的有效尝试。取消、启动恢复和遗留终态不能挡住队首。
+                connection.execute(
+                    """DELETE FROM preflight_step_queue AS q WHERE NOT EXISTS (
+                        SELECT 1 FROM preflight_step_runs s JOIN preflight_runs r USING(run_id)
+                        WHERE s.run_id=q.run_id AND s.step_index=q.step_index AND s.status='pending'
+                          AND r.status='running' AND r.cancel_requested=0)"""
+                )
+                for finished_id, start, _ in self._deferred_attempts():
+                    connection.execute(
+                        """DELETE FROM preflight_step_queue WHERE run_id=? AND EXISTS (
+                            SELECT 1 FROM preflight_runs WHERE run_id=? AND started_at=?)""",
+                        (finished_id, finished_id, start),
+                    )
+                # 首次申请取得不可变序号，再次尝试不会移到队尾。
+                connection.execute(
+                    """INSERT OR IGNORE INTO preflight_step_queue(run_id,step_index)
+                       SELECT s.run_id,s.step_index FROM preflight_step_runs s JOIN preflight_runs r USING(run_id)
+                       WHERE s.run_id=? AND s.step_index=? AND s.status='pending'
+                         AND r.status='running' AND r.cancel_requested=0""", (run_id, step_index),
+                )
+                first = connection.execute(
+                    "SELECT run_id,step_index FROM preflight_step_queue ORDER BY ticket LIMIT 1"
+                ).fetchone()
+                if first is None or tuple(first) != (run_id, step_index):
+                    return False
                 active = connection.execute(
                     "SELECT COUNT(*) FROM preflight_step_runs WHERE status = 'running'"
                 ).fetchone()[0]
@@ -3259,6 +3321,9 @@ class StateStore:
                         ).rowcount
                     if active - released >= concurrency_limit:
                         return False
+            connection.execute(
+                "DELETE FROM preflight_step_queue WHERE run_id=? AND step_index=?", (run_id, step_index),
+            )
             # 等待写锁期间前一步可能刚刚结束，确认有名额后再记录本步的开始时间。
             now = time.time()
             connection.execute(
@@ -3298,6 +3363,8 @@ class StateStore:
                     (json.dumps(metrics), run_id),
                 )
 
+        # 多个名额同时空闲时，队首领取后立即唤醒下一位。
+        notify_commands(self._database_key)
         return True
 
     def latest_event_preflight_key(
@@ -3461,6 +3528,7 @@ class StateStore:
                            AND json_extract(payload, '$.preflight_rerun_of') IS NOT NULL
                        ))""", (result.run_id, release_key),
                 )
+            connection.execute("DELETE FROM preflight_step_queue WHERE run_id=?", (result.run_id,))
             if result.status == "waiting_for_space" and result.disk_wait:
                 self._park_preflight_for_disk(connection, result.run_id, result.disk_wait)
             connection.execute(
@@ -3502,6 +3570,7 @@ class StateStore:
                 ),
             )
 
+        notify_commands(self._database_key)
         return True
 
     @staticmethod
@@ -5555,8 +5624,8 @@ class StateStore:
     def _preflight_reason(self, connection: sqlite3.Connection, run: sqlite3.Row) -> str:
         """解释原始执行，与后续事件对本次结果的复用分开显示，不参与幂等判断。"""
 
-        if run["trigger_source"] == "manual":
-            return "manual"
+        if run["trigger_source"] in ("manual", "warmup"):
+            return run["trigger_source"]
         if run["attempts"] > 1:
             return "retry"
         # 同一运行后续被普通事件复用时，首次执行原因仍属于强制重跑。
