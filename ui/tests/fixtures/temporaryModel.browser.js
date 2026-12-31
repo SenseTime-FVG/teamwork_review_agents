@@ -4,11 +4,14 @@ async (page) => {
   page.setDefaultTimeout(4500);
   const check = (value, message) => { if (!value) throw new Error(message); };
   const button = name => page.getByRole("button", { name, exact: true });
-  const permanent = { provider: "demo", model: "gpt-a" };
+  const permanent = { provider: "hub", model: "gpt-a/azure_L/qwi" };
   const fallback = { provider: "demo", model: "gpt-b", reasoning_effort: "high", context_window_tokens: 200000 };
   const config = {
     runtime: { default_model: permanent, default_model_fallbacks: [fallback] },
-    model_providers: { demo: { driver: "openai_responses", display_name: "Demo", models: ["gpt-a", "gpt-b"] } },
+    model_providers: {
+      demo: { driver: "openai_responses", display_name: "Demo", models: ["gpt-b"] },
+      hub: { driver: "openai_responses", display_name: "TokenHub", models: [permanent.model] },
+    },
     repositories: [], providers: {}, agents: {}, rules: [], skills: {}, scheduled_rules: [],
   };
   const requests = [];
@@ -53,7 +56,11 @@ async (page) => {
     await button("保存并生效").click();
     await status.waitFor();
     check(requests[0].duration_hours === 48 && requests[0].selection.context_window_tokens === 200000, "有效期或窗口未保存");
-    check((await status.textContent()).includes("第一回退为 Demo / gpt-a"), "第一回退未保留常驻模型");
+    // 分别核对两个标签和相邻模型名，分隔斜杠应消失，模型路径中的斜杠应保留。
+    const badges = await status.locator(".temporary-provider-badge").allTextContents();
+    check(badges.length === 2 && badges[0] === "Demo" && badges[1] === "TokenHub", "Provider 标签不正确");
+    check(await status.locator("b").textContent() === "Demo gpt-b", "当前模型分隔不正确");
+    check((await status.locator("small").textContent()).endsWith(`第一回退为 TokenHub ${permanent.model}`), "第一回退模型名不完整");
     await button("延长有效期").click();
     await duration.locator("input").fill("4");
     await button("确认延长").click();
@@ -69,7 +76,7 @@ async (page) => {
     await button("确认结束").click();
     await button("设置临时全局模型").waitFor();
     check(requests.length === 4 && requests[3].action === "end", "没有正确结束");
-    check(await page.locator("#global-default-model").inputValue() === "gpt-a", "常驻模型被修改");
+    check(await page.locator("#global-default-model").inputValue() === permanent.model, "常驻模型被修改");
     check(await page.locator("#global-model-fallback-0").inputValue() === "gpt-b", "备用链被修改");
     // 模拟另一台设备已设置的临时项，只靠当前页计时恢复，不发送自动保存请求。
     config.runtime.temporary_model = { ...fallback, expires_at: new Date(Date.now() + 2600).toISOString() };

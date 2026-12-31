@@ -2627,10 +2627,7 @@ function GlobalEnvironment(props: {
     <div className="page-stack">
       <section className="section-card">
         <TemporaryModelPanel {...props.temporaryActions} document={props.document}
-          label={item => {
-            const model = resolvedProviderModel(props.document, props.codexOptions, item.provider, item.model);
-            return `${model.providerName} / ${model.concrete}`;
-          }}
+          resolveModel={item => resolvedProviderModel(props.document, props.codexOptions, item.provider, item.model)}
           renderSelection={(item, change) => (
             <ModelFallbackEditor single document={props.document} codexOptions={props.codexOptions}
               value={[item]} onChange={items => change(items[0])} idPrefix="temporary-model" />

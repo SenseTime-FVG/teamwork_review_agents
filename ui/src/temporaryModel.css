@@ -5,7 +5,13 @@
   color: var(--bright); background: #0d1e1a; border: 1px solid #285340; overflow-wrap: anywhere;
 }
 .temporary-model-status > div { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; color: var(--accent); font-size: 12px; }
-.temporary-model-status span { font-variant-numeric: tabular-nums; }
+.temporary-model-status > div > span { font-variant-numeric: tabular-nums; }
+/* 标签只区分服务来源，主模型和第一回退沿用各自原有的字号和字重。 */
+.temporary-model-status .temporary-provider-badge {
+  display: inline-block; max-width: 100%; padding: 1px 6px; margin-right: 2px;
+  border: 1px solid #39574e; border-radius: 5px; background: #1c332d; color: #b4d5ca;
+  font-size: max(11px, .76em); font-weight: 500; line-height: 1.4; vertical-align: .08em;
+}
 .temporary-model-status small { color: #a6bbba; line-height: 1.6; }
 .temporary-model-dialog {
   width: min(860px, 94vw); max-height: 92dvh; margin: auto; padding: 24px;

@@ -15,11 +15,18 @@ export type TemporaryModelActions = {
   onSaved: (document: ConfigDocument, revision: string) => void;
 };
 
+type ModelLabel = { providerName: string; concrete: string };
+
 type PanelProps = TemporaryModelActions & {
   document: ConfigDocument;
-  label: (item: ModelSelection) => string;
+  resolveModel: (item: ModelSelection) => ModelLabel;
   renderSelection: (item: ModelSelection, change: (item: ModelSelection) => void) => ReactNode;
 };
+
+// 只在状态卡片上标记 Provider，模型名中的斜杠原样保留。
+function StatusModel({ model }: { model: ModelLabel }) {
+  return <><span className="temporary-provider-badge">{model.providerName}</span> {model.concrete}</>;
+}
 
 // 独立提交临时设置，常驻配置处于只读模式时也可以直接操作。
 export function TemporaryModelPanel(props: PanelProps) {
@@ -29,6 +36,8 @@ export function TemporaryModelPanel(props: PanelProps) {
   const fallbacks = runtime.default_model_fallbacks ?? [];
   const [now, setNow] = useState(Date.now);
   const active = activeTemporaryModel(props.document, now);
+  const currentModel = active && props.resolveModel(active);
+  const permanentModel = props.resolveModel(permanent);
   const [action, setAction] = useState<Action | null>(null);
   const [source, setSource] = useState("");
   const [selection, setSelection] = useState<ModelSelection>(permanent);
@@ -115,12 +124,12 @@ export function TemporaryModelPanel(props: PanelProps) {
       </div>
     </div>
     {props.locked && <p className="section-note">请先保存或取消当前编辑，再单独设置临时模型。</p>}
-    {active && <div className="temporary-model-status">
+    {active && currentModel && <div className="temporary-model-status">
       <div><strong>临时全局模型生效中</strong><span>{remainingTime(expiry - now)}</span></div>
-      <b>{props.label(active)}</b>
+      <b><StatusModel model={currentModel} /></b>
       <small>截止于 {new Date(expiry).toLocaleString()}（{timezone}） · {active.provider === permanent.provider
-        && props.label(active) === props.label(permanent)
-        ? "与常驻模型相同，回退时会跳过重复节点" : `第一回退为 ${props.label(permanent)}`}</small>
+        && currentModel.concrete === permanentModel.concrete
+        ? "与常驻模型相同，回退时会跳过重复节点" : <>第一回退为 <StatusModel model={permanentModel} /></>}</small>
     </div>}
     {temporary && !active && <p className="section-note">
       {expiry <= now ? "临时模型已到期" : "临时模型的 Provider 已停用"}，当前使用常驻全局配置。
@@ -137,10 +146,13 @@ export function TemporaryModelPanel(props: PanelProps) {
               setSelection(value ? copySelection(fallbacks[Number(value)]) : { provider: permanent.provider });
             }}>
               <option value="">自定义模型</option>
-              {fallbacks.map((item, index) => <option key={index} value={index}
-                disabled={props.document.model_providers[item.provider]?.enabled === false}>
-                备用 {index + 1} · {props.label(item)}
-              </option>)}
+              {fallbacks.map((item, index) => {
+                const model = props.resolveModel(item);
+                return <option key={index} value={index}
+                  disabled={props.document.model_providers[item.provider]?.enabled === false}>
+                  备用 {index + 1} · {model.providerName} / {model.concrete}
+                </option>;
+              })}
             </select>
           </label>
           {props.renderSelection(selection, setSelection)}
