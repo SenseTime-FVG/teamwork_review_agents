@@ -137,10 +137,48 @@ def test_review_keeps_approval_restriction_out_of_comment(policy: str, auto_merg
     assert "不附加关于评论效力、正式审批或合并授权的声明" in rules
     assert "必要审批不足" in rules
     assert "正式审批" not in example and "合并授权" not in example
-    if policy == "ignore" and auto_merge != "true":
-        # 只核对通过结论，忽略条件模板产生的空行。
-        conclusion = example.split("### 结论", 1)[1].split("或：", 1)[0].strip()
-        assert conclusion == "代码审核通过。当前未启用自动合并。"
+    # 是否允许自动合并与审核图标独立，忽略远端 CI 时也不能补写检查结论。
+    assert ("当前未启用自动合并，本轮未执行合并。" in rules) == (auto_merge != "true")
+    assert ("结论中简述远端 CI" in rules) == (policy == "check")
+
+
+@pytest.mark.parametrize("policy", ["check", "ignore"])
+@pytest.mark.parametrize("auto_merge", ["true", "false"])
+def test_review_comment_verdict_and_checks(policy: str, auto_merge: str) -> None:
+    """共用评论格式，提前结束不报零问题，远端检查仍按仓库策略显示。"""
+
+    template = (PROJECT_ROOT / "prompts/general-review.md").read_text(encoding="utf-8")
+    prompt = render_prompt(template, {"REVIEW_AUTO_MERGE": auto_merge, "REVIEW_REMOTE_CI_POLICY": policy})
+    comment = prompt.split("# 八、发布审核评论", 1)[1].split("# 九、", 1)[0]
+    choices, body, rules = comment.split("```")
+    for icon, verdict in (("✅", "通过"), ("❌", "未通过"), ("⚠️", "未完成")):
+        # 每种标题与结论必须成对出现，避免选用不同的状态。
+        line, = (line for line in choices.splitlines() if f"## {icon} 自动代码审核{verdict}" in line)
+        assert f"{icon} **代码审核{verdict}**" in line
+    assert "省略问题总数" in choices and "自动代码审核结果" not in body
+    assert body.index("**阻塞问题 <数量> 项 · 非阻塞建议 <数量> 项**") < body.index("- **平台**")
+    assert body.index("### 阻塞问题") < body.index("### 非阻塞建议") < body.index("### 结论")
+    assert "**一致性审核**" in body and "**本地 CI**" in body
+    assert body.count("**远端 CI**") == int(policy == "check")
+    assert ("**可合并状态**" in body) == (policy == "check")
+    assert "非阻塞建议可按需采纳" in rules and "没有非阻塞建议时省略该小节" in rules
+    assert "⏭️ 已跳过" in rules and "⏳ 运行中" in rules
+
+
+@pytest.mark.parametrize("skills", [None, "", "  \t\n", ", \n,\t", "security-review, team:style"])
+def test_review_comment_omits_unconfigured_skill(skills: str | None) -> None:
+    """空配置不生成字段。实际指定的 Skill 及其加载错误仍可报告，文档来源始终保留。"""
+
+    template = (PROJECT_ROOT / "prompts/general-review.md").read_text(encoding="utf-8")
+    prompt = render_prompt(template, {} if skills is None else {"REVIEW_SKILLS": skills})
+    body = prompt.split("# 八、发布审核评论", 1)[1].split("```markdown", 1)[1].split("```", 1)[0]
+    assert "**设计文档与历史变更**" in body
+    assert "未配置" not in body
+    if skills == "security-review, team:style":
+        assert skills in prompt and "**项目审核 Skill**" in body and "加载失败" in body
+        assert "说明哪个 Skill 无法加载" in prompt
+    else:
+        assert "Skill" not in body
 
 
 @pytest.mark.parametrize("auto_merge", ["true", "false", None])
