@@ -533,6 +533,7 @@ class Orchestrator:
                 snapshot,
                 events,
                 scanning=True,
+                warmup_policy=repository.preflight,
                 activity_cursor=(
                     self._activity_cursor(activity_batch)
                     if activity_batch is not None
@@ -559,6 +560,7 @@ class Orchestrator:
                 current,
                 events,
                 scanning=True,
+                warmup_policy=repository.preflight,
             )
             summary.snapshots += 1
             summary.new_events += inserted

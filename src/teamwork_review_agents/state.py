@@ -18,7 +18,7 @@ from typing import Any, Iterable, Iterator, Sequence
 from .agent_performance import agent_performance
 from .ci_performance import notify_commands
 from .ci_analysis import analyze_test_timings, config_change_reason
-from .config import PreflightConfig
+from .config import PreflightConfig, warmup_version
 from .disk_space import is_disk_full_error
 from .event_retention import latest_detected_row, prune_event_history
 from .events import TARGET_COMMITS_CHANGED_EVENT, activity_event_type
@@ -174,6 +174,14 @@ class StateStore:
                 ON snapshots(json_extract(payload, '$.repository_id'), json_extract(payload, '$.provider'),
                              json_extract(payload, '$.target_branch'))
                 WHERE json_extract(payload, '$.state') = 'opened';
+
+                -- 最高版本独立于运行历史和缓存，按仓库及原始通配符规则分别保留。
+                CREATE TABLE IF NOT EXISTS preflight_warmup_versions (
+                    repository_id TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    highest_version TEXT NOT NULL,
+                    PRIMARY KEY (repository_id, pattern)
+                );
 
                 CREATE TABLE IF NOT EXISTS event_inbox (
                     event_id TEXT PRIMARY KEY,
@@ -1147,6 +1155,55 @@ class StateStore:
         with self.connect() as connection:
             return self._open_targets(connection, repository_id, provider)
 
+    @staticmethod
+    def _select_warmup_targets(
+        connection: sqlite3.Connection, repository_id: str, policy: PreflightConfig, opened: list[str],
+    ) -> dict[str, set[str]]:
+        """在同一写事务内按规则推进最高版本。没有达到历史版本的开放目标时，该规则暂停。"""
+
+        targets = policy.warmup_targets(opened)
+        if not policy.warmup_latest_version_only:
+            return targets
+        selected: dict[str, set[str]] = {}
+        for branch, rules in targets.items():
+            # 精确项总能独立入选，但只能代表它真正胜出的通配符清理旧缓存。
+            if branch in policy.trusted_warmup_branches:
+                selected[branch] = set()
+            version = warmup_version(branch)
+            if version is None:
+                continue
+            for pattern in rules:
+                row = connection.execute(
+                    "SELECT highest_version FROM preflight_warmup_versions WHERE repository_id=? AND pattern=?",
+                    (repository_id, pattern),
+                ).fetchone()
+                # 版本按数值逐段比较，避免字典序将 1.0.9 排在 1.0.13 之后。
+                highest = tuple(map(int, row[0].split("."))) if row else ()
+                if version < highest:
+                    continue
+                if version > highest:
+                    connection.execute(
+                        """INSERT INTO preflight_warmup_versions(repository_id, pattern, highest_version)
+                           VALUES (?, ?, ?) ON CONFLICT(repository_id, pattern)
+                           DO UPDATE SET highest_version=excluded.highest_version""",
+                        (repository_id, pattern, ".".join(map(str, version))),
+                    )
+                selected.setdefault(branch, set()).add(pattern)
+        return selected
+
+    def select_warmup_targets(
+        self, repository_id: str, provider: str, policy: PreflightConfig,
+    ) -> dict[str, set[str]]:
+        """空闲时也纳入开启选项前就已保存的开放目标。版本选择与快照读取不可交错。"""
+
+        if not any("*" in rule for rule in policy.trusted_warmup_branches):
+            return policy.warmup_targets([])
+        with self.connect() as connection:
+            if policy.warmup_latest_version_only:
+                connection.execute("BEGIN IMMEDIATE")
+            opened = self._open_targets(connection, repository_id, provider)
+            return self._select_warmup_targets(connection, repository_id, policy, opened)
+
     def repository_snapshots(
         self,
         provider: str,
@@ -1679,8 +1736,9 @@ class StateStore:
         *,
         activity_cursor: dict[str, Any] | None = None,
         scanning: bool = False,
+        warmup_policy: PreflightConfig | None = None,
     ) -> int:
-        """在一个事务中更新快照、事件和可选 Provider 活动游标。"""
+        """在一个事务中更新快照、预热最高版本、事件和可选 Provider 活动游标。"""
 
         now = time.time()
         pending = list(events)
@@ -1709,6 +1767,12 @@ class StateStore:
                 """,
                 (snapshot.key, snapshot.model_dump_json(), now),
             )
+            # 不能等空闲调度或预热成功才记录，较新版本可能在两次探测之间就已合并。
+            if (snapshot.state == "opened" and warmup_policy is not None
+                    and warmup_policy.warmup_latest_version_only and warmup_policy.auto_warmup_enabled):
+                self._select_warmup_targets(
+                    connection, snapshot.repository_id, warmup_policy, [snapshot.target_branch],
+                )
             if activity_cursor is not None:
                 connection.execute(
                     """
@@ -3053,8 +3117,12 @@ class StateStore:
                 # 平台查询期间可能已完成新一轮扫描，防止关闭或改投的请求继续触发预热。
                 if require_open_provider is not None:
                     opened = self._open_targets(connection, repository_id, require_open_provider)
-                    # 领取前可能出现新的更高版本，必须按同一规则重新选取。
-                    if warmup_branch not in (warmup_policy.warmup_targets(opened) if warmup_policy else opened):
+                    # 更高版本即使刚刚合并，也不能让之前排队的旧目标重新取得资格。
+                    if warmup_branch not in opened:
+                        return None
+                    if warmup_policy is not None and warmup_branch not in self._select_warmup_targets(
+                        connection, repository_id, warmup_policy, opened,
+                    ):
                         return None
             connection.execute(
                 """

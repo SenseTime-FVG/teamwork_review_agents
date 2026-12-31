@@ -117,11 +117,8 @@ class ManualPreflightManager:
 
         targets = []
         for repo in repositories:
-            ci = repo.preflight
-            opened = []
-            if any("*" in pattern for pattern in ci.trusted_warmup_branches):
-                opened = self.config_manager.store.open_target_branches(repo.id, repo.provider)
-            targets.extend((repo, name) for name in ci.warmup_targets(opened))
+            selected = self.config_manager.store.select_warmup_targets(repo.id, repo.provider, repo.preflight)
+            targets.extend((repo, name) for name in selected)
         return targets
 
     async def warm_if_idle(self) -> None:
@@ -132,9 +129,7 @@ class ManualPreflightManager:
         config = self.config_manager.config
         repositories = [
             repo for repo in config.repositories
-            if repo.enabled and repo.preflight.enabled and repo.preflight.cache_enabled
-            and (repo.preflight.runtime_cache_paths or repo.preflight.snapshot_enabled)
-            and repo.preflight.trusted_warmup_branches
+            if repo.enabled and repo.preflight.auto_warmup_enabled
         ]
         if repositories and not await asyncio.to_thread(self.config_manager.store.ci_idle):
             return

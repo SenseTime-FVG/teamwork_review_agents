@@ -5585,9 +5585,9 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
               <div className="repository-preflight-cache-option">
                 <Toggle label="仅预热最新版本分支" checked={preflight.warmup_latest_version_only}
                   onChange={warmup_latest_version_only => updatePreflight({ warmup_latest_version_only })} />
-                <p>每条通配符规则只预热有开放请求且版本号最高的目标分支。预热成功并验证缓存后，自动清理该规则下的旧版本公共缓存。精确指定的分支和其他规则仍需使用的分支会保留。</p>
+                <p>每条通配符规则分别记住开放请求出现过的最高目标版本。该版本的请求全部关闭后暂停预热，不回退到旧版本。新版本预热成功并验证缓存后，自动清理同规则下的旧版本公共缓存。</p>
               </div>
-              {preflight.warmup_latest_version_only && <p className="section-note">版本号按数字比较，例如 1.0.12 高于 1.0.9。没有版本号的分支请填写精确名称。</p>}
+              {preflight.warmup_latest_version_only && <p className="section-note">版本号按数字比较，例如 1.0.12 高于 1.0.9。关闭后再开启仍沿用历史最高版本。无版本号或需要单独预热的旧分支请填写精确名称。</p>}
             </details>
             <details className="ci-options repository-environment">
               <summary>CI 独立环境变量 <span>{Object.keys(preflight.environment).length} 个变量</span></summary>

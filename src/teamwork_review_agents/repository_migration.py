@@ -32,6 +32,7 @@ REPOSITORY_TABLES = (
     "provider_activity_cursors",
     "agent_runs",
     "preflight_runs",
+    "preflight_warmup_versions",
     "preflight_receipts",
     "preflight_checkout_history",
     "preflight_failure_comments",

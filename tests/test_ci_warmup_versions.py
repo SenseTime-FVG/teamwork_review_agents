@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,6 +14,7 @@ from teamwork_review_agents.ci_warmup_cleanup import retire_old_warmups
 from teamwork_review_agents.config import PreflightConfig, parse_config_data
 from teamwork_review_agents.dependency_cache import RepositoryCacheUsage
 from teamwork_review_agents.models import stable_hash
+from teamwork_review_agents.orchestrator import CycleSummary, Orchestrator
 from teamwork_review_agents.preflight_cache import repository_cache_root
 from teamwork_review_agents.preflight_manager import ManualPreflightManager
 from teamwork_review_agents.state import StateStore
@@ -87,8 +89,16 @@ def warmup(tmp_path, monkeypatch, snapshot_factory):
             (origin / "broken").touch()
         git("add", ".")
         git("commit", "-qm", name)
-        store.save_snapshot_and_events(snapshot_factory(provider="gh", number=number, target_branch=name), [])
+        store.save_snapshot_and_events(
+            snapshot_factory(provider="gh", number=number, target_branch=name), [], warmup_policy=repo.preflight,
+        )
         return name
+
+    def close(number, state="merged"):
+        """只改变请求状态，模拟新版不再有开放目标，旧版仍有请求。"""
+
+        snapshot = store.load_snapshot(f"{repo.id}:{number}")
+        store.save_snapshot_and_events(snapshot.model_copy(update={"state": state}), [], warmup_policy=repo.preflight)
 
     async def tick():
         """推进到下一次空闲探测，并等到所有锁释放。"""
@@ -104,7 +114,7 @@ def warmup(tmp_path, monkeypatch, snapshot_factory):
         return {m.parent for m in (root / "ci-snapshots").glob("*/" + METADATA_FILE_NAME)}
 
     return SimpleNamespace(
-        config=config, repo=repo, root=root, store=store, manager=manager, add=add, tick=tick, archives=archives,
+        config=config, repo=repo, root=root, store=store, manager=manager, add=add, close=close, tick=tick, archives=archives,
     )
 
 
@@ -147,6 +157,9 @@ async def test_failed_warmup_and_failed_archive_keep_old(warmup, monkeypatch):
     w.add(12, broken=True)
     assert (await w.tick())[0]["status"] == "failure"
     assert previous <= w.archives()
+    w.close(12, "closed")
+    assert not w.manager._warmup_targets([w.repo])
+    # 同一版本重新出现后，失败的预热仍有机会补建。
     w.add(12)
     save = CISnapshot.save
 
@@ -226,9 +239,102 @@ async def test_newer_target_wins_before_claim_and_before_cleanup(warmup):
     async with RepositoryCacheUsage(w.root):
         await w.tick()
     w.add(13)
+    w.close(13)
     assert w.store.create_manual_preflight_run(
         run_id="late", repository_id=w.repo.id, config_revision=w.config.revision,
         warmup_branch=branch, require_open_provider=w.repo.provider, warmup_policy=w.repo.preflight,
     ) is None
     assert retire_old_warmups(w.config, w.repo, branch, w.store, lambda: False) == 0
     assert previous <= w.archives()
+
+
+async def test_merged_latest_version_survives_retention_and_restart(warmup):
+    """新版本合并、清理运行记录和缓存、服务重启后，都不能重新预热仍开放的旧分支。"""
+
+    w = warmup
+    old = w.add(12)
+    await w.tick()
+    previous = w.archives()
+    newest = w.add(13)
+    assert (await w.tick())[0]["branch"] == newest
+    assert not previous.intersection(w.archives())
+    w.close(13)
+    assert w.store.open_target_branches(w.repo.id, w.repo.provider) == [old]
+    assert len(await w.tick()) == 2 and not previous.intersection(w.archives())
+    cutoff = time.time() + 60
+    w.store.prune_run_history(ci_cutoff=cutoff, ci_limit=10, agent_cutoff=cutoff, agent_limit=10, max_attempts=3)
+    assert not w.store.list_preflight_runs()
+    for folder in w.archives():
+        (folder / ARCHIVE_FILE_NAME).unlink()
+        (folder / METADATA_FILE_NAME).unlink()
+        folder.rmdir()
+    restarted = StateStore(w.config.database.path)
+    restarted.initialize()
+    manager = ManualPreflightManager(SimpleNamespace(config=w.config, store=restarted))
+    assert manager._warmup_targets([w.repo]) == []
+    w.add(13)
+    assert manager._warmup_targets([w.repo]) == [(w.repo, newest)]
+    higher = w.add(14)
+    assert manager._warmup_targets([w.repo]) == [(w.repo, higher)]
+
+
+async def test_scan_records_highest_before_idle_probe(warmup, snapshot_factory):
+    """通过实际扫描路径模拟忙碌期间新目标出现又合并，未曾启动预热也不能回退。"""
+
+    w = warmup
+    scanner = Orchestrator(w.config, recover_interrupted=False)
+    old = snapshot_factory(provider="gh", number=12, target_branch="feat/agent-1.0.12")
+    new = snapshot_factory(provider="gh", number=13, target_branch="feat/agent-1.0.13")
+    provider = SimpleNamespace(name="gh", list_change_request_activities=AsyncMock(return_value=None),
+                               list_change_requests=AsyncMock(side_effect=[
+                                   [old, new], [new.model_copy(update={"state": "merged"})],
+                               ]))
+    for batch in ("found", "merged"):
+        await scanner._scan_repository(provider, w.repo, batch, CycleSummary())
+    assert not w.store.list_preflight_runs()
+    assert w.store.open_target_branches(w.repo.id, w.repo.provider) == [old.target_branch]
+    assert w.manager._warmup_targets([w.repo]) == []
+
+
+def test_version_history_is_scoped_and_paused_while_disabled(warmup, snapshot_factory):
+    """同名规则在不同仓库独立，重叠规则各自判断，开关关闭期间不读写最高版本。"""
+
+    w = warmup
+    ci = w.repo.preflight
+    broad, narrow = "feat/agent-*", "feat/agent-1.*"
+    ci.trusted_warmup_branches = [broad, narrow]
+    old, newer, newest = "feat/agent-1.0.9", "feat/agent-1.0.12", "feat/agent-2.0.0"
+
+    def save(number, target, state="opened", repository="demo"):
+        """模拟目标变更，源分支版本和已合并请求不应推进最高版本。"""
+
+        snapshot = snapshot_factory(provider="gh", repository_id=repository, number=number, state=state,
+                                    target_branch=target, source_branch="feat/agent-99")
+        w.store.save_snapshot_and_events(snapshot, [], warmup_policy=ci)
+
+    def select(repository="demo"):
+        """按当前配置从持久化快照中选择。"""
+
+        return w.store.select_warmup_targets(repository, "gh", ci)
+
+    save(1, old)
+    save(2, newest)
+    save(3, "feat/agent-98", "closed")
+    save(1, old, repository="another")
+    assert select() == {old: {narrow}, newest: {broad}}
+    save(2, newest, "merged")
+    assert select() == {old: {narrow}}
+    save(4, newer)
+    save(4, newer, "merged")
+    assert select() == {}
+    assert select("another") == {old: {broad, narrow}}
+    ci.warmup_latest_version_only = False
+    save(5, "feat/agent-9")
+    assert set(select()) == {old, "feat/agent-9"}
+    save(5, "feat/agent-9", "closed")
+    ci.warmup_latest_version_only = True
+    assert select() == {}
+    ci.trusted_warmup_branches.append(old)
+    assert select() == {old: set()}
+    save(2, newest)
+    assert select() == {old: set(), newest: {broad}}

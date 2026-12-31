@@ -108,6 +108,8 @@ def seed_history(
         "repository_id": "first",
     }
     with manager.store.connect() as db:
+        # 独立于运行记录的预热版本也应随仓库迁移。
+        db.execute("INSERT INTO preflight_warmup_versions VALUES ('first', 'feat/agent-*', '1.0.13')")
         for run_id, path, parent, source, trigger in (
             ("linked", linked, None, "event", None),
             ("clone", clone, "linked", "event", None),
@@ -259,6 +261,9 @@ def test_migrate_real_git_and_history(
         assert event["repository_id"] == new.id
         assert json.loads(event["payload"])["new"]["repository_id"] == new.id
         assert event["status"] == "pending"
+        assert tuple(db.execute("SELECT * FROM preflight_warmup_versions").fetchone()) == (
+            new.id, "feat/agent-*", "1.0.13",
+        )
         assert (
             db.execute("SELECT snapshot_key FROM snapshots").fetchone()[0]
             == f"{new.id}:7"

@@ -582,6 +582,13 @@ class PreflightConfig(BaseModel):
 
         return bool(name) and any(self.matches_warmup_branch(rule, name) for rule in self.trusted_warmup_branches)
 
+    @property
+    def auto_warmup_enabled(self) -> bool:
+        """扫描记录版本与空闲调度使用相同的预热启用条件。"""
+
+        return bool(self.enabled and self.cache_enabled and self.trusted_warmup_branches
+                    and (self.snapshot_enabled or self.runtime_cache_paths))
+
     def warmup_targets(self, opened: list[str]) -> dict[str, set[str]]:
         """按实际分支去重，并记录它在哪些通配符规则中胜出，供回收时重新核对。"""
 

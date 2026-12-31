@@ -118,7 +118,8 @@ def test_cross_instance(case, snapshot_factory):
     assert (archive / "worktrees/clone/untracked.txt").exists()
     with closing(sqlite3.connect(archive / "history.sqlite3")) as history, case.manager.store.connect() as db:
         for name in ("event_inbox", "managed_comments", "provider_activity_cursors", "change_request_source_generations",
-                     "preflight_runs", "preflight_log_deliveries", "preflight_diagnoses", "agent_runs", "run_logs"):
+                     "preflight_runs", "preflight_warmup_versions", "preflight_log_deliveries", "preflight_diagnoses",
+                     "agent_runs", "run_logs"):
             assert history.execute(f"SELECT count(*) FROM {name}").fetchone()[0] > 0
             if name == "change_request_source_generations":
                 # 对照仓库的版本计数必须原样保留。

@@ -100,7 +100,7 @@ def retire_old_warmups(
         def targets() -> dict[str, set[str]]:
             """在读取大归档前后分别核对，避免为不相干的旧分支反复计算摘要。"""
 
-            return ci.warmup_targets(store.open_target_branches(repository.id, repository.provider))
+            return store.select_warmup_targets(repository.id, repository.provider, ci)
 
         selected = targets()
         rules = selected.get(branch)

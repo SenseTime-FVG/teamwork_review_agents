@@ -38,6 +38,7 @@ def archive_repository(db: sqlite3.Connection, repo: RepositoryConfig, path: Pat
         "agent_runs": "run_id IN old_agents",
         "event_inbox": "repository_id=:id",
         "preflight_runs": "repository_id=:id",
+        "preflight_warmup_versions": "repository_id=:id",
         "event_receipts": "repository_id=:id",
         "provider_activity_cursors": "repository_id=:id",
         "change_request_source_generations": "repository_id=:id",
