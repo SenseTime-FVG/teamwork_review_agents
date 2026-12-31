@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .codex_settings import codex_home, read_user_inherited_settings, read_user_model
-from .config import DEFAULT_CONTEXT_WINDOW_TOKENS, AgentConfig, AppConfig, ModelProviderConfig
+from .config import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS, AgentConfig, AppConfig, ModelProviderConfig, ModelSelectionConfig,
+    TemporaryModelConfig,
+)
 
 
 class ModelProviderUnavailableError(RuntimeError):
@@ -38,6 +42,7 @@ class ResolvedModelPlan:
     agent_fallbacks: tuple[ResolvedModelSelection, ...]
     global_default: ResolvedModelSelection
     global_fallbacks: tuple[ResolvedModelSelection, ...]
+    temporary_expires_at: str | None = None
 
 
 def _resolve_provider_selection(
@@ -64,9 +69,6 @@ def _resolve_provider_selection(
     if configured_model:
         model = configured_model
         model_source = source
-    elif source == "global" and config.runtime.default_model.model:
-        model = config.runtime.default_model.model
-        model_source = "global"
     elif provider.default_model:
         model = provider.default_model
         model_source = "provider"
@@ -93,7 +95,10 @@ def _resolve_provider_selection(
         unresolved_reason = "Provider 未配置默认模型"
 
     concrete = model or f"暂未解析：{unresolved_reason}"
-    if source == "global":
+    if source == "temporary_global":
+        model_source = source
+        label = f"临时全局模型（{provider.display_name} / {concrete}）"
+    elif source == "global":
         label = f"继承全局默认（{provider.display_name} / {concrete}）"
     elif source == "agent":
         label = f"{provider.display_name} / {concrete}"
@@ -142,84 +147,77 @@ def supports_reasoning_effort(
     } and model.strip().lower().startswith("gpt-")
 
 
+def active_temporary_model(config: AppConfig, now: datetime | None = None) -> TemporaryModelConfig | None:
+    """只在构建新运行时判断到期，停用的 Provider 不再接管全局首选。"""
+
+    temporary = config.runtime.temporary_model
+    if (temporary is not None and temporary.expires_at > (now or datetime.now(UTC))
+            and config.model_providers[temporary.provider].enabled):
+        return temporary
+    return None
+
+
+def _resolve_primary(
+    config: AppConfig, agent: AgentConfig, temporary: TemporaryModelConfig | None, require_enabled: bool,
+) -> ResolvedModelSelection:
+    """显式指定模型或 Provider 的 Agent 不改变主模型和窗口继承来源。"""
+
+    inherits = not (agent.model_provider or agent.model)
+    default = temporary if inherits and temporary else config.runtime.default_model
+    source = ("temporary_global" if temporary else "global") if inherits else ("agent" if agent.model else "provider")
+    window = agent.context_window_tokens
+    return _resolve_provider_selection(
+        config,
+        provider_id=agent.model_provider or default.provider,
+        configured_model=default.model if inherits else agent.model,
+        configured_context_window=default.context_window_tokens if inherits and window is None else window,
+        context_window_source="agent" if window is not None else source,
+        configured_reasoning_effort=default.reasoning_effort if inherits else None,
+        source=source,
+        require_enabled=require_enabled,
+    )
+
+
 def resolve_model_selection(
     config: AppConfig,
     agent: AgentConfig,
     *,
     require_enabled: bool = True,
 ) -> ResolvedModelSelection:
-    """按 Agent、全局默认和 Provider 默认顺序解析有效模型。"""
+    """按 Agent、当前全局首选和 Provider 默认顺序解析有效模型。"""
 
-    explicit_provider = bool(agent.model_provider)
-    provider_id = agent.model_provider or config.runtime.default_model.provider
-    source = "agent" if agent.model else "provider"
-    if not explicit_provider and not agent.model:
-        source = "global"
-    # 显式选 Provider 时不继承全局窗口；只继承模型的 Agent 则跟随全局有效值。
-    window = agent.context_window_tokens
-    window_source = "agent" if window is not None else None
-    if window is None and source == "global":
-        window = config.runtime.default_model.context_window_tokens
-        window_source = "global"
-    return _resolve_provider_selection(
-        config,
-        provider_id=provider_id,
-        configured_model=agent.model,
-        configured_context_window=window,
-        context_window_source=window_source,
-        configured_reasoning_effort=(
-            None
-            if explicit_provider or agent.model
-            else config.runtime.default_model.reasoning_effort
-        ),
-        source=source,
-        require_enabled=require_enabled,
-    )
+    return _resolve_primary(config, agent, active_temporary_model(config), require_enabled)
 
 
 def resolve_model_plan(
-    config: AppConfig,
-    agent: AgentConfig,
+    config: AppConfig, agent: AgentConfig, *, now: datetime | None = None,
 ) -> ResolvedModelPlan:
-    """组合 Agent 与全局模型链，并按 Provider/模型身份去重。"""
+    """启动时一次性确定临时项、常驻项和回退顺序，后续请求沿用同一计划。"""
 
-    primary = resolve_model_selection(config, agent, require_enabled=False)
-    agent_fallbacks = tuple(
-        _resolve_provider_selection(
-            config,
-            provider_id=item.provider,
-            configured_model=item.model,
+    def resolve(item: ModelSelectionConfig, source: str) -> ResolvedModelSelection:
+        """保留各节点自己的模型参数，不把临时项的设置带到后续回退。"""
+
+        return _resolve_provider_selection(
+            config, provider_id=item.provider, configured_model=item.model,
             configured_reasoning_effort=item.reasoning_effort,
-            configured_context_window=item.context_window_tokens,
-            source="agent_fallback",
-            require_enabled=False,
+            configured_context_window=item.context_window_tokens, source=source, require_enabled=False,
         )
-        for item in (agent.model_fallbacks or [])
-    )
-    global_default = _resolve_provider_selection(
-        config,
-        provider_id=config.runtime.default_model.provider,
-        configured_model=config.runtime.default_model.model,
-        configured_reasoning_effort=config.runtime.default_model.reasoning_effort,
-        configured_context_window=config.runtime.default_model.context_window_tokens,
-        source="global",
-        require_enabled=False,
-    )
-    global_fallbacks = tuple(
-        _resolve_provider_selection(
-            config,
-            provider_id=item.provider,
-            configured_model=item.model,
-            configured_reasoning_effort=item.reasoning_effort,
-            configured_context_window=item.context_window_tokens,
-            source="global_fallback",
-            require_enabled=False,
-        )
-        for item in config.runtime.default_model_fallbacks
-    )
+
+    temporary = active_temporary_model(config, now)
+    primary = _resolve_primary(config, agent, temporary, require_enabled=False)
+    agent_fallbacks = tuple(resolve(item, "agent_fallback") for item in (agent.model_fallbacks or []))
+    global_default = resolve(temporary or config.runtime.default_model, "temporary_global" if temporary else "global")
+    global_fallbacks = tuple(resolve(item, "global_fallback") for item in config.runtime.default_model_fallbacks)
+    if temporary:
+        original = resolve(config.runtime.default_model, "global_fallback")
+        global_fallbacks = (original,) + global_fallbacks
 
     candidates: list[ResolvedModelSelection] = []
-    ordered = (primary,) + agent_fallbacks + (global_default,) + global_fallbacks
+    if temporary and not (agent.model_provider or agent.model):
+        # 继承全局的 Agent 总是先回到常驻默认，再尝试自己的备用节点。
+        ordered = (primary, global_fallbacks[0]) + agent_fallbacks + global_fallbacks[1:]
+    else:
+        ordered = (primary,) + agent_fallbacks + (global_default,) + global_fallbacks
     seen: set[tuple[str, str | None]] = set()
     for selection in ordered:
         identity = (selection.provider_id, selection.model)
@@ -233,6 +231,7 @@ def resolve_model_plan(
         agent_fallbacks=agent_fallbacks,
         global_default=global_default,
         global_fallbacks=global_fallbacks,
+        temporary_expires_at=temporary.expires_at.isoformat() if temporary else None,
     )
 
 
@@ -267,10 +266,11 @@ def resolve_model_snapshot(
     config: AppConfig,
     agent: AgentConfig,
     configured_home: Path | None = None,
+    plan: ResolvedModelPlan | None = None,
 ) -> dict[str, Any]:
-    """生成包含 Provider 身份和最终具体模型的运行快照。"""
+    """执行器传入已确定的计划，避免跨越到期时刻后展示与执行不一致。"""
 
-    plan = resolve_model_plan(config, agent)
+    plan = plan or resolve_model_plan(config, agent)
     selection = plan.selections[0]
     effective_agent = effective_agent_config(config, agent, selection)
     provider = selection.provider
@@ -375,6 +375,8 @@ def resolve_model_snapshot(
         "verbosity": verbosity,
         "verbosity_source": verbosity_source,
     }
+    if plan.temporary_expires_at is not None:
+        snapshot["temporary_model_expires_at"] = plan.temporary_expires_at
     snapshot["fallback_plan"] = [
         {
             "provider_id": item.provider_id,

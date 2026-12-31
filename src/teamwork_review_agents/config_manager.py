@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ import yaml
 from .builtin_agents import CI_DIAGNOSIS_AGENT
 from .config import (
     AppConfig,
+    ModelSelectionConfig,
     RepositoryConfig,
     BUILTIN_CODEX_CLI_PROVIDER_ID,
     document_environment_maps,
@@ -631,6 +633,52 @@ class ConfigManager:
             }
             return self._persist_locked(document, source=source)
 
+    def change_temporary_model(
+        self, *, expected_revision: str, action: str, selection: ModelSelectionConfig | None,
+        duration_hours: int | None, expires_at: datetime | None,
+    ) -> AppConfig:
+        """只改临时项。有效时长从持锁保存时起算，延长则从原到期时间起算。"""
+
+        with self._lock:
+            document = protect_provider_credentials(self._read_raw())
+            self._assert_revision(document, expected_revision)
+            runtime = document.setdefault("runtime", {})
+            now = datetime.now(UTC)
+            if action == "end":
+                if selection is not None or duration_hours is not None or expires_at is not None:
+                    raise ValueError("结束临时模型时无需提交其他设置")
+                runtime.pop("temporary_model", None)
+            else:
+                current = parse_config_data(document, self.path)
+                start = now
+                if action == "extend":
+                    if selection is not None or expires_at is not None or duration_hours is None:
+                        raise ValueError("延长有效期只需提供增加的时长")
+                    selection = current.runtime.temporary_model
+                    if selection is None or selection.expires_at <= now:
+                        raise ValueError("临时全局模型已到期，请重新设置")
+                    start = selection.expires_at.astimezone(UTC)
+                elif action != "set" or selection is None:
+                    raise ValueError("请选择临时全局模型")
+                if (duration_hours is None) == (expires_at is None):
+                    raise ValueError("请选择有效时长或截止时间中的一种")
+                if duration_hours is not None:
+                    try:
+                        expires_at = start + timedelta(hours=duration_hours)
+                    except OverflowError:
+                        raise ValueError("有效时长超出可用日期范围") from None
+                if expires_at is None or expires_at <= now:
+                    raise ValueError("截止时间必须晚于当前时间")
+                provider = current.model_providers.get(selection.provider)
+                if not provider or not provider.enabled:
+                    raise ValueError("请选择已启用的模型 Provider")
+                # 拷贝节点参数，后续调整回退列表不会改变临时首选或重置有效期。
+                runtime["temporary_model"] = {
+                    **selection.model_dump(mode="json", exclude_none=True),
+                    "expires_at": expires_at.astimezone(UTC).isoformat(),
+                }
+            return self._persist_locked(document, source="ui-temporary-model")
+
     def save_model_provider(
         self,
         *,
@@ -746,6 +794,9 @@ class ConfigManager:
                             )
                         ]
             if isinstance(runtime, dict):
+                temporary = runtime.get("temporary_model")
+                if isinstance(temporary, dict) and temporary.get("provider") == normalized_id:
+                    runtime.pop("temporary_model")
                 fallbacks = runtime.get("default_model_fallbacks")
                 if isinstance(fallbacks, list):
                     runtime["default_model_fallbacks"] = [

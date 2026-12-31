@@ -21,12 +21,21 @@ export function inheritedProviderWindow(document: ConfigDocument, providerId: st
   return { tokens: result.tokens, source: `Provider ${provider?.display_name || providerId}${provider?.context_window_tokens == null ? " / 系统默认" : ""}` };
 }
 
+// 展示与运行时采用同一到期边界。停用临时 Provider 时立即显示常驻模型。
+export function activeTemporaryModel(document: ConfigDocument, now = Date.now()) {
+  const item = document.runtime.temporary_model;
+  const provider = item && document.model_providers[item.provider];
+  return item && provider && provider.enabled !== false && Date.parse(item.expires_at) > now ? item : undefined;
+}
+
 export function globalContextWindow(document: ConfigDocument): ContextWindow {
-  const selection = document.runtime.default_model ?? { provider: "codex-cli" };
+  const temporary = activeTemporaryModel(document);
+  const selection = temporary ?? document.runtime.default_model ?? { provider: "codex-cli" };
+  const label = temporary ? "临时全局" : "全局默认";
   const inherited = inheritedProviderWindow(document, selection.provider);
   return {
     tokens: selection.context_window_tokens ?? inherited.tokens,
-    source: selection.context_window_tokens == null ? `全局默认 / ${inherited.source}` : "全局默认模型",
+    source: selection.context_window_tokens == null ? `${label} / ${inherited.source}` : `${label}模型`,
   };
 }
 
@@ -39,5 +48,5 @@ export function inheritedAgentWindow(document: ConfigDocument, agent: Agent): Co
 
 export function contextWindowSourceLabel(source?: string | null): string {
   if (source?.startsWith("provider:")) return `Provider ${source.slice(9)}`;
-  return ({ agent: "Agent 配置", global: "全局默认模型", agent_fallback: "Agent 回退项", global_fallback: "全局回退项", system_default: "系统默认" } as Record<string, string>)[source ?? ""] ?? source ?? "未记录";
+  return ({ agent: "Agent 配置", global: "全局默认模型", temporary_global: "临时全局模型", agent_fallback: "Agent 回退项", global_fallback: "全局回退项", system_default: "系统默认" } as Record<string, string>)[source ?? ""] ?? source ?? "未记录";
 }

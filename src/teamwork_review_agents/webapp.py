@@ -16,7 +16,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from .agent_workspace_manager import AgentWorkspaceWarmupManager
 from .ci_diagnosis import DiagnosisRetryManager
@@ -31,7 +31,7 @@ from .codex_connection import (
     CodexConnectionTestTimeout,
     test_codex_connection,
 )
-from .config import ModelProviderConfig, RepositoryConfig
+from .config import ModelProviderConfig, ModelSelectionConfig, RepositoryConfig
 from .config_manager import ConfigManager, ConfigRevisionConflict
 from .quick_setup import SetupRequest, check_setup_connection, setup_summary
 from .codex_settings import codex_home, inspect_runtime_options
@@ -145,6 +145,16 @@ class SaveConfigRequest(ConfigDocumentRequest):
     """整页写入必须携带打开编辑器时的配置版本，单独校验文档不需要版本。"""
 
     revision: str = Field(min_length=1)
+
+
+class TemporaryModelRequest(BaseModel):
+    """独立修改全局临时项，截止时间须带时区。"""
+
+    revision: str = Field(min_length=1)
+    action: Literal["set", "extend", "end"]
+    selection: ModelSelectionConfig | None = None
+    duration_hours: int | None = Field(default=None, gt=0, strict=True)
+    expires_at: AwareDatetime | None = None
 
 
 class AgentConfigRequest(BaseModel):
@@ -534,6 +544,22 @@ def create_app(
 
         return await asyncio.to_thread(manager.document_snapshot)
 
+    @app.put("/api/config/temporary-model")
+    async def change_temporary_model(body: TemporaryModelRequest) -> dict[str, Any]:
+        """只提交临时模型修改，避免浏览器用全局草稿覆盖其他配置。"""
+
+        try:
+            await asyncio.to_thread(
+                manager.change_temporary_model, expected_revision=body.revision, action=body.action,
+                selection=body.selection, duration_hours=body.duration_hours, expires_at=body.expires_at,
+            )
+        except ConfigRevisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        runtime.notify_config_changed()
+        return await item_config_response()
+
     async def save_repository_config(target_id: str, migrating: bool, function, *args, **kwargs):
         """切换远端与搬移目录共用维护窗口，请求取消后仍等写入线程完成。"""
 
@@ -913,6 +939,8 @@ def create_app(
                         config.runtime.default_model.provider == provider_id
                     ),
                     "is_global_fallback": provider_id in global_fallback_providers,
+                    "is_temporary_model": bool(config.runtime.temporary_model and
+                                               config.runtime.temporary_model.provider == provider_id),
                 }
             )
         return {

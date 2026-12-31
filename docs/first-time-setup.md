@@ -82,6 +82,10 @@ teamwork-review-agents start
 
 进入“全局配置与环境”，先确认全局默认模型。初始值使用不可删除的内置 Codex CLI；所有没有显式指定模型的 Agent 都会继承这里的 Provider 与模型。
 
+需要短期换模型时，在“全局默认模型”右上角点“设置临时全局模型”。可直接选择已有备用项，或选择 Provider 并输入模型名。按小时、天数或本地截止时间设置有效期，然后点“保存并生效”。临时设置独立保存，正在编辑其他选项时请先保存或取消。生效期间可修改、延长或立即结束。按天设置时一天为 24 小时，延长从原截止时间开始计算。
+
+例如原全局链是 A → B → C，临时选用 C 后，继承全局设置且没有单独回退项的 Agent 使用 C → A → B。到期后新运行恢复 A → B → C，已启动的运行继续使用原计划。显式指定模型的 Agent 仍先尝试自己的主模型和回退项。详见[临时全局模型](design-temporary-global-model.md)。
+
 然后为平台连接使用的 Token 变量添加同名配置。推荐选择“宿主机环境”，避免把 Token 明文写入 `config.yaml`。
 
 ![全局配置与环境中的 Provider Token 引用](assets/first-time-setup/02-global-environment.png)

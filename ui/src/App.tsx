@@ -64,7 +64,9 @@ import { overviewSelectionRange, toggleOverviewRecords, refreshOverviewSelection
 import type { OverviewSelectionAnchor } from "./overviewSelection";
 import { fitOverlayToViewport } from "./overlayPlacement";
 import { DelayedTooltipButton } from "./DelayedTooltipButton";
-import { DEFAULT_CONTEXT_WINDOW_TOKENS, formatContextWindow, providerContextWindow, inheritedProviderWindow, inheritedAgentWindow, contextWindowSourceLabel } from "./contextWindow";
+import { TemporaryModelPanel } from "./TemporaryModelPanel";
+import type { TemporaryModelActions } from "./TemporaryModelPanel";
+import { activeTemporaryModel, DEFAULT_CONTEXT_WINDOW_TOKENS, formatContextWindow, providerContextWindow, inheritedProviderWindow, inheritedAgentWindow, contextWindowSourceLabel } from "./contextWindow";
 import type { ContextWindow } from "./contextWindow";
 import type {
   Agent,
@@ -2578,6 +2580,8 @@ function Overview(props: {
 }
 
 function GlobalEnvironment(props: {
+  readOnly: boolean;
+  temporaryActions: TemporaryModelActions;
   document: ConfigDocument;
   codexOptions: CodexRuntimeOptions;
   onChange: (document: ConfigDocument) => void;
@@ -2622,12 +2626,17 @@ function GlobalEnvironment(props: {
   return (
     <div className="page-stack">
       <section className="section-card">
-        <div className="section-title-row">
-          <div>
-            <h2>全局默认模型</h2>
-            <p>所有没有显式选择模型的 Agent 都继承这里的 Provider 与具体模型。</p>
-          </div>
-        </div>
+        <TemporaryModelPanel {...props.temporaryActions} document={props.document}
+          label={item => {
+            const model = resolvedProviderModel(props.document, props.codexOptions, item.provider, item.model);
+            return `${model.providerName} / ${model.concrete}`;
+          }}
+          renderSelection={(item, change) => (
+            <ModelFallbackEditor single document={props.document} codexOptions={props.codexOptions}
+              value={[item]} onChange={items => change(items[0])} idPrefix="temporary-model" />
+          )}
+        />
+        <fieldset className="config-editor-surface" disabled={props.readOnly}>
         <div className="form-grid three">
           <SelectField
             label="默认 Provider"
@@ -2661,7 +2670,7 @@ function GlobalEnvironment(props: {
                 ? defaultSelection.reasoning_effort
                 : undefined,
             })}
-            help={`当前有效值：${defaultProvider?.display_name ?? defaultSelection.provider} / ${resolvedDefaultModel ?? "暂未解析"}`}
+            help={`常驻模型：${defaultProvider?.display_name ?? defaultSelection.provider} / ${resolvedDefaultModel ?? "暂未解析"}`}
           />
           <SelectField
             label="默认推理 effort"
@@ -2696,10 +2705,13 @@ function GlobalEnvironment(props: {
           value={props.document.runtime.default_model_fallbacks ?? []}
           onChange={(default_model_fallbacks) => patchSection("runtime", "default_model_fallbacks", default_model_fallbacks)}
           idPrefix="global-model-fallback"
-          title="全局模型回退链"
-          description="主模型不可用时按顺序尝试；Agent 级回退链会优先于这里的全局链。整条链按 Provider / 模型自动去重。"
+          title={activeTemporaryModel(props.document) ? "全局模型回退链（常驻配置）" : "全局模型回退链"}
+          description="Agent 级回退优先于此列表。实际运行时按 Provider 和模型自动去重，临时选用的节点不会重复尝试。"
         />
+        </fieldset>
       </section>
+      <fieldset className="config-editor-surface" disabled={props.readOnly}>
+      <div className="page-stack">
       <EnvironmentEditor
         title="全局环境变量"
         description="仓库内 Agent 独立配置优先，其次是仓库公共、Agent 自身和全局配置。Provider Token 默认进入运行进程但不进入 Prompt。"
@@ -2833,6 +2845,8 @@ function GlobalEnvironment(props: {
           />
         </div>
       </section>
+      </div>
+      </fieldset>
     </div>
   );
 }
@@ -3293,6 +3307,7 @@ function ModelProvidersEditor(props: {
     if (!selectedSnapshot?.deletable) return null;
     const impacts = [
       selectedSnapshot.is_global_default ? "全局默认模型将回退到 Codex CLI" : "",
+      selectedSnapshot.is_temporary_model ? "该 Provider 的临时全局模型设置将被移除" : "",
       selectedSnapshot.is_global_fallback ? "全局模型回退链将移除该节点" : "",
       selectedSnapshot.referenced_agents.length
         ? `${selectedSnapshot.referenced_agents.length} 个 Agent 将清理该 Provider 引用，显式主模型回退到全局默认`
@@ -3307,6 +3322,7 @@ function ModelProvidersEditor(props: {
         { label: "Provider ID", value: activeId, mono: true },
         { label: "全局默认", value: selectedSnapshot.is_global_default ? "是" : "否" },
         { label: "全局回退", value: selectedSnapshot.is_global_fallback ? "是" : "否" },
+        { label: "临时模型设置", value: selectedSnapshot.is_temporary_model ? "是" : "否" },
         { label: "Agent 引用", value: `${selectedSnapshot.referenced_agents.length} 个` },
       ],
       impactTitle: impacts.length > 0 ? "相关引用将自动回退" : "删除 Provider 配置与凭据",
@@ -3388,6 +3404,7 @@ function ModelProvidersEditor(props: {
                       {provider.enabled === false ? "已停用" : "已启用"}
                     </em>
                     {item?.is_global_default && <em>全局默认</em>}
+                    {activeTemporaryModel(props.document)?.provider === providerId && <em>临时全局</em>}
                     {item?.builtin && <em>内置</em>}
                   </span>
                   <span className="provider-config-arrow" aria-hidden="true">›</span>
@@ -3727,9 +3744,10 @@ function agentModelDisplay(
       ? `${resolved.providerName} / ${agent.model}`
       : `${resolved.providerName} / ${resolved.defaultLabel}`;
   }
-  const globalDefault = document.runtime.default_model ?? { provider: "codex-cli" };
+  const temporary = activeTemporaryModel(document);
+  const globalDefault = temporary ?? document.runtime.default_model ?? { provider: "codex-cli" };
   const resolved = resolvedProviderModel(document, options, globalDefault.provider, globalDefault.model);
-  return `继承全局默认（${resolved.providerName} / ${resolved.concrete}）`;
+  return `继承${temporary ? "临时全局模型" : "全局默认"}（${resolved.providerName} / ${resolved.concrete}）`;
 }
 
 function ModelFallbackEditor(props: {
@@ -3738,8 +3756,10 @@ function ModelFallbackEditor(props: {
   value: ModelSelection[];
   onChange: (value: ModelSelection[]) => void;
   idPrefix: string;
-  title: string;
-  description: string;
+  // 临时模型复用同一组模型参数控件，隐藏列表操作。
+  single?: boolean;
+  title?: string;
+  description?: string;
   agentReasoningEffort?: string | null;
 }) {
   const providerOptions = Object.entries(props.document.model_providers).map(([id, provider]) => ({
@@ -3752,11 +3772,11 @@ function ModelFallbackEditor(props: {
     )));
   }
   return (
-    <section className="model-fallback-section">
-      <div className="choice-title">
+    <section className={props.single ? "temporary-model-fields" : "model-fallback-section"}>
+      {!props.single && <div className="choice-title">
         <strong>{props.title}</strong>
         <p>{props.description}</p>
-      </div>
+      </div>}
       <div className="model-fallback-list">
         {props.value.map((selection, index) => {
           const provider = props.document.model_providers[selection.provider]
@@ -3778,7 +3798,7 @@ function ModelFallbackEditor(props: {
           );
           return (
             <div className="model-fallback-row" key={`${props.idPrefix}-${index}`}>
-              <span className="model-fallback-index">备用 {index + 1}</span>
+              {!props.single && <span className="model-fallback-index">备用 {index + 1}</span>}
               <div className="field model-fallback-provider-field">
                 <span id={`${props.idPrefix}-${index}-provider-label`}>Provider</span>
                 <SelectControl
@@ -3834,7 +3854,7 @@ function ModelFallbackEditor(props: {
                 inherited={inheritedProviderWindow(props.document, selection.provider)}
                 onChange={(context_window_tokens) => update(index, { context_window_tokens })}
               />
-              <div className="model-fallback-actions">
+              {!props.single && <div className="model-fallback-actions">
                 <button
                   type="button"
                   className="button secondary compact"
@@ -3862,19 +3882,19 @@ function ModelFallbackEditor(props: {
                   className="button danger compact"
                   onClick={() => props.onChange(props.value.filter((_, itemIndex) => itemIndex !== index))}
                 >删除</button>
-              </div>
+              </div>}
             </div>
           );
         })}
       </div>
-      <button
+      {!props.single && <button
         type="button"
         className="button secondary compact"
         onClick={() => props.onChange([
           ...props.value,
           { provider: "codex-cli" },
         ])}
-      >+ 添加回退模型</button>
+      >+ 添加回退模型</button>}
     </section>
   );
 }
@@ -7159,7 +7179,7 @@ function AgentsEditor(props: {
       <div className="card-list">
         {names.map((name) => {
           const agent = props.document.agents[name];
-          const globalDefault = props.document.runtime.default_model ?? { provider: "codex-cli" };
+          const globalDefault = activeTemporaryModel(props.document) ?? props.document.runtime.default_model ?? { provider: "codex-cli" };
           const selectedProviderId = agent.model_provider ?? globalDefault.provider;
           const selectedProvider = props.document.model_providers[selectedProviderId];
           const selectedProviderModel = resolvedProviderModel(
@@ -10301,6 +10321,7 @@ function modelSettingSourceLabel(source?: string | null): string {
     agent_fallback: "Agent 回退",
     runtime: "运行时默认",
     global: "全局默认",
+    temporary_global: "临时全局模型",
     global_fallback: "全局回退",
     model_selection: "模型节点",
     provider: "Provider 默认",
@@ -11018,6 +11039,21 @@ export default function App() {
   }, []);
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [savedDocument, setSavedDocument] = useState<ConfigDocument | null>(null);
+  const [temporaryEditing, setTemporaryEditing] = useState(false);
+  // 到期时刷新 Agent 详情与列表的继承提示，不重新加载配置或覆盖编辑草稿。
+  const expiration = Date.parse(document?.runtime.temporary_model?.expires_at ?? "");
+  const [, refreshModelLabels] = useState(0);
+  useEffect(() => {
+    if (!Number.isFinite(expiration)) return;
+    let timer: number;
+    function refresh() {
+      const remaining = expiration - Date.now();
+      if (remaining <= 0) refreshModelLabels(value => value + 1);
+      else timer = window.setTimeout(refresh, Math.min(remaining, 2_000_000_000));
+    }
+    refresh();
+    return () => window.clearTimeout(timer);
+  }, [expiration]);
   const [status, setStatus] = useState<RuntimeStatus>(EMPTY_STATUS);
   // 自动更新优先用当前标签页的导航位置，普通刷新和重新打开采用浏览器记住的范围。
   const [savedScope] = useState(readOverviewScope);
@@ -11323,7 +11359,7 @@ export default function App() {
   const updates = useBrowserUpdates({
     status, revision, loading, tokenEditing,
     reconnect: tab === "overview" ? reconnect : "idle",
-    editing: editing || !!setupDraft || connectionEditing || !!skillIdDraft,
+    editing: editing || temporaryEditing || !!setupDraft || connectionEditing || !!skillIdDraft,
     saving: saving || confirmingOverviewAction,
     refresh: refreshOperationalData,
     receive: (next, version) => acceptItemConfig(normalizeDocument(next), version),
@@ -11958,17 +11994,21 @@ export default function App() {
                   {tab === "environment" && <CurlRuntimePanel />}
                   <div className={`edit-mode-banner ${editing ? "editing" : ""}`}>
                     <span>{editing ? "编辑模式" : "只读模式"}</span>
-                    <small>{editing ? "修改会暂存在页面中，请使用右上角保存或取消。" : "点击右上角“编辑配置”后才能修改。"}</small>
+                    <small>{editing ? "修改会暂存在页面中，请使用右上角保存或取消。"
+                      : tab === "environment" ? "临时全局模型可单独设置。修改其他选项请点击右上角“编辑配置”。" : "点击右上角“编辑配置”后才能修改。"}</small>
                   </div>
-                  <fieldset className="config-editor-surface" disabled={!editing || saving}>
-                    {tab === "environment" && <GlobalEnvironment document={document} codexOptions={codexOptions} onChange={changeDocument} />}
-                    {tab === "skills" && <SkillsEditor
+                  {tab === "environment" && <GlobalEnvironment document={document} codexOptions={codexOptions}
+                    onChange={changeDocument} readOnly={!editing || saving}
+                    temporaryActions={{ revision, locked: dirty || saving, onEditing: setTemporaryEditing,
+                      onSaved: (next, version) => acceptItemConfig(normalizeDocument(next), version) }} />}
+                  {tab === "skills" && <fieldset className="config-editor-surface" disabled={!editing || saving}>
+                    <SkillsEditor
                       document={document} onChange={changeDocument}
                       idDraft={skillIdDraft} idError={skillPreview?.error ?? ""}
                       onIdChange={(draft) => { setSkillIdDraft(draft); setNotice(""); }}
                       onIdBlur={commitSkillId}
-                    />}
-                  </fieldset>
+                    />
+                  </fieldset>}
                   {tab === "environment" && <WorkspaceCleanupPanel document={document} savedDocument={savedDocument} editing={editing} revision={revision} onChange={changeDocument} />}
                   {tab === "environment" && <ConfigHistory key={revision} />}
                 </>

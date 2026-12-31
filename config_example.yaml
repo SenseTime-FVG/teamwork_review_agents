@@ -119,6 +119,12 @@ database:
 #     # model: gpt-5.6-sol
 #     # 留空继承该 Provider 的上下文窗口，默认 272000。
 #     context_window_tokens: null
+#   # 可选的临时全局首选。保存绝对时间并注明时区，到期后新运行自动恢复常驻配置。
+#   # 可在全局配置页面按小时、天数或具体截止时间设置。原默认模型在有效期内作为第一回退。
+#   # temporary_model:
+#   #   provider: openai-compatible
+#   #   model: example-model
+#   #   expires_at: "2030-01-01T18:00:00+08:00"
 #   # 回退项的窗口独立继承该项 Provider，不继承主模型的显式覆盖。
 #   default_model_fallbacks:
 #     - provider: openai-compatible

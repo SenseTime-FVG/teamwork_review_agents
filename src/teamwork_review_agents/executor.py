@@ -727,6 +727,7 @@ class AgentExecutor:
             self.config,
             configured_agent,
             self.config.runtime.codex_home,
+            model_plan,
         )
         runner = (
             CodexModelRunner(self.config, provider_id=model_selection.provider_id, invoke_agent_callback=None)

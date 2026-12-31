@@ -16,7 +16,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import yaml
 from croniter import croniter
-from pydantic import AliasChoices, BaseModel, Field, PositiveInt, field_validator, model_validator
+from pydantic import AliasChoices, AwareDatetime, BaseModel, Field, PositiveInt, field_validator, model_validator
 
 
 CodexConfigPrimitive = str | int | float | bool
@@ -205,6 +205,12 @@ class ModelSelectionConfig(BaseModel):
     context_window_tokens: int | None = Field(default=None, ge=2048, strict=True)
 
 
+class TemporaryModelConfig(ModelSelectionConfig):
+    """临时首选项始终保存绝对时间，重启和重新加载不会延长有效期。"""
+
+    expires_at: AwareDatetime
+
+
 class ModelProviderConfig(BaseModel):
     """一个可供 Agent 选择的模型执行后端。"""
 
@@ -352,6 +358,7 @@ class RuntimeConfig(BaseModel):
         default_factory=ModelSelectionConfig,
     )
     default_model_fallbacks: list[ModelSelectionConfig] = Field(default_factory=list)
+    temporary_model: TemporaryModelConfig | None = None
     context_compaction: ContextCompactionConfig = Field(default_factory=ContextCompactionConfig)
     codex: CodexRuntimeConfig = Field(default_factory=CodexRuntimeConfig)
     mcp_startup_timeout_seconds: PositiveInt = 15
@@ -1094,6 +1101,9 @@ class AppConfig(BaseModel):
                 "全局默认模型引用了不存在的 Provider："
                 f"{self.runtime.default_model.provider}"
             )
+        temporary = self.runtime.temporary_model
+        if temporary is not None and temporary.provider not in self.model_providers:
+            raise ValueError(f"临时全局模型引用了不存在的 Provider：{temporary.provider}")
         for selection in self.runtime.default_model_fallbacks:
             if selection.provider not in self.model_providers:
                 raise ValueError(
@@ -1106,6 +1116,8 @@ class AppConfig(BaseModel):
             *self.model_providers.values(), self.runtime.default_model,
             *self.runtime.default_model_fallbacks, *self.agents.values(),
         ]
+        if temporary is not None:
+            window_nodes.append(temporary)
         window_nodes.extend(
             item for agent in self.agents.values() for item in (agent.model_fallbacks or [])
         )
@@ -1541,6 +1553,7 @@ def _migrate_context_windows(data: dict[str, Any]) -> None:
             remaining[provider_id].pop(model, None)
 
     migrate_node(runtime.get("default_model"))
+    migrate_node(runtime.get("temporary_model"))
     for node in runtime.get("default_model_fallbacks") or []:
         migrate_node(node)
     for agent in (data.get("agents") or {}).values():

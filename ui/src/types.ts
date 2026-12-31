@@ -273,6 +273,8 @@ export type RuntimeConfig = Record<string, unknown> & {
     reasoning_effort_source?: string;
   };
   default_model_fallbacks?: ModelSelection[];
+  // 临时模型独立于常驻节点，到期后保留原链。
+  temporary_model?: ModelSelection & { expires_at: string } | null;
   codex?: CodexRuntimeConfig;
 };
 
@@ -307,6 +309,7 @@ export type ModelProviderItem = ModelProviderConfig & {
   referenced_agents: string[];
   is_global_default: boolean;
   is_global_fallback: boolean;
+  is_temporary_model?: boolean;
 };
 
 export type ModelProviderSnapshot = {
