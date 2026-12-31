@@ -5578,9 +5578,9 @@ function RepositoryPreflightEditor(props: RepositoryPreflightProps) {
             <details className="ci-options repository-environment">
               <summary>可信分支自动预热 <span>{preflight.trusted_warmup_branches.length && preflight.cache_enabled
                 && (preflight.snapshot_enabled || preflight.runtime_cache_paths.length)
-                ? `${preflight.trusted_warmup_branches.length} 个分支` : "未开启"}</span></summary>
-              <p className="section-note">开启仓库级依赖缓存并配置依赖快照或运行环境缓存后生效。后台空闲时会执行这些分支上的 CI 脚本，请只填写写入权限受控的可信分支。相同目标分支的请求可复用匹配的缓存。</p>
-              <SnapshotFiles label="可信目标分支（留空关闭）" placeholder="release/stable" help="每行一个精确分支名，不支持通配符"
+                ? `${preflight.trusted_warmup_branches.length} 条规则` : "未开启"}</span></summary>
+              <p className="section-note">开启仓库级依赖缓存并配置依赖快照或运行环境缓存后生效。精确分支可直接预热，含 * 的规则只预热有开放 PR/MR 的目标分支。后台会执行匹配分支的 CI 脚本，请确保这些分支的写入权限受控。</p>
+              <SnapshotFiles label="可信目标分支（留空关闭）" placeholder={"release/stable\nfeat/agent-*"} help="每行一条规则。* 区分大小写且不跨 /，例如 feat/agent-* 可匹配 feat/agent-1.0.13。"
                 value={preflight.trusted_warmup_branches} onChange={trusted_warmup_branches => updatePreflight({ trusted_warmup_branches })} />
             </details>
             <details className="ci-options repository-environment">

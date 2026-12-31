@@ -41,13 +41,15 @@ test("编辑器提示第一组可并行步骤，包括有共同前置步骤的�
   assert.deepEqual(inspectDependencies(graph).parallel, ["unit", "report"]);
 });
 
-test("可信预热默认关闭且仅允许精确的目标分支", () => {
+test("可信预热默认关闭，支持混合配置精确分支与单层通配符", () => {
   const ci = preflightDefaults({ enabled: true, steps });
   assert.deepEqual(ci.trusted_warmup_branches, []);
-  const draft = preflightDefaults({ ...ci, trusted_warmup_branches: ["release/v1"] });
-  assert.deepEqual(draft.trusted_warmup_branches, ["release/v1"]);
+  const rules = ["release/v1", "release/*", "feat/agent-1.0.*", "feat/agent-*"];
+  const draft = preflightDefaults({ ...ci, trusted_warmup_branches: [...rules] });
+  assert.deepEqual(draft.trusted_warmup_branches, rules);
+  assert.match(preflightError({ ...draft, trusted_warmup_branches: [...rules, "release/*"] }) ?? "", /重复/);
   assert.equal(preflightError(draft), undefined);
-  for (const name of ["*", "heads/../main", "refs/heads/dev", "HEAD", "dev:main", "dev~1"]) {
+  for (const name of ["feat/**", "feat/?", "feat/[ab]", "heads/../main", "refs/heads/dev", "HEAD", "dev:main", "dev~1"]) {
     assert.match(preflightError({ ...draft, trusted_warmup_branches: [name] }) ?? "", /可信预热/);
   }
 });

@@ -1525,7 +1525,7 @@ def prepare_trusted_branch_workspace(
     """先更新精确远端引用；提交及缓存都未变化时不必创建工作树。"""
 
     options = dict(timeout_seconds=timeout_seconds, cancel_check=cancel_check, progress_callback=progress_callback)
-    if trusted_branch not in repository.preflight.trusted_warmup_branches:
+    if not repository.preflight.trusts_warmup_branch(trusted_branch):
         raise WorkspaceError("未授权的 CI 预热分支")
     workspace = ensure_repository_workspace(
         provider, repository, initialization_timeout_seconds=initialization_timeout_seconds, **options,

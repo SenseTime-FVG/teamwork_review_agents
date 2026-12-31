@@ -168,6 +168,12 @@ class StateStore:
                     updated_at REAL NOT NULL
                 );
 
+                -- 只索引开放请求的实际目标。空闲探测不反复反序列化历史 PR/MR 的完整响应。
+                CREATE INDEX IF NOT EXISTS idx_open_snapshot_targets
+                ON snapshots(json_extract(payload, '$.repository_id'), json_extract(payload, '$.provider'),
+                             json_extract(payload, '$.target_branch'))
+                WHERE json_extract(payload, '$.state') = 'opened';
+
                 CREATE TABLE IF NOT EXISTS event_inbox (
                     event_id TEXT PRIMARY KEY,
                     event_type TEXT NOT NULL,
@@ -1120,6 +1126,25 @@ class StateStore:
             ChangeRequestSnapshot.model_validate_json(row["payload"])
             for row in rows
         ]
+
+    @staticmethod
+    def _open_targets(connection: sqlite3.Connection, repository_id: str, provider: str) -> list[str]:
+        """按受监控仓库和 Provider 筛选，多个开放请求共用同一目标时只取一次。"""
+
+        rows = connection.execute(
+            """SELECT DISTINCT json_extract(payload, '$.target_branch') AS branch
+               FROM snapshots WHERE json_extract(payload, '$.state') = 'opened'
+                 AND json_extract(payload, '$.repository_id') = ? AND json_extract(payload, '$.provider') = ?
+               ORDER BY branch""",
+            (repository_id, provider),
+        )
+        return [row[0] for row in rows if isinstance(row[0], str) and row[0]]
+
+    def open_target_branches(self, repository_id: str, provider: str) -> list[str]:
+        """只提供候选目标，实际预热前还需核对平台开放状态。"""
+
+        with self.connect() as connection:
+            return self._open_targets(connection, repository_id, provider)
 
     def repository_snapshots(
         self,
@@ -2991,6 +3016,7 @@ class StateStore:
         repository_id: str,
         config_revision: str,
         warmup_branch: str | None = None,
+        require_open_provider: str | None = None,
     ) -> float | None:
         """创建独立 CI，自动预热还要在同一写事务内确认空闲。"""
 
@@ -2999,6 +3025,11 @@ class StateStore:
             if warmup_branch is not None:
                 connection.execute("BEGIN IMMEDIATE")
                 if not self._ci_idle(connection):
+                    return None
+                # 平台查询期间可能已完成新一轮扫描，防止关闭或改投的请求继续触发预热。
+                if require_open_provider is not None and warmup_branch not in self._open_targets(
+                    connection, repository_id, require_open_provider,
+                ):
                     return None
             connection.execute(
                 """

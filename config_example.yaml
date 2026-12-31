@@ -351,7 +351,8 @@ web:
 #       runtime_cache_inputs: []
 #       # 空闲时在可信目标分支执行独立 CI 并预热公共缓存。留空关闭。
 #       # 需启用 cache_enabled 并配置依赖快照或工具目录。只填写入权限受控的分支。
-#       # 例如 trusted_warmup_branches: [release/stable]
+#       # 精确分支无需开放请求。含 * 的规则只预热有开放 PR/MR 的实际目标，* 不跨 /。
+#       # 例如 trusted_warmup_branches: [release/stable, "feat/agent-*"]
 #       trusted_warmup_branches: []
 #       # 源分支提交变化时默认停止旧版自动 CI。目标分支变化和重复扫描不会取消。
 #       cancel_superseded: true

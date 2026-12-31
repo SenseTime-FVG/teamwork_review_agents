@@ -7,6 +7,7 @@ import os
 import hashlib
 import re
 from collections.abc import Iterable
+from fnmatch import fnmatchcase
 from graphlib import CycleError, TopologicalSorter
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -521,26 +522,48 @@ class PreflightConfig(BaseModel):
     # 仅复用正式检查中生成的可迁移工具目录，留空不收集任何运行产物。
     runtime_cache_paths: list[str] = Field(default_factory=list)
     runtime_cache_inputs: list[str] = Field(default_factory=list)
-    # 自动执行仓库脚本必须由管理员逐个授权精确分支，不能从 PR 推导信任。
+    # 管理员授权目标分支范围，模式只用于筛选，检出和归档都使用具体名称。
     trusted_warmup_branches: list[str] = Field(default_factory=list)
     # 新源版本默认取消旧版自动 CI，显式关闭时保留原选择。
     cancel_superseded: bool = True
     environment: dict[str, EnvironmentVariable] = Field(default_factory=dict, repr=False)
 
+    @staticmethod
+    def _valid_warmup_branch(name: str) -> bool:
+        """检出只接收合法短分支名，即使平台返回异常数据也不能把模式交给 Git。"""
+
+        return not (
+            not name or name in {"HEAD", "@"} or name.startswith(("-", "refs/"))
+            or name.endswith(".") or ".." in name or "@{" in name
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", name)
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
+        )
+
     @field_validator("trusted_warmup_branches")
     @classmethod
     def validate_warmup_branches(cls, names: list[str]) -> list[str]:
-        """只允许完整短分支名，不接受通配符、引用表达式和参数。"""
+        """仅星号具有模式语义，禁止递归通配符和 Git 引用表达式。"""
 
         for name in names:
-            if (not name or name in {"HEAD", "@"} or name.startswith(("-", "refs/"))
-                    or name.endswith(".") or ".." in name or "@{" in name
-                    or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", name)
-                    or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/"))):
-                raise ValueError("可信预热分支必须填写精确的分支名，不能使用通配符或 Git 引用")
+            if "**" in name or not cls._valid_warmup_branch(name.replace("*", "x")):
+                raise ValueError("可信预热分支只支持分支名和单层 * 通配符，不支持 ** 或 Git 引用")
         if len(set(names)) != len(names):
-            raise ValueError("可信预热分支不能重复")
+            raise ValueError("可信预热分支规则不能重复")
         return names
+
+    def trusts_warmup_branch(self, name: str | None) -> bool:
+        """逐段区分大小写匹配，防止星号跨越斜杠扩大授权范围。"""
+
+        if not name or not self._valid_warmup_branch(name):
+            return False
+        parts = name.split("/")
+        for pattern in self.trusted_warmup_branches:
+            segments = pattern.split("/")
+            if len(parts) == len(segments) and all(
+                fnmatchcase(part, segment) for part, segment in zip(parts, segments)
+            ):
+                return True
+        return False
 
     @field_validator("snapshot_paths", "snapshot_inputs", "runtime_cache_paths", "runtime_cache_inputs")
     @classmethod

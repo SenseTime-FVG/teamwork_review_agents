@@ -34,9 +34,9 @@ export type RepositoryPreflight = {
   snapshot_enabled?: boolean;
   snapshot_paths?: string[];
   snapshot_inputs?: string[];
-  // 运行环境在准备完成后恢复，命中仍执行全部检查。
-  // 只有显式列出的目标分支允许在空闲时执行独立 CI。
+  // 精确分支和只匹配开放请求目标的单层通配符规则。
   trusted_warmup_branches?: string[];
+  // 运行环境在准备完成后恢复，命中仍执行全部检查。
   runtime_cache_paths?: string[];
   runtime_cache_inputs?: string[];
   cancel_superseded?: boolean;

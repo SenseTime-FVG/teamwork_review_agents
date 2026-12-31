@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
 import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .ci_snapshot import CISnapshot, WarmupCacheHint
 from .config import AppConfig, RepositoryConfig
@@ -32,6 +33,7 @@ from .preflight_cache import (
     build_repository_cache_environment,
     repository_cache_root,
 )
+from .providers import create_provider
 from .workspace import (
     GitProgressEvent,
     WorkspaceCancelled,
@@ -45,6 +47,29 @@ from .workspace import (
 LOGGER = logging.getLogger(__name__)
 # 每个分支执行结束后独立冷却，避免故障分支持续触发仓库检查。
 WARMUP_INTERVAL = 15 * 60
+
+
+async def _has_open_target(config: AppConfig, repo: RepositoryConfig, branch: str, token: str) -> bool:
+    """只查询一个目标的首条开放请求，不读取差异、源分支或 CI 详情。"""
+
+    provider = config.providers[repo.provider]
+    github = provider.kind == "github"
+    project = quote(repo.project, safe="/" if github else "")
+    path = f"repos/{project}/pulls" if github else f"projects/{project}/merge_requests"
+    params = {"state": "open", "base": branch} if github else {
+        "state": "opened", "scope": "all", "target_branch": branch,
+    }
+    async with create_provider(repo.provider, provider, config.scanner, token=token) as remote:
+        payload = await remote.get_json(path, params={**params, "per_page": 1})
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return False
+    item = payload[0]
+    if item.get("state") != params["state"]:
+        return False
+    if github:
+        base = item.get("base")
+        return isinstance(base, dict) and base.get("ref") == branch
+    return item.get("target_branch") == branch
 
 
 class ManualPreflightManager:
@@ -86,25 +111,47 @@ class ManualPreflightManager:
             except Exception as exc:
                 LOGGER.warning("检查 CI 预热计划失败：%s", type(exc).__name__)
 
-    async def warm_if_idle(self) -> None:
-        """仅调度明确开启缓存且配置了可信分支的仓库，不对无关仓库发起网络访问。"""
+    def _warmup_targets(self, repositories: list[RepositoryConfig]) -> list[tuple[RepositoryConfig, str]]:
+        """精确项不要求开放请求。模式仅展开为本库已扫描到的实际目标，不枚举 Git 分支。"""
 
+        targets = []
+        for repo in repositories:
+            ci = repo.preflight
+            names = dict.fromkeys(name for name in ci.trusted_warmup_branches if "*" not in name)
+            if any("*" in pattern for pattern in ci.trusted_warmup_branches):
+                for branch in self.config_manager.store.open_target_branches(repo.id, repo.provider):
+                    if ci.trusts_warmup_branch(branch):
+                        names[branch] = None
+            targets.extend((repo, name) for name in names)
+        return targets
+
+    async def warm_if_idle(self) -> None:
+        """只在空闲时展开规则，探测及冷却始终按仓库与实际分支隔离。"""
+
+        if self.has_active_operations() or not self._idle():
+            return
         config = self.config_manager.config
-        now = time.monotonic()
-        candidates = [
-            (repo, branch) for repo in config.repositories
+        repositories = [
+            repo for repo in config.repositories
             if repo.enabled and repo.preflight.enabled and repo.preflight.cache_enabled
             and (repo.preflight.runtime_cache_paths or repo.preflight.snapshot_enabled)
-            for branch in repo.preflight.trusted_warmup_branches
-            if self._next_probe.get((repo.id, branch), 0) <= now
+            and repo.preflight.trusted_warmup_branches
         ]
-        if not candidates or self.has_active_operations() or not self._idle():
+        if repositories and not await asyncio.to_thread(self.config_manager.store.ci_idle):
             return
-        if not await asyncio.to_thread(self.config_manager.store.ci_idle):
-            return
+        targets = await asyncio.to_thread(self._warmup_targets, repositories) if repositories else []
         async with self._lock:
             if (self.has_active_operations() or not self._idle()
                     or self.config_manager.config.revision != config.revision):
+                return
+            # 最后一个请求关闭后移除探测提示，已发布的归档仍按正常容量规则回收。
+            active = {(repo.id, name) for repo, name in targets}
+            for cache in (self._next_probe, self._probes):
+                for key in cache.keys() - active:
+                    del cache[key]
+            now = time.monotonic()
+            candidates = [(repo, name) for repo, name in targets if self._next_probe.get((repo.id, name), 0) <= now]
+            if not candidates:
                 return
             # 配置有多条分支时先探测最久没检查的一条，失败也要让其他分支前进。
             repo, branch = min(candidates, key=lambda item: self._next_probe.get((item[0].id, item[1]), 0))
@@ -263,6 +310,10 @@ class ManualPreflightManager:
                 resolve_provider_token(config, provider, repository),
                 provider_kind=provider.kind,
             ).start()
+            # 精确授权始终优先，即使它同时被一个通配符匹配也无需平台请求。
+            needs_open_target = bool(warmup_branch and warmup_branch not in repository.preflight.trusted_warmup_branches)
+            if needs_open_target and not await _has_open_target(config, repository, warmup_branch, git_credentials.token):
+                return
             repository_process_environment = resolve_repository_process_environment(
                 config,
                 repository,
@@ -348,11 +399,15 @@ class ManualPreflightManager:
                     missing = not await asyncio.to_thread(lambda: all(item.available() for item in hints))
                     if not missing or cancel_event.is_set() or not self._idle():
                         return
-                    if self.config_manager.config.revision != config.revision:
+                    # 等待 Git 锁、检出及计算指纹期间，最后一个 PR/MR 可能已经关闭或改投。
+                    if needs_open_target and not await _has_open_target(config, repository, branch, git_credentials.token):
+                        return
+                    if cancel_event.is_set() or not self._idle() or self.config_manager.config.revision != config.revision:
                         return
                     started_at = await asyncio.to_thread(
                         store.create_manual_preflight_run, run_id=run_id, repository_id=repository_id,
                         config_revision=config.revision, warmup_branch=branch,
+                        require_open_provider=repository.provider if needs_open_target else None,
                     )
                     if started_at is None:
                         return

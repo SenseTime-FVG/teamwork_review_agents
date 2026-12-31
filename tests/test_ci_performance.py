@@ -1085,19 +1085,22 @@ async def test_capacity_rechecked_when_host_recovers(tmp_path, monkeypatch):
     assert str(logs.await_args_list).count("等待全局名额") == 1
 
 
-@pytest.mark.parametrize("name", ["", "..", "feat/*", "refs/heads/dev", "-x", "dev:", "a//b", "HEAD", "dev.lock"])
-def test_trusted_branch_config_requires_exact_name(name):
-    """只信任明确列入配置的合法短分支名。"""
+@pytest.mark.parametrize("name", [
+    "", "..", "feat/**", "release/*/**", "a/?", "[a]", "refs/heads/*", "-x", "dev:", "a//b", "HEAD", "dev.lock",
+])
+def test_trusted_branch_config_rejects_unsafe_patterns(name):
+    """单层星号以外的 Git 表达式不能作为预热规则。"""
 
     with pytest.raises(ValueError, match="可信预热"):
         PreflightConfig(trusted_warmup_branches=[name])
 
 
-async def test_trusted_branch_cache_scope_and_failure(tmp_path):
+@pytest.mark.parametrize("rules", [["release/v1", "release/v2"], ["release/*"]])
+async def test_trusted_branch_cache_scope_and_failure(tmp_path, rules):
     """只有可信分支可写入对应公共键。不同目标、不同输入以及未授权请求仍保持隔离。"""
 
     config = configuration(
-        tmp_path, trusted_warmup_branches=["release/v1", "release/v2"], runtime_cache_paths=["tools"],
+        tmp_path, trusted_warmup_branches=rules, runtime_cache_paths=["tools"],
         steps=[{"name": "检查", "command": [sys.executable, "-c",
             "from pathlib import Path; p=Path('tools'); print('hit' if p.exists() else 'cold'); "
             "p.mkdir(exist_ok=True); (p/'file').write_text('ok'); assert not Path('bad').exists()"]}],
@@ -1133,7 +1136,8 @@ async def test_trusted_branch_cache_scope_and_failure(tmp_path):
     assert "命中" not in await run("removed", "release/v1", 6)
 
 
-async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wildcard", [False, True])
+async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch, snapshot_factory, wildcard):
     """真实 Git 远端只在空闲且缺少归档时执行，输入更新才重建，删分支不能回退旧引用。"""
 
     import subprocess
@@ -1162,7 +1166,8 @@ async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch)
     lock.write_text("release")
     git("commit", "-qam", "可信分支")
     config = configuration(
-        tmp_path, trusted_warmup_branches=[branch], runtime_cache_paths=["tools"],
+        tmp_path, trusted_warmup_branches=["release/*"] if wildcard else [branch, "release/*"],
+        runtime_cache_paths=["tools"],
         prepare_steps=[{"name": "准备", "command": [sys.executable, "-c", "print('ready')"]}],
         steps=[{"name": "验证", "command": [sys.executable, "-c",
             "from pathlib import Path; assert Path('requirements.txt').read_text().startswith('release'); "
@@ -1173,6 +1178,10 @@ async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch)
     store = StateStore(config.database.path)
     store.initialize()
     manager = ManualPreflightManager(SimpleNamespace(config=config, store=store))
+    remote = AsyncMock(return_value=True)
+    monkeypatch.setattr("teamwork_review_agents.preflight_manager._has_open_target", remote)
+    if wildcard:
+        store.save_snapshot_and_events(snapshot_factory(provider=repo.provider, target_branch=branch), [])
 
     async def tick():
         """模拟下一轮探测，同步等到后台任务和清理均完成。"""
@@ -1186,7 +1195,15 @@ async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch)
     assert len(await tick()) == 1 and not repo.workspace.exists()
     from teamwork_review_agents.models import PreflightResult
     store.finish_preflight_run(PreflightResult(run_id="busy", repository_id="another", head_sha="", status="success"))
+    if wildcard:
+        # 平台比扫描先得知关闭时连检出都跳过，检出期间才关闭也不能启动检查。
+        remote.side_effect = [False, True, False]
+        assert len(await tick()) == 1 and not repo.workspace.exists()
+        assert len(await tick()) == 1 and repo.workspace.exists()
+        remote.side_effect = None
     runs = await tick()
+    if not wildcard:
+        remote.assert_not_awaited()
     assert len(runs) == 2
     assert runs[0]["trigger_source"] == "warmup" and runs[0]["branch"] == branch
     assert runs[0]["status"] == "success" and runs[0]["head_sha"] == git("rev-parse", "HEAD")
@@ -1225,3 +1242,98 @@ async def test_trusted_warmup_idle_and_dependency_changes(tmp_path, monkeypatch)
     with pytest.raises(WorkspaceError):
         prepare_trusted_branch_workspace(config.providers[repo.provider], repo, branch)
     await manager.close()
+
+
+def test_warmup_matches_exact_segments_only():
+    """按分支段匹配，大小写、斜杠和字面量点都具有确定含义。"""
+
+    ci = PreflightConfig(trusted_warmup_branches=["main", "feat/agent-1.0.*", "release/*"])
+    for name in ("main", "feat/agent-1.0.12", "feat/agent-1.0.13", "release/stable"):
+        assert ci.trusts_warmup_branch(name)
+    for name in (None, "Main", "feat/agent-1x0x1", "feat/agent-1.1.1", "feat/agent-1.0.12/other",
+                 "release/*", "release/HEAD:tmp", "release/../dev", "release/.private", "refs/heads/main"):
+        assert not ci.trusts_warmup_branch(name)
+
+
+async def test_warmup_expands_only_current_open_targets(tmp_path, snapshot_factory, monkeypatch):
+    """同仓库同平台的开放目标去重，最后一个请求改投或合并后清除内存提示。"""
+
+    from types import SimpleNamespace
+    from teamwork_review_agents.preflight_manager import ManualPreflightManager
+
+    config = configuration(tmp_path, trusted_warmup_branches=["feat/agent-*", "feat/agent-1.0.*"],
+                           runtime_cache_paths=["tools"])
+    repo = config.repositories[0]
+    store = StateStore(config.database.path)
+    store.initialize()
+    manager = ManualPreflightManager(SimpleNamespace(config=config, store=store))
+    old, new = "feat/agent-1.0.12", "feat/agent-1.0.13"
+    launched = []
+
+    def save(number, target, state="opened", **kwargs):
+        """只写快照，避免事件执行干扰空闲调度。"""
+
+        data = dict(provider=repo.provider, number=number, target_branch=target, state=state)
+        store.save_snapshot_and_events(snapshot_factory(**(data | kwargs)), [])
+
+    save(1, "main", source_branch=old)
+    save(2, old, "closed")
+    save(3, old, "merged")
+    save(4, old, repository_id="other")
+    save(5, old, provider="another-provider")
+    save(6, "feat/agent-1.0.13/nested")
+    monkeypatch.setattr(manager, "_launch", lambda *args: launched.append(args[-1]))
+    await manager.warm_if_idle()
+    assert not launched
+
+    save(7, old)
+    save(8, old)
+    assert manager._warmup_targets([repo]) == [(repo, old)]
+    await manager.warm_if_idle()
+    assert launched == [old]
+    manager._next_probe[repo.id, old] = float("inf")
+    save(7, new)
+    await manager.warm_if_idle()
+    assert launched == [old, new]
+    assert (repo.id, old) in manager._next_probe
+    save(8, old, "closed")
+    save(7, new, "merged")
+    await manager.warm_if_idle()
+    assert launched == [old, new] and not manager._next_probe
+    # 远端确认后、本次领取前落库的关闭结果也能阻止预热。
+    assert store.create_manual_preflight_run(
+        run_id="stale", repository_id=repo.id, config_revision=config.revision,
+        warmup_branch=new, require_open_provider=repo.provider,
+    ) is None
+    assert not store.list_preflight_runs()
+
+
+@pytest.mark.parametrize("kind", ["github", "gitlab"])
+async def test_live_target_filter_checks_platform_response(tmp_path, monkeypatch, kind):
+    """按受监控项目和实际分支过滤开放请求，拒绝仅源分支匹配、关闭或无效的响应。"""
+
+    from teamwork_review_agents import preflight_manager
+
+    config = configuration(tmp_path)
+    repo = config.repositories[0]
+    config.providers[repo.provider].kind = kind
+    remote = AsyncMock()
+    remote.__aenter__.return_value = remote
+    monkeypatch.setattr(preflight_manager, "create_provider", lambda *args, **kwargs: remote)
+    branch = "feat/agent-1.0.13"
+    if kind == "github":
+        path = "repos/owner/demo/pulls"
+        params = {"base": branch, "state": "open", "per_page": 1}
+        opened = {"state": "open", "base": {"ref": branch}}
+        wrong = {"state": "open", "head": {"ref": branch}, "base": {"ref": "main"}}
+    else:
+        path = "projects/owner%2Fdemo/merge_requests"
+        params = {"target_branch": branch, "state": "opened", "scope": "all", "per_page": 1}
+        opened = {"state": "opened", "target_branch": branch}
+        wrong = {"state": "opened", "source_branch": branch, "target_branch": "main"}
+    remote.get_json.return_value = [opened]
+    assert await preflight_manager._has_open_target(config, repo, branch, "test")
+    remote.get_json.assert_awaited_once_with(path, params=params)
+    for bad in (None, [], {}, [None], [wrong], [{**opened, "state": "closed"}]):
+        remote.get_json.return_value = bad
+        assert not await preflight_manager._has_open_target(config, repo, branch, "test")

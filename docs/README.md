@@ -75,7 +75,7 @@
 | [CI 依赖准备](design-ci-performance.md) · [实施](implementation-plan-ci-performance.md) | 复用准备产物，保留正式检查 | `ci_snapshot.py`、预热与门禁 | 准备命令、快照指纹、隔离范围或冷跑条件变化 |
 | [CI 提速第三期](design-ci-performance-phase3.md) · [实施](implementation-plan-ci-performance-phase3.md) | 控制共享主机负载并复用工具环境 | 运行环境缓存、CI 并发与耗时统计 | 容量估算、工具恢复或阶段计时变化 |
 | [CI 提速第四期](design-ci-performance-phase4.md) · [实施](implementation-plan-ci-performance-phase4.md) | 缩短分仓扫描等待并解释慢测试 | 编排器、`ci_analysis.py`、运行详情 | 仓库并发、事件唤醒、结果解释或慢测试提取变化 |
-| [CI 提速第六期](design-ci-performance-phase6.md) · [实施](implementation-plan-ci-performance-phase6.md) | 空闲预热、命令排队和同机测试分组 | CI 缓存、准入事务、GitHub Actions | 可信分支、排队次序、测试分组或推送筛选变化 |
+| [CI 提速第六期](design-ci-performance-phase6.md) · [实施](implementation-plan-ci-performance-phase6.md) | 可信分支模式与空闲预热、命令排队和同机测试分组 | CI 缓存、准入事务、GitHub Actions | 可信分支、排队次序、测试分组或推送筛选变化 |
 | [通用提速第五期](design-performance-phase5.md) · [实施](implementation-plan-performance-phase5.md) | 改进缓存保留、只读取证与排队 | CI 快照、模型工具、Agent 队列 | 缓存容量、分页续读、批量读取或排队优先级变化 |
 
 ### Agent、工作区与进程

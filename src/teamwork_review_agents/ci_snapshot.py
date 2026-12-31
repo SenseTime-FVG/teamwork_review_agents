@@ -155,7 +155,7 @@ class CISnapshot:
         common = stable_hash(signature, descriptors, extra)
         keys = (common,)
         trusted = None
-        if target_branch in ci.trusted_warmup_branches:
+        if ci.trusts_warmup_branch(target_branch):
             trusted = stable_hash("ci-trusted-v1", common, target_branch)
             keys += (trusted,)
         elif target_branch is not None and scope is None:
